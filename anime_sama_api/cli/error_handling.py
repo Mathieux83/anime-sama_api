@@ -47,7 +47,7 @@ def is_error_handle(msg: str) -> bool:
     return bool(reaction_to(msg))
 
 
-def YDL_log_filter(record: LogRecord) -> bool:
+def ydl_log_filter(record: LogRecord) -> bool:
     if record.filename != "YoutubeDL.py":
         return True
 
@@ -64,3 +64,7 @@ def YDL_log_filter(record: LogRecord) -> bool:
             return not is_error_handle(record.msg)
         case _:
             return True
+
+
+# Compatibility alias: the pre-rename name keeps working.
+YDL_log_filter = ydl_log_filter

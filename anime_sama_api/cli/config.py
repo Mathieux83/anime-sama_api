@@ -1,9 +1,12 @@
-# TODO: Allway hard to read but I can't find a better way to do it
+# Config loading in three steps: read the packaged defaults, sync the
+# managed keys into the user config, then merge user values over the
+# defaults. The exported ``config`` singleton is lazy (see bottom).
 import logging
 import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 # import platformdirs for config_dir and download_dir
 from platformdirs import user_config_dir, user_downloads_dir
@@ -11,6 +14,21 @@ from platformdirs import user_config_dir, user_downloads_dir
 from anime_sama_api.langs import Lang, lang2ids
 
 logger = logging.getLogger(__name__)
+
+
+class ConfigError(ValueError):
+    """A config file exists but cannot be parsed; the message names it."""
+
+
+def _parse_toml(text: str, source: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid config file {source}: {exc}") from exc
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    return _parse_toml(path.read_text(encoding="utf-8"), path)
 
 
 MANAGED_KEYS = {
@@ -56,7 +74,7 @@ def sync_managed_config(
     """
 
     default_text = default_config_file.read_text(encoding="utf-8")
-    default_data = tomllib.loads(default_text)
+    default_data = _parse_toml(default_text, default_config_file)
 
     # Premier lancement : on copie simplement le config du package
     if not system_config_file.exists():
@@ -66,7 +84,7 @@ def sync_managed_config(
         return
 
     user_text = system_config_file.read_text(encoding="utf-8")
-    user_data = tomllib.loads(user_text)
+    user_data = _parse_toml(user_text, system_config_file)
 
     # On vérifie si une option technique a changé
     changed = any(user_data.get(key) != default_data.get(key) for key in MANAGED_KEYS)
@@ -116,8 +134,7 @@ def load_config() -> Config:
             f"The default config.toml could not be found at {default_config_file}"
         )
 
-    with open(default_config_file, "rb") as f:
-        config_dict = tomllib.load(f)
+    config_dict = _load_toml(default_config_file)
 
     # 2. Determine user config path
     # Order of priority:
@@ -132,11 +149,9 @@ def load_config() -> Config:
 
     user_config_data = {}
     if local_config.exists():
-        with open(local_config, "rb") as f:
-            user_config_data = tomllib.load(f)
+        user_config_data = _load_toml(local_config)
     elif system_config_file.exists():
-        with open(system_config_file, "rb") as f:
-            user_config_data = tomllib.load(f)
+        user_config_data = _load_toml(system_config_file)
     else:
         # Recreate default config if not found anywhere
         from shutil import copy
@@ -190,5 +205,28 @@ def load_config() -> Config:
     return Config(**config_dict)
 
 
-# Exported config instance
-config = load_config()
+# The exported ``config`` singleton is loaded lazily through the module
+# ``__getattr__`` below (PEP 562): importing this module — and therefore
+# the package — never reads the disk, so a malformed config.toml only
+# raises, with a message naming the file, on first access to ``config``.
+_config: Config | None = None
+
+if TYPE_CHECKING:
+    config: Config
+
+
+def _get_config() -> Config:
+    global _config
+    if _config is None:
+        _config = load_config()
+    return _config
+
+
+def __getattr__(name: str) -> Any:
+    if name == "config":
+        return _get_config()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), "config"])

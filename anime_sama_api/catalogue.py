@@ -1,9 +1,9 @@
 import asyncio
 import logging
 import re
+import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
-from html import unescape
 from typing import Literal, get_args
 
 from httpx import AsyncClient
@@ -11,13 +11,14 @@ from httpx import AsyncClient
 from .langs import Lang, flags
 from .season import Season
 from .site_http import (
+    OwnedClientMixin,
     SiteRequestError,
     error_for_response,
     get_with_retries,
     is_definitive_failure,
     is_redirect_status,
 )
-from .utils import remove_some_js_comments
+from .utils import clean_html, remove_some_js_comments
 
 Type = Literal["Anime", "Film", "Scans", "Webtoon", "Autres"]
 State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
@@ -25,7 +26,7 @@ State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
 logger = logging.getLogger(__name__)
 
 
-class Catalogue:
+class Catalogue(OwnedClientMixin):
     def __init__(
         self,
         url: str,
@@ -50,7 +51,7 @@ class Catalogue:
 
         self.url = url + "/" if url[-1] != "/" else url
         self.site_url = "/".join(url.split("/")[:3]) + "/"
-        self.client = client or AsyncClient()
+        self._init_client(client)
 
         self.name = name or url.split("/")[-2]
 
@@ -100,6 +101,7 @@ class Catalogue:
                 name=name,
                 series_name=self.name,
                 client=self.client,
+                sleep=self._sleep,
             )
             for name, link in seasons
         ]
@@ -120,14 +122,9 @@ class Catalogue:
                 block,
                 re.IGNORECASE | re.DOTALL,
             ):
-                clean_label = self._clean_html(label).casefold()
-                values.setdefault(clean_label, []).append(self._clean_html(value))
+                clean_label = clean_html(label).casefold()
+                values.setdefault(clean_label, []).append(clean_html(value))
         return values
-
-    # TODO: move to utils
-    @staticmethod
-    def _clean_html(value: str) -> str:
-        return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]*>", " ", value))).strip()
 
     async def news(self) -> str:
         search = re.findall(r"Actualité.+?>(.+?)<", await self.page())
@@ -170,6 +167,7 @@ class Catalogue:
                 match = re.search(r"\b(?:19|20)\d{2}\b", value)
                 if match:
                     return int(match.group(0))
+        return None
 
     async def episode_count(self) -> int | None:
         info = await self._info_values()
@@ -177,14 +175,21 @@ class Catalogue:
             match = re.search(r"\d+", value)
             if match:
                 return int(match.group(0))
+        return None
 
-    # Currently not provided by Anime Sama. We consider this as deprecated: TODO add a warning
     async def chapter_count(self) -> int | None:
+        """Deprecated: Anime-Sama no longer provides chapter counts."""
+        warnings.warn(
+            "chapter_count is deprecated: Anime-Sama no longer provides chapter counts",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         info = await self._info_values()
         for value in info.get("chapitres", []):
             match = re.search(r"\d+", value)
             if match:
                 return int(match.group(0))
+        return None
 
     async def creator(self) -> str:
         info = await self._info_values()
@@ -215,7 +220,7 @@ class Catalogue:
         if not match:
             return ""
 
-        return self._clean_html(match.group(1))
+        return clean_html(match.group(1))
 
     async def synopsis(self) -> str:
         page = await self.page()
@@ -228,7 +233,7 @@ class Catalogue:
         if not synopsis:
             return ""
 
-        return self._clean_html(synopsis.group(1))
+        return clean_html(synopsis.group(1))
 
     async def is_mature(self) -> bool:
         """Return True if the catalogue contain a warning about adult content"""
@@ -272,4 +277,5 @@ class Catalogue:
         return self.url == value.url
 
     def __hash__(self) -> int:
-        return hash(self.url + self.name + "".join(self.alternative_names))
+        # __eq__ compares URLs only, so the hash must too.
+        return hash(self.url)

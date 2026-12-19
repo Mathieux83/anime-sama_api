@@ -1,29 +1,45 @@
 import logging
 import re
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable
 from dataclasses import dataclass
-from typing import Any
 from urllib.parse import urlparse, urlsplit
 
 from httpx import HTTPError
 
 from .langs import Lang, LangId, flags, id2lang, lang2ids
-from .link_resolver import LinkError, RateLimitedError, validate_url
+from .link_resolver import LinkError, LinkResolver, RateLimitedError, validate_url
 
 logger = logging.getLogger(__name__)
 
 
 class Players(list[str]):
-    def __init__(self, *args: Sequence[Any], **kwargs: dict[Any, Any]):
-        super().__init__(*args, **kwargs)
-        self.swapPlayers()
+    def __init__(self, players: Iterable[str] = ()) -> None:
+        super().__init__(players)
+        self._resolver: LinkResolver | None = None
+        self.swap_players()
         for index, _ in enumerate(self):
             self[index] = self[index].replace("vidmoly.to", "vidmoly.net")
 
-    def swapPlayers(self) -> None:
+    @property
+    def resolver(self) -> LinkResolver | None:
+        """The link resolver backing deferred players, if any.
+
+        Plain ``Players`` hold direct URLs and return ``None``;
+        :class:`DeferredPlayers` always carries a resolver.
+        """
+        return self._resolver
+
+    @resolver.setter
+    def resolver(self, resolver: LinkResolver) -> None:
+        self._resolver = resolver
+
+    def swap_players(self) -> None:
         if len(self) < 2:
             return
         self[0], self[1] = (self[1], self[0])
+
+    # Compatibility alias: the pre-rename public name keeps working.
+    swapPlayers = swap_players
 
     def sort_and_filter(
         self, prefer_players: list[str], ban_players: list[str]
@@ -62,9 +78,14 @@ class Languages(dict[LangId, Players]):
             availables[id2lang[lang_id]].append(players)
         return availables
 
-    def consume_player(self, prefer_languages, prefer_players, ban_players):
+    def consume_player(
+        self,
+        prefer_languages: list[Lang],
+        prefer_players: list[str],
+        ban_players: list[str],
+    ) -> Generator[str]:
         available = self.availables
-        seen_urls = set()
+        seen_urls: set[str] = set()
         for language in ordered_languages(prefer_languages, available):
             for players in available.get(language, []):
                 for url in players.sort_and_filter(prefer_players, ban_players):
@@ -138,11 +159,25 @@ class Episode:
 
 
 class DeferredPlayers(Players):
-    def __init__(self, references, resolver):
+    def __init__(self, references: Iterable[str], resolver: LinkResolver) -> None:
+        # Bypass Players.__init__: deferred references are not player URLs,
+        # so the swap/vidmoly rewriting must not apply to them.
         list.__init__(self, references)
         self.resolver = resolver
 
-    def sort_and_filter(self, prefer_players, ban_players):
+    @property
+    def resolver(self) -> LinkResolver:  # type: ignore[override]
+        # DeferredPlayers always carries the resolver set in __init__.
+        assert self._resolver is not None
+        return self._resolver
+
+    @resolver.setter
+    def resolver(self, resolver: LinkResolver) -> None:
+        self._resolver = resolver
+
+    def sort_and_filter(
+        self, prefer_players: list[str], ban_players: list[str]
+    ) -> list[str]:
         raise RuntimeError(
             "Liens différés : utiliser Episode.aconsume_player() ou la CLI."
         )

@@ -2,12 +2,22 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Protocol
 
 from rich import print
 
-from anime_sama_api.cli.config import config
-from anime_sama_api.episode import Episode
+from anime_sama_api.cli import config as config_module
 from anime_sama_api.langs import Lang
+
+
+class PlayableEpisode(Protocol):
+    """Anything ``play_episode`` can play: it only needs ``best()``.
+
+    ``Episode`` satisfies this, and so does the resolved-URL wrapper
+    built by the play menu.
+    """
+
+    def best(self, prefer_languages: list[Lang]) -> str | None: ...
 
 
 def open_silent_process(command: list[str]) -> subprocess.Popen[bytes]:
@@ -25,7 +35,7 @@ def open_silent_process(command: list[str]) -> subprocess.Popen[bytes]:
 
 
 def play_episode(
-    episode: Episode,
+    episode: PlayableEpisode,
     prefer_languages: list[Lang],
     args: list[str] | None = None,
 ) -> subprocess.Popen[bytes] | None:
@@ -34,7 +44,7 @@ def play_episode(
         print("[red]No player available")
         return None
 
-    player_command = config.internal_player_command + [best]
+    player_command = config_module.config.internal_player_command + [best]
     if args is not None:
         player_command += args
 
@@ -49,7 +59,7 @@ def play_episode(
 
 
 def play_file(path: Path, args: list[str] | None = None) -> subprocess.Popen[bytes]:
-    player_command = config.internal_player_command + [str(path)]
+    player_command = config_module.config.internal_player_command + [str(path)]
     if args is not None:
         player_command += args
 

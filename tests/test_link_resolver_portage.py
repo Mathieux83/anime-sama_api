@@ -1,6 +1,10 @@
 import ast
 import unittest
 from pathlib import Path
+from typing import cast
+
+import httpx
+import pytest
 
 from anime_sama_api.link_resolver import (
     LinkError,
@@ -8,6 +12,10 @@ from anime_sama_api.link_resolver import (
     RateLimitedError,
     parse_page,
 )
+from anime_sama_api.site_http import SiteRequestError
+from tests.helpers import make_sleep_recorder
+
+pytest_plugins = ("pytest_asyncio",)
 
 HTML = """<script>var eps1 = ["wrong"];</script>
 <script data-source="bdd">var eps1 = ["lien:11", "lien:12", ""];
@@ -53,7 +61,9 @@ class Client:
 class Tests(unittest.IsolatedAsyncioTestCase):
     def resolver(self, responses):
         client = Client(responses)
-        resolver = LinkResolver(client, "https://example.test/saison1/vostfr/")
+        resolver = LinkResolver(
+            cast(httpx.AsyncClient, client), "https://example.test/saison1/vostfr/"
+        )
         resolver.data, resolver.min_interval = parse_page(HTML), 0
         return resolver, client
 
@@ -145,3 +155,220 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- Seam integration: counting tests over MockTransport ---
+
+PAGE_URL = "https://example.test/saison1/vostfr/"
+
+
+def make_resolver(client, fake_sleep):
+    resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+    resolver.data = parse_page(HTML)
+    return resolver
+
+
+@pytest.mark.asyncio
+async def test_load_recovers_after_transient_500():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(500, text="server error")
+        return httpx.Response(200, text=HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+        text = await resolver.load()
+
+    assert text == HTML
+    data = resolver.data
+    assert data is not None
+    assert data.token == "fresh-token"
+    assert len(requests) == 2
+    assert delays == [0.5]
+
+
+@pytest.mark.asyncio
+async def test_load_raises_site_request_error_on_404():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(404, text="not found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="404"):
+            await resolver.load()
+
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_load_raises_site_request_error_after_persistent_500():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(500, text="server error")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="500"):
+            await resolver.load()
+
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_load_follows_redirect_and_updates_page_url():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/saison1/vostfr/":
+            return httpx.Response(
+                302, headers={"Location": "https://example.test/saison1/final/"}
+            )
+        return httpx.Response(200, text=HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+        await resolver.load()
+
+    assert resolver.page_url == "https://example.test/saison1/final/"
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_api_call_preserves_referer_and_seam_timeout():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"u": "https://video.test/2"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        assert await resolver.resolve("lien:12") == "https://video.test/2"
+
+    assert len(requests) == 1
+    assert requests[0].headers["referer"] == PAGE_URL
+    assert requests[0].extensions["timeout"] == {
+        "connect": 10.0,
+        "read": 10.0,
+        "write": 10.0,
+        "pool": 10.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_resolve_429_is_immediate_single_attempt():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "60"}, text="slow down")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        with pytest.raises(RateLimitedError, match="60"):
+            await resolver.resolve("lien:12")
+
+    # attempts=1 through the seam: no seam retry, no resolver retry.
+    assert len(requests) == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_recovers_after_api_500_via_resolver_retry():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(500, text="server error")
+        return httpx.Response(200, json={"u": "https://video.test/2"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        assert await resolver.resolve("lien:12") == "https://video.test/2"
+
+    assert len(requests) == 2
+    assert delays == [1]
+
+
+@pytest.mark.asyncio
+async def test_resolve_refreshes_token_on_expire():
+    _delays, fake_sleep = make_sleep_recorder()
+    api_requests = []
+    page_requests = []
+
+    def handler(request):
+        if request.url.path == "/api/lien.php":
+            api_requests.append(request)
+            if len(api_requests) == 1:
+                return httpx.Response(200, json={"erreur": "expire"})
+            return httpx.Response(200, json={"u": "https://video.test/2"})
+        page_requests.append(request)
+        return httpx.Response(200, text=HTML.replace("fresh-token", "renewed-token"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        assert await resolver.resolve("lien:12") == "https://video.test/2"
+
+    assert len(api_requests) == 2
+    assert len(page_requests) == 1
+    assert api_requests[-1].url.params["j"] == "renewed-token"
+
+
+@pytest.mark.asyncio
+async def test_resolve_cache_avoids_second_api_call():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"u": "https://video.test/2"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        await resolver.resolve("lien:12")
+        await resolver.resolve("lien:12")
+
+    assert len(requests) == 1
+
+
+def test_parse_page_token_is_empty_string_for_direct_urls_without_token():
+    html = '<script data-source="bdd">var eps1 = ["https://video.test/1"];</script>'
+    data = parse_page(html)
+    assert data.token == ""
+
+
+@pytest.mark.asyncio
+async def test_data_is_none_before_load_and_set_after():
+    _delays, fake_sleep = make_sleep_recorder()
+
+    def handler(request):
+        return httpx.Response(200, text=HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+        # Reading data before load() returns None; it never raises
+        # and never triggers a fetch.
+        assert resolver.data is None
+        await resolver.load()
+        data = resolver.data
+        assert data is not None
+        assert data.token == "fresh-token"
+        resolver.data = None
+        assert resolver.data is None

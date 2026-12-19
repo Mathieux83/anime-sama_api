@@ -21,6 +21,12 @@ You can simply install it with (note that you can use tools like pipx to isolate
 pip install anime-sama-cli-api
 ```
 
+For the CLI (downloader included), install the `cli` extra instead:
+
+```bash
+pip install 'anime-sama-cli-api[cli]'
+```
+
 And to run it:
 
 ```bash
