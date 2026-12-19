@@ -10,7 +10,13 @@ from httpx import AsyncClient
 
 from .langs import Lang, flags
 from .season import Season
-from .site_http import SiteRequestError, error_for_response, get_with_retries
+from .site_http import (
+    SiteRequestError,
+    error_for_response,
+    get_with_retries,
+    is_definitive_failure,
+    is_redirect_status,
+)
 from .utils import remove_some_js_comments
 
 Type = Literal["Anime", "Film", "Scans", "Webtoon", "Autres"]
@@ -63,15 +69,20 @@ class Catalogue:
         if self._page_error is not None:
             raise self._page_error
 
-        try:
-            response = await get_with_retries(self.client, self.url, sleep=self._sleep)
-        except SiteRequestError as exc:
-            self._page_error = exc
-            raise
+        # Errors raised by get_with_retries are transient (transport
+        # failures and 5xx after retries): never remember them, so a
+        # later call re-issues a GET and can recover.
+        response = await get_with_retries(
+            self.client, self.url, sleep=self._sleep, follow_redirects=True
+        )
 
-        if response.is_error or response.is_redirect:
-            self._page_error = error_for_response(response)
-            raise self._page_error
+        if response.is_error or is_redirect_status(response):
+            error = error_for_response(response)
+            # Only definitive failures are remembered; transient
+            # statuses re-issue a GET on the next call.
+            if is_definitive_failure(response.status_code):
+                self._page_error = error
+            raise error
 
         self._page = response.text
         return self._page

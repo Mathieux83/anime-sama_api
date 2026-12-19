@@ -335,13 +335,15 @@ async def test_catalogue_page_recovers_from_timeout():
 
 
 @pytest.mark.asyncio
-async def test_catalogue_page_remembers_persistent_500():
+async def test_catalogue_page_recovers_after_transient_500():
     _delays, fake_sleep = make_sleep_recorder()
     requests = []
 
     def handler(request):
         requests.append(request)
-        return httpx.Response(500, text="server error")
+        if len(requests) <= 3:
+            return httpx.Response(500, text="server error")
+        return httpx.Response(200, text=CATALOGUE_HTML)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
@@ -350,11 +352,37 @@ async def test_catalogue_page_remembers_persistent_500():
         assert "500" in str(first.value)
         assert len(requests) == 3
 
-        # The failure is remembered: later calls raise without a new GET.
-        with pytest.raises(SiteRequestError) as second:
+        # A transient 500 is not remembered: the next call re-issues a
+        # GET and recovers once the site is back.
+        assert await catalogue.page() == CATALOGUE_HTML
+        assert len(requests) == 4
+
+        # The recovered page is cached: no further GET.
+        assert await catalogue.page() == CATALOGUE_HTML
+        assert len(requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_recovers_after_transient_timeouts():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) <= 3:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200, text=CATALOGUE_HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError):
             await catalogue.page()
-        assert second.value is first.value
         assert len(requests) == 3
+
+        # Transport failures are not remembered either: the next call
+        # re-issues a GET and recovers.
+        assert await catalogue.page() == CATALOGUE_HTML
+        assert len(requests) == 4
 
 
 @pytest.mark.asyncio
@@ -378,6 +406,29 @@ async def test_catalogue_page_404_fails_immediately_and_is_remembered():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [408, 429])
+async def test_catalogue_page_recovers_after_retryable_4xx(status):
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(status, text="retry later")
+        return httpx.Response(200, text=CATALOGUE_HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match=str(status)):
+            await catalogue.page()
+        assert len(requests) == 1
+
+        # 408/429 are transient: the next call re-issues a GET.
+        assert await catalogue.page() == CATALOGUE_HTML
+        assert len(requests) == 2
+
+
+@pytest.mark.asyncio
 async def test_catalogue_accessors_raise_instead_of_returning_empty_on_failure():
     _delays, fake_sleep = make_sleep_recorder()
     requests = []
@@ -390,11 +441,12 @@ async def test_catalogue_accessors_raise_instead_of_returning_empty_on_failure()
         catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
         with pytest.raises(SiteRequestError):
             await catalogue.seasons()
-        # Another accessor raises the same remembered error, still no new GET.
+        # Another accessor raises too instead of returning empty; the
+        # transient 500 is not remembered, so it re-issues its GETs.
         with pytest.raises(SiteRequestError):
             await catalogue.news()
 
-    assert len(requests) == 3
+    assert len(requests) == 6
 
 
 SITE_URL = "https://example.test/"
@@ -542,6 +594,27 @@ async def test_new_episodes_raises_on_homepage_404():
 
 
 @pytest.mark.asyncio
+async def test_new_episodes_raises_on_homepage_redirect_without_location():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(302, text="redirect-body")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="302"):
+            await anime_sama.new_episodes()
+        # The redirect body is never treated as the homepage: the
+        # next call re-issues a GET and raises again.
+        with pytest.raises(SiteRequestError, match="302"):
+            await anime_sama.new_episodes()
+
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
 async def test_new_episodes_returns_empty_when_section_missing():
     _delays, fake_sleep = make_sleep_recorder()
 
@@ -572,6 +645,54 @@ def test_error_for_response_without_request_does_not_crash():
 
     assert isinstance(error, SiteRequestError)
     assert "404" in str(error)
+
+
+def test_error_for_response_redirect_names_location_and_find_site_url():
+    error = site_http.error_for_response(
+        httpx.Response(
+            302,
+            headers={"Location": "https://new.example.test/catalogue/test/"},
+            text="redirect-body",
+        )
+    )
+
+    assert isinstance(error, SiteRequestError)
+    assert "302" in str(error)
+    assert "https://new.example.test/catalogue/test/" in str(error)
+    assert "find_site_url" in str(error)
+    assert "try again later" not in str(error)
+
+
+def test_error_for_response_redirect_without_location_suggests_find_site_url():
+    error = site_http.error_for_response(httpx.Response(302, text="redirect-body"))
+
+    assert isinstance(error, SiteRequestError)
+    assert "302" in str(error)
+    assert "find_site_url" in str(error)
+    assert "try again later" not in str(error)
+
+
+def test_error_for_response_definitive_404_does_not_suggest_retrying():
+    error = site_http.error_for_response(httpx.Response(404, text="not found"))
+
+    assert "404" in str(error)
+    assert "try again later" not in str(error)
+
+
+def test_error_for_response_transient_429_still_suggests_retrying():
+    error = site_http.error_for_response(httpx.Response(429, text="slow down"))
+
+    assert "429" in str(error)
+    assert "try again later" in str(error)
+
+
+def test_error_for_response_304_without_location_does_not_claim_a_redirect():
+    error = site_http.error_for_response(httpx.Response(304))
+
+    assert "304" in str(error)
+    assert "redirect" not in str(error)
+    assert "find_site_url" in str(error)
+    assert "try again later" not in str(error)
 
 
 @pytest.mark.asyncio
@@ -637,6 +758,32 @@ def test_site_request_error_is_exported_from_package():
     assert issubclass(ExportedSiteRequestError, httpx.HTTPError)
 
 
+@pytest.mark.asyncio
+async def test_catalogue_failure_is_catchable_as_httpx_http_error():
+    _delays, fake_sleep = make_sleep_recorder()
+
+    def handler(request):
+        return httpx.Response(500, text="server error")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        # Compatibility contract: callers catching httpx.HTTPError keep
+        # working on catalogue failures.
+        with pytest.raises(httpx.HTTPError):
+            await catalogue.page()
+
+
+@pytest.mark.asyncio
+async def test_search_failure_is_catchable_as_httpx_http_error():
+    _delays, fake_sleep = make_sleep_recorder()
+    handler, _requests, _state = make_search_handler(page1_status=404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(httpx.HTTPError):
+            await anime_sama.search("test")
+
+
 def make_redirecting_catalogue_handler():
     requests = []
 
@@ -668,17 +815,125 @@ async def test_catalogue_page_follows_redirect_when_client_allows():
 
 
 @pytest.mark.asyncio
-async def test_catalogue_page_raises_on_unfollowed_redirect():
+async def test_catalogue_page_follows_redirect_with_default_client():
     _delays, fake_sleep = make_sleep_recorder()
-    handler, requests = make_redirecting_catalogue_handler()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.host == "old.example.test":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://new.example.test/catalogue/test/"},
+                text="redirect-body",
+            )
+        return httpx.Response(200, text=CATALOGUE_HTML)
+
+    # Default client (follow_redirects=False): the library follows the
+    # domain migration itself.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(
+            "https://old.example.test/catalogue/test/",
+            client=client,
+            sleep=fake_sleep,
+        )
+        assert await catalogue.page() == CATALOGUE_HTML
+
+    assert [request.url.host for request in requests] == [
+        "old.example.test",
+        "new.example.test",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_raises_on_redirect_without_location():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(302, text="redirect-body")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
-        with pytest.raises(SiteRequestError, match="301"):
+        with pytest.raises(SiteRequestError, match="302"):
             await catalogue.page()
-        # The redirect failure is remembered like any other page failure.
-        with pytest.raises(SiteRequestError, match="301"):
+        # The redirect body is never cached as a page: the next call
+        # re-issues a GET and raises again.
+        with pytest.raises(SiteRequestError, match="302"):
             await catalogue.page()
+
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_redirect_message_names_location_and_find_site_url():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        # 300 is not followed by httpx even with follow_redirects=True,
+        # so this exercises the residual-3xx message end to end.
+        return httpx.Response(
+            300,
+            headers={"Location": "https://new.example.test/catalogue/test/"},
+            text="redirect-body",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError) as excinfo:
+            await catalogue.page()
+        with pytest.raises(SiteRequestError):
+            await catalogue.page()
+
+    message = str(excinfo.value)
+    assert "https://new.example.test/catalogue/test/" in message
+    assert "find_site_url" in message
+    assert "try again later" not in message
+    # A residual 3xx is transient: the second call re-issued a GET.
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_raises_immediately_on_redirect_loop():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        # The site redirects to itself forever: following the chain
+        # exhausts httpx's redirect budget.
+        return httpx.Response(302, headers={"Location": str(request.url)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError) as excinfo:
+            await catalogue.page()
+
+    message = str(excinfo.value)
+    assert "redirect loop" in message
+    assert "find_site_url" in message
+    assert "try again later" not in message
+    # A single redirect chain (httpx allows 20 follows), never retried:
+    # a loop does not heal between attempts.
+    assert len(requests) <= 21
+
+
+@pytest.mark.asyncio
+async def test_search_raises_on_redirect_without_location():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(302, text="redirect-body")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="302"):
+            await anime_sama.search("test")
 
     assert len(requests) == 1
 
@@ -708,30 +963,46 @@ async def test_search_follows_redirect_when_client_allows():
 
 
 @pytest.mark.asyncio
-async def test_search_raises_on_unfollowed_redirect_page_1():
+async def test_search_follows_redirect_with_default_client():
     _delays, fake_sleep = make_sleep_recorder()
+    requests = []
 
     def handler(request):
-        return httpx.Response(
-            301,
-            headers={"Location": "https://example.test/catalogue-moved/?search=test"},
-            text="redirect-body",
-        )
+        requests.append(request)
+        if request.url.host == "old.example.test":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://new.example.test/catalogue/?search=test"},
+                text="redirect-body",
+            )
+        return httpx.Response(200, text=SEARCH_PAGE_2)
 
+    # Default client: search survives a mid-session domain migration.
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
-        with pytest.raises(SiteRequestError, match="301"):
-            await anime_sama.search("test")
+        anime_sama = AnimeSama(
+            "https://old.example.test/", client=client, sleep=fake_sleep
+        )
+        results = await anime_sama.search("test")
+
+    assert [catalogue.name for catalogue in results] == ["Beta"]
+    assert [request.url.host for request in requests] == [
+        "old.example.test",
+        "new.example.test",
+    ]
 
 
 @pytest.mark.asyncio
-async def test_search_skips_page_2_on_unfollowed_redirect(caplog):
+async def test_search_follows_page_2_redirect_with_default_client():
     _delays, fake_sleep = make_sleep_recorder()
+    requests = []
 
     def handler(request):
+        requests.append(request)
+        if request.url.path == "/catalogue-moved/":
+            return httpx.Response(200, text=SEARCH_PAGE_2)
         if request.url.params.get("page") == "2":
             return httpx.Response(
-                301,
+                302,
                 headers={"Location": "https://example.test/catalogue-moved/?page=2"},
                 text="redirect-body",
             )
@@ -739,28 +1010,55 @@ async def test_search_skips_page_2_on_unfollowed_redirect(caplog):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
-        with caplog.at_level("WARNING", logger="anime_sama_api.top_level"):
-            results = await anime_sama.search("test")
+        results = await anime_sama.search("test")
 
-    assert [catalogue.name for catalogue in results] == ["Alpha"]
-    assert any("page 2" in record.message for record in caplog.records)
+    # Page 2 is followed, not skipped: both pages contribute results.
+    assert [catalogue.name for catalogue in results] == ["Alpha", "Beta"]
+    assert len(requests) == 3
+
+
+HOMEPAGE_WITH_RELEASE = (
+    "<html><body><!-- ajouts animes -->"
+    '<div class="as-carte" data-url="/catalogue/alpha/" data-nom="Alpha" '
+    'data-img="https://example.test/alpha.jpg">'
+    '<a class="as-carte-lien" href="/catalogue/alpha/saison1/vostfr/">'
+    '<span class="as-badge as-badge-anime">Anime</span>'
+    '<img title="VOSTFR">'
+    "<h3>Alpha</h3>"
+    '<div class="as-carte-info"><span>S1 · Épisode 3</span>'
+    '<span class="as-carte-temps">Aujourd&#039;hui · 17:20</span></div>'
+    "</a></div></body></html>"
+)
 
 
 @pytest.mark.asyncio
-async def test_new_episodes_raises_on_unfollowed_homepage_redirect():
+async def test_new_episodes_follows_homepage_redirect_with_default_client():
     _delays, fake_sleep = make_sleep_recorder()
+    requests = []
 
     def handler(request):
-        return httpx.Response(
-            302,
-            headers={"Location": "https://example.test/moved-home/"},
-            text="redirect-body",
-        )
+        requests.append(request)
+        if request.url.host == "old.example.test":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://new.example.test/"},
+                text="redirect-body",
+            )
+        return httpx.Response(200, text=HOMEPAGE_WITH_RELEASE)
 
+    # Default client: new_episodes survives a homepage domain migration.
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
-        with pytest.raises(SiteRequestError, match="302"):
-            await anime_sama.new_episodes()
+        anime_sama = AnimeSama(
+            "https://old.example.test/", client=client, sleep=fake_sleep
+        )
+        episodes = await anime_sama.new_episodes()
+
+    assert [episode.series_name for episode in episodes] == ["Alpha"]
+    assert [episode.episode_name for episode in episodes] == ["S1 · Épisode 3"]
+    assert [request.url.host for request in requests] == [
+        "old.example.test",
+        "new.example.test",
+    ]
 
 
 @pytest.mark.asyncio
