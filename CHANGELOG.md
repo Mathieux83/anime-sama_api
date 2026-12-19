@@ -158,6 +158,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `config.toml`, an `internal_player_command` with an unbalanced
   quote, an unknown config key, or an unreadable config file all
   surface as `ConfigError`.
+- Episode-name formats carrying invalid argument types no longer
+  crash the CLI with a traceback: a non-string `newSPF` argument
+  (for example `newSPF(3)`), a `newSP` argument that is neither a
+  non-blank string nor a non-negative integer (`bool` excluded, so
+  `newSP(3.0)` and `newSP(True)` are rejected too), and fractional,
+  boolean, negative, or reversed `creerListe`/`finirListe` bounds
+  now raise `EpisodeDataUnavailableError` naming the format and
+  the page URL.
+  Oversized `creerListe` ranges are capped at the season's episode
+  count instead of allocating an unbounded name list, and error
+  messages name the correct page URL even when the season URL has
+  no trailing slash.
 
 
 ## [0.4.1.4] - 2026-12-19

@@ -195,11 +195,57 @@ class Season(OwnedClientMixin):
         width = len(str(number_of_episodes_max))
         return [f"Episode {n}{' ' * (width - len(str(n)))}" for n in range(start, stop)]
 
+    @staticmethod
+    def _call_label(function: str, inner: str) -> str:
+        """``function(inner)`` label for error messages, safely truncated."""
+        label = f"{function}({inner})"
+        return label if len(label) <= 80 else label[:77] + "..."
+
+    def _episode_number(self, function: str, value: object, page_url: str) -> int:
+        """Integer episode number from a call argument.
+
+        Accepts ints, integral floats, and numeric strings (the
+        historical ``int()`` leniency); anything else — booleans,
+        fractional floats, non-scalars — is an unsupported format.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise self._unsupported_episode_format(
+                self._call_label(function, repr(value)), page_url
+            )
+        if isinstance(value, float) and not value.is_integer():
+            raise self._unsupported_episode_format(
+                self._call_label(function, repr(value)), page_url
+            )
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            raise self._unsupported_episode_format(
+                self._call_label(function, repr(value)), page_url
+            ) from None
+
     def _special_episode_name(self, function: str, args: tuple, page_url: str) -> str:
-        """Name for a newSP/newSPF call; both need their one argument."""
+        """Name for a newSP/newSPF call; both need their one argument.
+
+        ``newSPF`` carries the full episode name, so its argument
+        must be a non-blank string. ``newSP`` carries a suffix, so
+        its argument must be a non-blank string or a non-negative
+        integer. Anything else is an unsupported format: returning
+        it unchecked would put a non-string (or garbage) name on
+        the episode and crash downstream.
+        """
         if not args:
             raise self._unsupported_episode_format(f"{function}()", page_url)
-        return f"Episode {args[0]}" if function == "newSP" else args[0]
+        value = args[0]
+        if function == "newSPF":
+            if isinstance(value, str) and value.strip():
+                return value
+        elif (isinstance(value, str) and value.strip()) or (
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        ):
+            return f"Episode {value}"
+        raise self._unsupported_episode_format(
+            self._call_label(function, repr(value)), page_url
+        )
 
     def _episode_names_from_call(
         self,
@@ -222,20 +268,34 @@ class Season(OwnedClientMixin):
                 case "creerListe":
                     if len(args) < 2:
                         return [], False
+                    start = self._episode_number(function, args[0], page_url)
+                    end = self._episode_number(function, args[1], page_url)
+                    if start < 0 or end < start:
+                        raise self._unsupported_episode_format(
+                            self._call_label(function, f"{start}, {end}"), page_url
+                        )
+                    # Cap the generated names at the episodes still
+                    # missing: names beyond the player rows are
+                    # dropped when merging anyway, so an oversized
+                    # range must not allocate an unbounded list.
+                    remaining = max(0, number_of_episodes - names_so_far)
+                    stop = min(end + 1, start + remaining)
                     return (
-                        self._episode_name_range(
-                            int(args[0]), int(args[1]) + 1, number_of_episodes_max
-                        ),
+                        self._episode_name_range(start, stop, number_of_episodes_max),
                         False,
                     )
                 case "finirListe" | "finirListeOP":
                     if not args:
                         return [], True
+                    start = self._episode_number(function, args[0], page_url)
+                    if start < 0:
+                        raise self._unsupported_episode_format(
+                            self._call_label(function, repr(args[0])), page_url
+                        )
+                    remaining = max(0, number_of_episodes - names_so_far)
                     return (
                         self._episode_name_range(
-                            int(args[0]),
-                            int(args[0]) + number_of_episodes - names_so_far,
-                            number_of_episodes_max,
+                            start, start + remaining, number_of_episodes_max
                         ),
                         True,
                     )
@@ -262,14 +322,13 @@ class Season(OwnedClientMixin):
             remove_some_js_comments(page.html),
             re.DOTALL,
         )
+        page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
         if not functions:
             raise EpisodeDataUnavailableError(
-                f"Could not find episode names for {self.series_name} - {self.name} ({self.url + page.lang_id}/)."
+                f"Could not find episode names for {self.series_name} - {self.name} ({page_url})."
             )
         functions = functions[-1]
         functions_list = split_and_strip(functions, (";", "\n"))[:-1]
-
-        page_url = self.url + page.lang_id + "/"
         episodes_name: list[str] = []
         for function in functions_list:
             if function.startswith("//"):
