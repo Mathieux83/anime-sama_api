@@ -10,7 +10,7 @@
 - [x] Config
 - [ ] Tests (ie: search that doesn't exist)
 - [x] Make a package
-- [ ] Implement all NotImplemented
+- [x] Implement all NotImplemented (stubs removed in 0.4.2.0)
 - [x] Auto detect download folder and config folder, see https://stackoverflow.com/questions/35851281/python-finding-the-users-downloads-folder and appdirs (pypi)
 - [ ] Add new {} for episode_path
 - [x] Select a range of seasons to download

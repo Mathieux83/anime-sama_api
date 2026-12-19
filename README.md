@@ -87,7 +87,10 @@ comments):
 - `episode_path`: how downloads are organized, using `{series}`,
   `{season}`, `{episode}` and `{release_year_parentheses}`.
 - `internal_player_command`: the external player used in play mode
-  (default: `"mpv"`).
+  (default: `"mpv"`). It accepts a string or a TOML list of strings;
+  in string form, program paths containing spaces (for example
+  `C:\Program Files\mpv.exe`) and quoted arguments such as
+  `--title="a b"` are kept as single tokens.
 - `[players_hostname]`: `prefers` ranks player hostnames first,
   `bans` excludes hostnames.
 

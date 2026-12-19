@@ -7,7 +7,7 @@ import pytest
 
 from anime_sama_api.episode import DeferredPlayers
 from anime_sama_api.link_resolver import RateLimitedError
-from anime_sama_api.season import EpisodeDataUnavailableError, Season
+from anime_sama_api.season import EpisodeDataUnavailableError, Season, SeasonLangPage
 from anime_sama_api.site_http import SiteRequestError
 from tests.helpers import make_sleep_recorder
 
@@ -260,7 +260,25 @@ def make_html_with_names_script(calls: str) -> str:
         ("creerListe('un', 2);", "creerListe"),
         ("newSP();", "newSP"),
         ("newSPF();", "newSPF"),
+        ("newSPF(3);", "newSPF"),
+        ("newSPF(['Film']);", "newSPF"),
+        ("newSPF('  ');", "newSPF"),
+        ("newSP([1, 2]);", "newSP"),
+        ("newSP((1, 2));", "newSP"),
+        ("newSP(True);", "newSP"),
+        ("newSP(1.5);", "newSP"),
+        ("newSP(-1);", "newSP"),
+        ("newSP('');", "newSP"),
         ("creerListe(1e999, 2);", "creerListe"),
+        ("creerListe(1.5, 2);", "creerListe"),
+        ("creerListe(True, 2);", "creerListe"),
+        ("creerListe([1], 2);", "creerListe"),
+        ("creerListe(-1, 2);", "creerListe"),
+        ("creerListe(3, 1);", "creerListe"),
+        ("finirListe('un');", "finirListe"),
+        ("finirListe(1.5);", "finirListe"),
+        ("finirListe(-1);", "finirListe"),
+        ("finirListe(True);", "finirListe"),
     ],
 )
 async def test_unknown_or_malformed_episode_name_format_raises_business_error(
@@ -277,6 +295,80 @@ async def test_unknown_or_malformed_episode_name_format_raises_business_error(
     message = str(excinfo.value)
     assert fragment in message
     assert SEASON_URL + "vostfr/" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("calls", "expected"),
+    [
+        ("creerListe(1, 1);newSPF('Film');", ["Episode 1", "Film"]),
+        ("newSP('OVA');finirListe(1);", ["Episode OVA", "Episode 1"]),
+        ("newSP(3);finirListe(1);", ["Episode 3", "Episode 1"]),
+    ],
+)
+async def test_special_episode_names_are_kept(calls, expected):
+    handler, _requests, _state = make_vostfr_handler(
+        [httpx.Response(200, text=make_html_with_names_script(calls))]
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        episodes = await Season(SEASON_URL, client=client).episodes()
+
+    assert [e.name for e in episodes] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("calls", "expected"),
+    [
+        ("creerListe(2.0, 3.0);", ["Episode 2", "Episode 3"]),
+        ("creerListe('1', '2');", ["Episode 1", "Episode 2"]),
+    ],
+)
+async def test_episode_number_leniencies_are_kept(calls, expected):
+    handler, _requests, _state = make_vostfr_handler(
+        [httpx.Response(200, text=make_html_with_names_script(calls))]
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        episodes = await Season(SEASON_URL, client=client).episodes()
+
+    assert [e.name for e in episodes] == expected
+
+
+@pytest.mark.asyncio
+async def test_creer_liste_range_is_capped_at_episode_count():
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(404))
+    ) as client:
+        season = Season(SEASON_URL, name="saison1", series_name="test", client=client)
+        page = SeasonLangPage(
+            lang_id="vostfr",
+            html=make_html_with_names_script("creerListe(1, 999999999);finirListe(3);"),
+        )
+        names = season._get_episodes_names(
+            page, number_of_episodes=2, number_of_episodes_max=2
+        )
+
+    assert names == ["Episode 1", "Episode 2"]
+
+
+@pytest.mark.asyncio
+async def test_episode_format_error_url_tolerates_missing_trailing_slash():
+    handler, _requests, _state = make_vostfr_handler(
+        [httpx.Response(200, text=make_html_with_names_script("newSPF(3);"))]
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(EpisodeDataUnavailableError) as excinfo:
+            await Season(
+                "https://example.test/catalogue/test/saison1",
+                name="saison1",
+                series_name="test",
+                client=client,
+            ).episodes()
+
+    assert "https://example.test/catalogue/test/saison1/vostfr/" in str(excinfo.value)
 
 
 @pytest.mark.asyncio
