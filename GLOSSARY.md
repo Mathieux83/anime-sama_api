@@ -67,8 +67,15 @@ local run).
 A **definitive failure** is an HTTP 4xx status other than 408/429:
 retrying cannot fix it, error messages do not suggest trying again
 later, and `Catalogue.page()` remembers it instead of re-issuing the
-GET. A **transient failure** — transport errors, 5xx, 408, 429, and
-residual 3xx responses — may heal: the seam retries it with backoff,
-and it is never remembered, so a later call can recover once the
-site is back. See `is_definitive_failure` in
+GET. A **transient failure** — transport errors, 5xx, and 408/429
+responses — may heal: the seam retries it with backoff (honouring
+`Retry-After` for 408/429), and it is never remembered, so a later
+call can recover once the site is back. A **residual 3xx** (a 3xx
+left after the redirects httpx follows, such as a 300 or a 302
+without `Location`) is neither: the seam does not retry it and
+returns it immediately, and consumption paths reject it with an
+error naming its `Location` header (or its absence) and suggesting
+`find_site_url`, since its body is never a usable page. It is not
+remembered either. See `is_definitive_failure`,
+`is_redirect_status`, and `error_for_response` in
 `anime_sama_api/site_http.py`.

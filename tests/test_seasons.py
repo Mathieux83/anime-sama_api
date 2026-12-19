@@ -242,6 +242,43 @@ async def test_season_does_not_close_injected_client():
         assert not client.is_closed
 
 
+def make_html_with_names_script(calls: str) -> str:
+    return (
+        '<script data-source="bdd">var eps1 = ["lien:101", "lien:102"];'
+        'var epsJeton = "fixture-token";var epsOrdreFinal = true;</script>'
+        f"<script>resetListe();\n\t{calls}\n}}</script>"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("calls", "fragment"),
+    [
+        ("fonctionInconnue(1, 2);", "fonctionInconnue"),
+        ("creerListe(1, deux);", "creerListe"),
+        ("creerListe(1,, 2);", "creerListe"),
+        ("creerListe('un', 2);", "creerListe"),
+        ("newSP();", "newSP"),
+        ("newSPF();", "newSPF"),
+        ("creerListe(1e999, 2);", "creerListe"),
+    ],
+)
+async def test_unknown_or_malformed_episode_name_format_raises_business_error(
+    calls, fragment
+):
+    handler, _requests, _state = make_vostfr_handler(
+        [httpx.Response(200, text=make_html_with_names_script(calls))]
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(EpisodeDataUnavailableError) as excinfo:
+            await Season(SEASON_URL, client=client).episodes()
+
+    message = str(excinfo.value)
+    assert fragment in message
+    assert SEASON_URL + "vostfr/" in message
+
+
 @pytest.mark.asyncio
 async def test_episodes_without_pages_raise_clear_error():
     class EmptySeason(Season):

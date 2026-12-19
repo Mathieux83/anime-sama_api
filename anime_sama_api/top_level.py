@@ -16,9 +16,7 @@ from httpx import AsyncClient, Response
 from platformdirs import user_cache_dir
 
 from .catalogue import Catalogue, Type
-from .episode import Episode
 from .langs import Lang, flagid2lang, flags
-from .season import Season
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
@@ -434,6 +432,13 @@ async def find_site_url(
     cache_path: str | Path | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> str | None:
+    """Resolve the current Anime-Sama site URL through the provider.
+
+    Follows the provider page (crossing transfer pages) to the live
+    origin and caches it; when the provider chain fails, the cached
+    URL is revalidated against the homepage before use. Returns
+    None when the site is in maintenance or no URL can be resolved.
+    """
     owned_client = client is None
     client = client if client is not None else make_internal_client()
     try:
@@ -463,9 +468,6 @@ class EpisodeRelease:
     episode_name: str
     timestamp: datetime
 
-    def get_real_episodes(self) -> list[Episode]:
-        raise NotImplementedError
-
     @property
     def fancy_name(self) -> str:
         return (
@@ -474,6 +476,13 @@ class EpisodeRelease:
 
 
 class AnimeSama(OwnedClientMixin):
+    """Client for one Anime-Sama site origin (see ``find_site_url``).
+
+    Offers catalogue search and listing plus homepage new-episode
+    releases. Request failures raise ``SiteRequestError``; search
+    pages beyond the first are skipped with a warning instead.
+    """
+
     def __init__(
         self,
         site_url: str,
@@ -654,6 +663,7 @@ class AnimeSama(OwnedClientMixin):
             return None
 
     async def search(self, query: str) -> list[Catalogue]:
+        """Search catalogues matching *query* across every result page."""
         response = await self._fetch_search_page(query)
 
         pages_regex = re.findall(r"page=(\d+)", response.text)
@@ -680,6 +690,7 @@ class AnimeSama(OwnedClientMixin):
         return catalogues
 
     async def search_iter(self, query: str) -> AsyncIterator[Catalogue]:
+        """Yield catalogues matching *query*, streaming page by page."""
         response = await self._fetch_search_page(query)
 
         pages_regex = re.findall(r"page=(\d+)", response.text)
@@ -699,15 +710,13 @@ class AnimeSama(OwnedClientMixin):
                 yield catalogue
 
     async def catalogues_iter(self) -> AsyncIterator[Catalogue]:
+        """Yield every catalogue on the site, streaming page by page."""
         async for catalogue in self.search_iter(""):
             yield catalogue
 
     async def all_catalogues(self) -> list[Catalogue]:
+        """Return every catalogue on the site as a list."""
         return await self.search("")
-
-    async def planning(self) -> list[list[Season]]:
-        # Get from homepage, return value should be change
-        raise NotImplementedError
 
     async def new_episodes(self, now: datetime | None = None) -> list[EpisodeRelease]:
         """
@@ -716,15 +725,3 @@ class AnimeSama(OwnedClientMixin):
         section = await self._get_homepage_section("ajouts animes", 4)
         release_episodes = list(self._yield_release_episodes_from(section, now=now))
         return release_episodes[::-1]
-
-    """async def new_scans(self) -> list[Scan]:
-        raise NotImplementedError"""
-
-    async def new_content(self) -> list[Catalogue]:
-        raise NotImplementedError
-
-    async def classics(self) -> list[Catalogue]:
-        raise NotImplementedError
-
-    async def highlights(self) -> list[Catalogue]:
-        raise NotImplementedError

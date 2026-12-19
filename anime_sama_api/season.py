@@ -44,6 +44,12 @@ class SeasonLangPage:
 
 
 class Season(OwnedClientMixin):
+    """One season of a catalogue, identified by its page URL.
+
+    ``episodes()`` fetches every language page and merges them into
+    episodes with deferred player references.
+    """
+
     def __init__(
         self,
         url: str,
@@ -77,9 +83,9 @@ class Season(OwnedClientMixin):
         if response.status_code == 404:
             return None
         if response.status_code == 429:
-            delay = response.headers.get("Retry-After", "non fourni")
+            delay = response.headers.get("Retry-After", "not provided")
             raise RateLimitedError(
-                "Limitation lors du chargement HTML. Retry-After : " + delay
+                "Rate limited while loading HTML. Retry-After: " + delay
             )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
@@ -122,6 +128,14 @@ class Season(OwnedClientMixin):
                     break
 
     async def get_all_pages(self) -> list[SeasonLangPage]:
+        """Fetch every language page that carries usable episode data.
+
+        Languages answering 404 are skipped, as are pages without a
+        bdd script (logged as a warning). Raises
+        ``EpisodeDataUnavailableError`` when no language page is
+        usable, ``RateLimitedError`` on a persistent 429, and
+        ``SiteRequestError`` on other request failures.
+        """
         pages: list[SeasonLangPage] = []
         self._api_rows = {}
         for lang_id in get_args(LangId):
@@ -132,7 +146,7 @@ class Season(OwnedClientMixin):
             try:
                 data = parse_page(response.text)
             except LinkError as exc:
-                logger.warning("Page langue ignorée (%s) : %s", page_url, exc)
+                logger.warning("Language page skipped (%s): %s", page_url, exc)
                 continue
             # The sync bridge resolves through an isolated resolver
             # with a fresh client: when this season owns its client
@@ -152,12 +166,93 @@ class Season(OwnedClientMixin):
         self._map_vostfr_flag_to_missing_language(pages)
         if not pages:
             raise EpisodeDataUnavailableError(
-                "Aucune page avec données bdd exploitable : " + self.url
+                "No page with usable bdd data: " + self.url
             )
         return pages
 
     def _get_players_from(self, page: SeasonLangPage) -> list[DeferredPlayers]:
         return self._api_rows[page.lang_id]
+
+    def _unsupported_episode_format(
+        self, name: str, page_url: str
+    ) -> EpisodeDataUnavailableError:
+        return EpisodeDataUnavailableError(
+            f"Unsupported episode name format '{name}' for {self.series_name} - {self.name} ({page_url}). Anime-Sama's page structure may have changed."
+        )
+
+    @staticmethod
+    def _parse_episode_call_args(args_string: str) -> tuple | None:
+        """Literal-eval one call's arguments; None skips the call."""
+        if not args_string:
+            return ()
+        args = literal_eval(node_or_string=args_string + ",")
+        return args if type(args) is tuple else None
+
+    @staticmethod
+    def _episode_name_range(
+        start: int, stop: int, number_of_episodes_max: int
+    ) -> list[str]:
+        width = len(str(number_of_episodes_max))
+        return [f"Episode {n}{' ' * (width - len(str(n)))}" for n in range(start, stop)]
+
+    def _special_episode_name(self, function: str, args: tuple, page_url: str) -> str:
+        """Name for a newSP/newSPF call; both need their one argument."""
+        if not args:
+            raise self._unsupported_episode_format(f"{function}()", page_url)
+        return f"Episode {args[0]}" if function == "newSP" else args[0]
+
+    def _episode_names_from_call(
+        self,
+        call: str,
+        page_url: str,
+        number_of_episodes: int,
+        names_so_far: int,
+        number_of_episodes_max: int,
+    ) -> tuple[list[str], bool]:
+        """Names one resetListe call contributes; True ends the list."""
+        call_start = call.find("(")
+        function, args_string = call[:call_start], call[call_start + 1 : -1]
+        try:
+            args = self._parse_episode_call_args(args_string)
+            if args is None:
+                return [], False
+            match function:
+                case "":
+                    return [], False
+                case "creerListe":
+                    if len(args) < 2:
+                        return [], False
+                    return (
+                        self._episode_name_range(
+                            int(args[0]), int(args[1]) + 1, number_of_episodes_max
+                        ),
+                        False,
+                    )
+                case "finirListe" | "finirListeOP":
+                    if not args:
+                        return [], True
+                    return (
+                        self._episode_name_range(
+                            int(args[0]),
+                            int(args[0]) + number_of_episodes - names_so_far,
+                            number_of_episodes_max,
+                        ),
+                        True,
+                    )
+                case "newSP" | "newSPF":
+                    return [self._special_episode_name(function, args, page_url)], False
+                case name:
+                    raise self._unsupported_episode_format(name, page_url)
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+        ) as exc:
+            raise EpisodeDataUnavailableError(
+                f"Could not parse episode name format '{function}' for {self.series_name} - {self.name} ({page_url}). Anime-Sama's page structure may have changed."
+            ) from exc
 
     def _get_episodes_names(
         self, page: SeasonLangPage, number_of_episodes: int, number_of_episodes_max: int
@@ -174,58 +269,21 @@ class Season(OwnedClientMixin):
         functions = functions[-1]
         functions_list = split_and_strip(functions, (";", "\n"))[:-1]
 
-        def padding(n: int) -> str:
-            return " " * (len(str(number_of_episodes_max)) - len(str(n)))
-
-        def episode_name_range(*args) -> list[str]:
-            return [f"Episode {n}{padding(n)}" for n in range(*args)]
-
+        page_url = self.url + page.lang_id + "/"
         episodes_name: list[str] = []
         for function in functions_list:
             if function.startswith("//"):
                 continue
-            call_start = function.find("(")
-            function, args_sting = (
-                function[:call_start],
-                function[call_start + 1 : -1],
+            names, finished = self._episode_names_from_call(
+                function,
+                page_url,
+                number_of_episodes,
+                len(episodes_name),
+                number_of_episodes_max,
             )
-            if args_sting:
-                args = literal_eval(node_or_string=args_sting + ",")
-                if type(args) is not tuple:
-                    continue
-            else:
-                args = ()
-            match function:
-                case "":
-                    continue
-                case "creerListe":
-                    if len(args) < 2:
-                        continue
-                    episodes_name += episode_name_range(int(args[0]), int(args[1]) + 1)
-                case "finirListe" | "finirListeOP":
-                    if not args:
-                        break
-                    episodes_name += episode_name_range(
-                        int(args[0]),
-                        int(args[0]) + number_of_episodes - len(episodes_name),
-                    )
-                    break
-                case "newSP":
-                    if not args:
-                        raise NotImplementedError(
-                            f"Error while parsing 'newSP'.\nPlease report this to the developer with URL: {self.url + page.lang_id}/"
-                        )
-                    episodes_name.append(f"Episode {args[0]}")
-                case "newSPF":
-                    if not args:
-                        raise NotImplementedError(
-                            f"Error while parsing 'newSPF'.\nPlease report this to the developer with URL: {self.url + page.lang_id}/"
-                        )
-                    episodes_name.append(args[0])
-                case name:
-                    raise NotImplementedError(
-                        f"Error cannot parse '{name}'.\nPlease report this to the developer with URL: {self.url + page.lang_id}/"
-                    )
+            episodes_name += names
+            if finished:
+                break
         return episodes_name
 
     @staticmethod
@@ -254,6 +312,13 @@ class Season(OwnedClientMixin):
         return fusion
 
     async def episodes(self) -> list[Episode]:
+        """Return the season's episodes, merged across languages.
+
+        Raises ``EpisodeDataUnavailableError`` when episode data or
+        players cannot be retrieved or parsed (unknown or malformed
+        page formats included), and propagates ``RateLimitedError``
+        / ``SiteRequestError`` from page fetches.
+        """
         pages = await self.get_all_pages()
         if not pages:
             raise EpisodeDataUnavailableError(

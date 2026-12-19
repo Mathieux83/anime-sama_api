@@ -50,7 +50,7 @@ def extract_bdd_script(html: str) -> str:
     source = "\n".join(parser.parts)
 
     if not source.strip():
-        raise LinkError('Script <script data-source="bdd"> introuvable.')
+        raise LinkError('Script <script data-source="bdd"> not found.')
 
     return source
 
@@ -217,13 +217,13 @@ class LinkResolver:
             retry_after = response.headers.get("Retry-After")
 
             detail = (
-                f"Retry-After reçu : {retry_after}."
+                f"Retry-After received: {retry_after}."
                 if retry_after
-                else "Aucun délai Retry-After fourni par le serveur."
+                else "No Retry-After delay was provided by the server."
             )
 
             raise RateLimitedError(
-                "Anime-Sama limite actuellement les requêtes. " + detail
+                "Anime-Sama is currently rate limiting requests. " + detail
             )
 
         if response.status_code >= 400:
