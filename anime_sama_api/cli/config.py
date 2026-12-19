@@ -6,6 +6,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from shutil import copy
 from typing import TYPE_CHECKING, Any
 
 # import platformdirs for config_dir and download_dir
@@ -29,6 +30,75 @@ def _parse_toml(text: str, source: Path) -> dict[str, Any]:
 
 def _load_toml(path: Path) -> dict[str, Any]:
     return _parse_toml(path.read_text(encoding="utf-8"), path)
+
+
+_WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+_WINDOWS_PROGRAM_END = re.compile(r"\.(?:exe|bat|cmd|com)(?=\s|$)", re.IGNORECASE)
+
+
+def _split_command(text: str) -> list[str]:
+    # Double quotes group words anywhere in a token (``--title="a b"``
+    # stays one argument) and are removed; backslashes stay literal
+    # so Windows paths survive. A single quote only opens quoting at
+    # the start of a token or right after ``=``; elsewhere it is a
+    # literal apostrophe (``--title=l'episode``). ``shlex`` with
+    # posix=False only groups a quote that starts a token, hence this
+    # small tokenizer.
+    tokens: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    in_token = False
+    for char in text:
+        if quote is not None:
+            if char == quote:
+                quote = None
+            else:
+                current.append(char)
+        elif char == '"' or (char == "'" and (not current or current[-1] == "=")):
+            quote = char
+            in_token = True
+        elif char.isspace():
+            if in_token:
+                tokens.append("".join(current))
+                current = []
+                in_token = False
+        else:
+            current.append(char)
+            in_token = True
+    if quote is not None:
+        raise ConfigError(
+            f"Invalid internal_player_command {text!r}: No closing quotation"
+        )
+    if in_token:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _parse_player_command(command: str) -> list[str]:
+    """Split a string ``internal_player_command`` into argv form.
+
+    Plain commands split on whitespace (quotes group words). An
+    unquoted Windows path keeps its spaces: the program runs up to
+    its ``.exe``-style extension, or up to the first argument-looking
+    token when the path has no such extension.
+    """
+    text = command.strip()
+    if not text:
+        return []
+    if text[0] in "\"'":
+        return _split_command(text)
+    if _WINDOWS_DRIVE_PATH.match(text) or "\\" in text:
+        program_end = _WINDOWS_PROGRAM_END.search(text)
+        if program_end is not None:
+            program, rest = text[: program_end.end()], text[program_end.end() :]
+        else:
+            first_argument = re.search(r"\s+(?=-)", text)
+            if first_argument is None:
+                return [text]
+            program = text[: first_argument.start()]
+            rest = text[first_argument.start() :]
+        return [program.strip(), *_split_command(rest)]
+    return _split_command(text)
 
 
 MANAGED_KEYS = {
@@ -65,18 +135,17 @@ def sync_managed_config(
     default_config_file: Path,
     system_config_file: Path,
 ) -> None:
-    """
-    Synchronise uniquement les options techniques entre :
-    - le config.toml du package installé
-    - le config.toml utilisateur (AppData / config système)
+    """Sync only the managed technical options between two config files.
 
-    Les commentaires, lignes vides et préférences utilisateur sont conservés.
+    Copies the managed keys from the installed package's config.toml
+    into the user's config.toml (AppData / system config), preserving
+    comments, blank lines, and user preferences.
     """
 
     default_text = default_config_file.read_text(encoding="utf-8")
     default_data = _parse_toml(default_text, default_config_file)
 
-    # Premier lancement : on copie simplement le config du package
+    # First launch: simply copy the packaged config
     if not system_config_file.exists():
         system_config_file.parent.mkdir(parents=True, exist_ok=True)
         system_config_file.write_text(default_text, encoding="utf-8")
@@ -86,13 +155,13 @@ def sync_managed_config(
     user_text = system_config_file.read_text(encoding="utf-8")
     user_data = _parse_toml(user_text, system_config_file)
 
-    # On vérifie si une option technique a changé
+    # Check whether a managed technical option changed
     changed = any(user_data.get(key) != default_data.get(key) for key in MANAGED_KEYS)
 
     if not changed:
         return
 
-    # 1. Mise à jour de format et format_sort
+    # 1. Update format and format_sort
     for key in ("format", "format_sort"):
         pattern = re.compile(rf"(?m)^(\s*{key}\s*=\s*).*$")
 
@@ -103,7 +172,7 @@ def sync_managed_config(
         else:
             user_text += f'\n{key} = "{default_data[key]}"\n'
 
-    # 2. Mise à jour de la section [players_hostname]
+    # 2. Update the [players_hostname] section
     section_pattern = re.compile(r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)")
 
     default_section_match = re.search(
@@ -126,82 +195,124 @@ def sync_managed_config(
     )
 
 
-def load_config() -> Config:
-    # 1. Load default config from the package
+def _load_packaged_defaults() -> tuple[Path, dict[str, Any]]:
+    """Read the packaged default config.toml shipped with the CLI."""
     default_config_file = Path(__file__).parent / "config.toml"
     if not default_config_file.exists():
         raise FileNotFoundError(
             f"The default config.toml could not be found at {default_config_file}"
         )
+    return default_config_file, _load_toml(default_config_file)
 
-    config_dict = _load_toml(default_config_file)
 
-    # 2. Determine user config path
-    # Order of priority:
-    # - current directory (./config.toml)
-    # - system config directory (e.g. ~/AppData/Local/anime-sama_api/config.toml)
+def _load_user_config(default_config_file: Path) -> dict[str, Any]:
+    """Sync managed keys, then read the user config (local wins).
+
+    Priority: ``./config.toml`` in the current directory, then the
+    system config directory (e.g. ~/AppData/Local/anime-sama_api).
+    """
     local_config = Path("config.toml")
     system_config_dir = Path(user_config_dir("anime-sama_api", appauthor=False))
     system_config_file = system_config_dir / "config.toml"
 
-    # Synchronisation technique avant lecture de la config utilisateur
+    # Sync managed options before reading the user config
     sync_managed_config(default_config_file, system_config_file)
 
-    user_config_data = {}
     if local_config.exists():
-        user_config_data = _load_toml(local_config)
-    elif system_config_file.exists():
-        user_config_data = _load_toml(system_config_file)
-    else:
-        # Recreate default config if not found anywhere
-        from shutil import copy
+        return _load_toml(local_config)
+    if system_config_file.exists():
+        return _load_toml(system_config_file)
 
-        system_config_dir.mkdir(parents=True, exist_ok=True)
-        copy(default_config_file, system_config_file)
-        logger.info("Default config created at %s", system_config_file)
+    # Recreate default config if not found anywhere
+    system_config_dir.mkdir(parents=True, exist_ok=True)
+    copy(default_config_file, system_config_file)
+    logger.info("Default config created at %s", system_config_file)
+    return {}
 
-    # 3. Merge configs (user values override defaults)
-    config_dict.update(user_config_data)
 
-    # 4. Backward compatibility and data cleaning
-    # Languages conversion
-    new_langs: list[Lang] = []
-    for lang in config_dict.get("prefer_languages", []):
+def _normalize_languages(raw_languages: Any) -> list[Lang]:
+    """Map legacy ``VO`` to ``VOSTFR`` and drop unknown languages."""
+    languages: list[Lang] = []
+    for lang in raw_languages:
         if lang == "VO":
             lang = "VOSTFR"
         if lang in lang2ids:
-            new_langs.append(lang)
+            languages.append(lang)
         else:
             logger.warning("'%s' is not a valid language, ignoring it.", lang)
-    config_dict["prefer_languages"] = new_langs
+    return languages
 
-    # Path detection and expansion
-    raw_path = config_dict.get("download_path")
+
+def _normalize_download_path(raw_path: Any) -> Path:
+    """Expand ``~``; default to the system Downloads/Anime-Sama folder."""
     if not raw_path:
-        # Default to system Downloads / Anime-Sama if not specified
-        config_dict["download_path"] = Path(user_downloads_dir()) / "Anime-Sama"
-    else:
-        config_dict["download_path"] = Path(raw_path).expanduser()
+        return Path(user_downloads_dir()) / "Anime-Sama"
+    return Path(raw_path).expanduser()
 
-    # Internal player command string to list
-    player_cmd = config_dict.get("internal_player_command")
-    if isinstance(player_cmd, str):
-        config_dict["internal_player_command"] = player_cmd.split()
-    elif player_cmd is None:
-        config_dict["internal_player_command"] = []
 
-    # Players config mapping
-    players_data = config_dict.pop("players_hostname", {})
-    if "players" in config_dict:  # Old key removal
-        del config_dict["players"]
-    config_dict["players_config"] = PlayersConfig(**players_data)
-
-    # Spelling
-    config_dict["episode_path"] = config_dict["episode_path"].replace(
-        "{serie}", "{series}"
+def _normalize_player_command(raw_command: Any) -> list[str]:
+    """Normalize ``internal_player_command`` to argv form (list)."""
+    if isinstance(raw_command, str):
+        return _parse_player_command(raw_command)
+    if raw_command is None:
+        return []
+    if isinstance(raw_command, list) and all(
+        isinstance(part, str) for part in raw_command
+    ):
+        return raw_command
+    raise ConfigError(
+        "Invalid internal_player_command: expected a string or a list "
+        f"of strings, got {type(raw_command).__name__}"
     )
 
-    # Ensure all required keys are present for Config dataclass
+
+def _extract_players_config(config_dict: dict[str, Any]) -> PlayersConfig:
+    """Build PlayersConfig from ``players_hostname``, dropping legacy keys."""
+    players_data = config_dict.pop("players_hostname", {})
+    config_dict.pop("players", None)  # Old key removal
+    return PlayersConfig(**players_data)
+
+
+def _normalize_episode_path(episode_path: str) -> str:
+    """Fix the legacy ``{serie}`` placeholder spelling."""
+    return episode_path.replace("{serie}", "{series}")
+
+
+def load_config() -> Config:
+    try:
+        return _build_config()
+    except ConfigError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        # Any other failure while reading or validating the config
+        # files (unreadable file, unknown key, wrong value type...)
+        # surfaces as one clean error type for callers to handle.
+        raise ConfigError(f"Invalid configuration: {exc}") from exc
+
+
+def _build_config() -> Config:
+    default_config_file, config_dict = _load_packaged_defaults()
+    config_dict.update(_load_user_config(default_config_file))
+
+    # Backward compatibility and data cleaning
+    config_dict["prefer_languages"] = _normalize_languages(
+        config_dict.get("prefer_languages", [])
+    )
+    config_dict["download_path"] = _normalize_download_path(
+        config_dict.get("download_path")
+    )
+    config_dict["internal_player_command"] = _normalize_player_command(
+        config_dict.get("internal_player_command")
+    )
+    config_dict["players_config"] = _extract_players_config(config_dict)
+    config_dict["episode_path"] = _normalize_episode_path(config_dict["episode_path"])
+    max_retry_time = config_dict.get("max_retry_time")
+    if not isinstance(max_retry_time, int) or isinstance(max_retry_time, bool):
+        raise ConfigError(
+            "Invalid max_retry_time: expected an integer, got "
+            f"{type(max_retry_time).__name__}"
+        )
+
     return Config(**config_dict)
 
 

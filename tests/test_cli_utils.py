@@ -2,7 +2,12 @@ import pytest
 from pytest import fixture
 
 from anime_sama_api.cli import utils
-from anime_sama_api.cli.utils import print_selection, select_one, select_range
+from anime_sama_api.cli.utils import (
+    EmptySelectionError,
+    print_selection,
+    select_one,
+    select_range,
+)
 
 
 class InputMock:
@@ -110,12 +115,22 @@ def test_auto_select():
     assert select_range([1]) == [1]
     output.assert_exhausted()
 
-    output = print_mock("[red]No result\n")
+    # An empty selection raises instead of exiting the process; the
+    # CLI entry point turns it into a message plus exit code 1.
+    output = print_mock("")
     utils.print_func = output  # ty: ignore[invalid-assignment]
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(EmptySelectionError, match="No result"):
         select_one([])
 
-    assert excinfo.value.code == 404
+    output.assert_exhausted()
+
+
+def test_select_range_empty_raises_instead_of_exiting():
+    output = print_mock("")
+    utils.print_func = output  # ty: ignore[invalid-assignment]
+    with pytest.raises(EmptySelectionError, match="No result"):
+        select_range([])
+
     output.assert_exhausted()
 
 
@@ -130,10 +145,9 @@ def test_print_selection(choices):
     print_selection([1], print_choices=False)
     output.assert_exhausted()
 
-    output = print_mock("[red]No result\n")
+    output = print_mock("")
     utils.print_func = output  # ty: ignore[invalid-assignment]
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(EmptySelectionError, match="No result"):
         print_selection([], print_choices=False)
 
-    assert excinfo.value.code == 404
     output.assert_exhausted()

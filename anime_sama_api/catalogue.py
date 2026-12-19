@@ -3,7 +3,6 @@ import logging
 import re
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import date
 from typing import Literal, get_args
 
 from httpx import AsyncClient
@@ -27,6 +26,17 @@ logger = logging.getLogger(__name__)
 
 
 class Catalogue(OwnedClientMixin):
+    """One Anime-Sama catalogue entry (a series, film, or scan).
+
+    Metadata (``name``, ``types``, ``languages``, ``image_url``...)
+    comes from listing pages; page-backed details (``seasons()``,
+    ``synopsis()``, ``state()``...) fetch the catalogue page once
+    through the shared seam and cache it. A definitive failure
+    (4xx except 408/429) is remembered and re-raised without a new
+    GET; transient failures are retried by the seam and never
+    remembered. Failures raise ``SiteRequestError``.
+    """
+
     def __init__(
         self,
         url: str,
@@ -65,6 +75,11 @@ class Catalogue(OwnedClientMixin):
         self.image_url = image_url
 
     async def page(self) -> str:
+        """Return the catalogue page HTML, fetching and caching it once.
+
+        Raises ``SiteRequestError`` on failure; a definitive failure
+        is remembered and re-raised on later calls.
+        """
         if self._page is not None:
             return self._page
         if self._page_error is not None:
@@ -89,6 +104,7 @@ class Catalogue(OwnedClientMixin):
         return self._page
 
     async def seasons(self) -> list[Season]:
+        """Return the seasons linked from the catalogue page."""
         page_without_comments = remove_some_js_comments(string=await self.page())
 
         seasons = re.findall(
@@ -127,6 +143,7 @@ class Catalogue(OwnedClientMixin):
         return values
 
     async def news(self) -> str:
+        """Return the catalogue's news line, or "" when absent."""
         search = re.findall(r"Actualité.+?>(.+?)<", await self.page())
 
         if not search:
@@ -135,6 +152,7 @@ class Catalogue(OwnedClientMixin):
         return search[0].lstrip()
 
     async def state(self) -> str:
+        """Return the release state (a ``State`` literal), or "" when unknown."""
         info = await self._info_values()
         states = info.get("statut", [])
         if states:
@@ -145,22 +163,8 @@ class Catalogue(OwnedClientMixin):
             )
         return ""
 
-    async def broadcasting_date(self) -> date | None:
-        raise NotImplementedError
-
-        info = await self._info_values()
-        diffusions = info.get("diffusion", [])
-
-        if not diffusions:
-            return
-
-        import time
-
-        return date(
-            *(time.strptime(diffusions[0], "%d %b. %Y")[0:3])
-        )  # issue with local: %b should be interpreted with french local
-
     async def year(self) -> int | None:
+        """Return the release year from the info block, or None."""
         info = await self._info_values()
         for label in ("diffusion", "année", "année de sortie", "début"):
             for value in info.get(label, []):
@@ -170,6 +174,7 @@ class Catalogue(OwnedClientMixin):
         return None
 
     async def episode_count(self) -> int | None:
+        """Return the announced episode count, or None."""
         info = await self._info_values()
         for value in info.get("épisodes", []):
             match = re.search(r"\d+", value)
@@ -192,6 +197,7 @@ class Catalogue(OwnedClientMixin):
         return None
 
     async def creator(self) -> str:
+        """Return the creator (author) name, or "" when absent."""
         info = await self._info_values()
         creators = info.get("auteur", [])
 
@@ -201,6 +207,7 @@ class Catalogue(OwnedClientMixin):
         return creators[0]
 
     async def studio(self) -> str:
+        """Return the studio name, or "" when absent."""
         info = await self._info_values()
         studios = info.get("studio", [])
 
@@ -210,6 +217,7 @@ class Catalogue(OwnedClientMixin):
         return studios[0]
 
     async def correspondence(self) -> str:
+        """Return the episode/chapter correspondence note, or ""."""
         page = await self.page()
         match = re.search(
             r"Correspondance\s*:.*?</strong>\s*(.*?)</span>",
@@ -223,6 +231,7 @@ class Catalogue(OwnedClientMixin):
         return clean_html(match.group(1))
 
     async def synopsis(self) -> str:
+        """Return the synopsis text, or "" when absent."""
         page = await self.page()
         synopsis = re.search(
             r"""<p\b[^>]*id=["'][^"']*\bsynopsisText\b[^"']*["'][^>]*>(.*?)</p\s*>""",
@@ -246,22 +255,27 @@ class Catalogue(OwnedClientMixin):
 
     @property
     def is_anime(self) -> bool:
+        """True when the catalogue type includes "Anime"."""
         return "Anime" in self.types
 
     @property
     def is_manga(self) -> bool:
+        """True when the catalogue type includes "Scans"."""
         return "Scans" in self.types
 
     @property
     def is_film(self) -> bool:
+        """True when the catalogue type includes "Film"."""
         return "Film" in self.types
 
     @property
     def is_other(self) -> bool:
+        """True when the catalogue type includes "Autres"."""
         return "Autres" in self.types
 
     @property
     def fancy_name(self) -> str:
+        """Name with alternative names and language flags, Rich-marked up."""
         names = [""] + list(self.alternative_names) if self.alternative_names else []
         return f"{self.name}[bright_black]{' - '.join(names)} {' '.join(flags[lang] for lang in self.languages if lang != 'VOSTFR')}"
 

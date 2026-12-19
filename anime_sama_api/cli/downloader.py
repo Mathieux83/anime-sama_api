@@ -140,6 +140,16 @@ def download(
     *,
     _total_task_id: TaskID | None = None,
 ) -> bool:
+    """Download one episode with yt-dlp; return True on success.
+
+    Player URLs are tried in preference order until one downloads;
+    each attempt retries transient failures with backoff up to
+    ``max_retry_time``. Returns False when no player is available
+    or every attempt fails. ``episode_path`` is a format template
+    (``{series}``, ``{season}``, ``{episode}``,
+    ``{release_year_parentheses}``) joined under ``path``; the
+    substituted segments are sanitized.
+    """
     _ensure_progress()
     if prefer_languages is None:
         prefer_languages = ["VOSTFR"]
@@ -256,6 +266,12 @@ def multi_download(
     format_sort: str = "",
     eps_years: Sequence[int | None] | None = None,
 ) -> list[bool]:
+    """Download several episodes concurrently; return one bool per episode.
+
+    Episodes download in parallel threads (``concurrent_downloads``
+    sets the ``video``/``fragment`` worker counts); results keep
+    the input order. An empty input returns an empty list.
+    """
     if not episodes:
         return []
     concurrent_downloads = concurrent_downloads or {}
@@ -266,7 +282,7 @@ def multi_download(
     _ensure_progress()
     years = list(eps_years or [])
     years += [None] * max(0, len(episodes) - len(years))
-    batch = total_progress.add_task("Épisodes traités", total=len(episodes))
+    batch = total_progress.add_task("Episodes processed", total=len(episodes))
     with (
         Live(progress, console=console),
         ThreadPoolExecutor(
