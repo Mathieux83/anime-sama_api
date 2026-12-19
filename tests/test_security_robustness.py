@@ -154,8 +154,14 @@ def run_python(tmp_path, code, *, config_text=None):
         "NO_PROXY": "localhost,127.0.0.1",
         "no_proxy": "localhost,127.0.0.1",
     }
+    # platformdirs ignores XDG_CONFIG_HOME on Windows (known folders),
+    # so pin user_config_dir directly before the package is imported.
+    prefix = (
+        "import platformdirs; "
+        f"platformdirs.user_config_dir = lambda *a, **k: {str(config_dir)!r}; "
+    )
     return subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", prefix + code],
         cwd=tmp_path,
         env=env,
         capture_output=True,
