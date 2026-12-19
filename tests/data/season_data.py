@@ -22,7 +22,7 @@ gumball = [
     for i in range(1, 7)
 ] + [
     Season("https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison1hs/"),
-    Season("https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison2hs/")
+    Season("https://anime-sama.tv/catalogue/le-monde-incroyable-de-gumball/saison2hs/"),
 ]
 
 mha = [

@@ -3,9 +3,15 @@
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from .site_http import error_for_response, get_with_retries, is_redirect_status
 
 
 class LinkError(RuntimeError):
@@ -13,26 +19,26 @@ class LinkError(RuntimeError):
 
 
 class BddScriptParser(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self.active = False
-        self.parts = []
+        self.parts: list[str] = []
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() == "script":
             attributes = dict(attrs)
             self.active = attributes.get("data-source") == "bdd"
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self.active:
             self.parts.append(data)
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "script":
             self.active = False
 
 
-def extract_bdd_script(html):
+def extract_bdd_script(html: str) -> str:
     parser = BddScriptParser()
     parser.feed(html)
 
@@ -55,12 +61,12 @@ class PageData:
     final_order: bool
 
 
-def parse_page(html):
+def parse_page(html: str) -> PageData:
     source = extract_bdd_script(html)
-    token = re.search(
+    token_match = re.search(
         r"\b(?:var|let|const)\s+epsJeton\s*=\s*([\"'])(.*?)\1", source, re.DOTALL
     )
-    players = {}
+    players: dict[int, list[str]] = {}
     for match in re.finditer(
         r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*(\[[^;]*?\])\s*;", source, re.DOTALL
     ):
@@ -76,13 +82,16 @@ def parse_page(html):
             "No inline epsN arrays found; page unavailable or format changed"
         )
     needs_token = any(v.startswith("lien:") for a in players.values() for v in a)
-    if needs_token and not token:
+    if needs_token and token_match is None:
         raise LinkError("epsJeton missing")
+    # PageData.token is always a str: pages whose references are all
+    # direct URLs legitimately carry no epsJeton.
+    token: str = token_match[2] if token_match is not None else ""
     final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", source))
-    return PageData(token[2] if token else "", players, final)
+    return PageData(token, players, final)
 
 
-def validate_url(value):
+def validate_url(value: object) -> str:
     if not isinstance(value, str):
         raise LinkError("API field u must be a string")
     parsed = urlsplit(value)
@@ -97,24 +106,107 @@ def validate_url(value):
 
 
 class LinkResolver:
-    def __init__(self, client, page_url):
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        page_url: str,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.client = client
         self.page_url = page_url
-        self.data = None
-        self.cache = {}
+        self._data: PageData | None = None
+        self.cache: dict[tuple[str, str], str] = {}
         self.min_interval = 0.0
         self._last_request = 0.0
         self._refresh_lock = asyncio.Lock()
+        self._sleep = sleep
 
-    async def load(self):
-        response = await self.client.get(self.page_url, follow_redirects=True)
-        response.raise_for_status()
+    async def load(self) -> str:
+        response = await get_with_retries(
+            self.client, self.page_url, follow_redirects=True, sleep=self._sleep
+        )
+        if response.status_code >= 400 or is_redirect_status(response):
+            raise error_for_response(response)
         self.page_url = str(response.url)
         self.data = parse_page(response.text)
         self.cache.clear()
         return response.text
 
-    async def resolve(self, reference):
+    @property
+    def data(self) -> PageData | None:
+        """Page data parsed by :meth:`load`, or ``None`` before it.
+
+        Reading ``data`` never raises and never triggers a fetch:
+        callers that need the parsed page go through ``_ensure_data``,
+        which loads it on first use.
+        """
+        return self._data
+
+    @data.setter
+    def data(self, value: PageData | None) -> None:
+        self._data = value
+
+    async def _ensure_data(self) -> PageData:
+        if self._data is None:
+            await self.load()
+        if self._data is None:
+            # load() either sets data or raises; this guard only
+            # satisfies the type checker.
+            raise LinkError("Page data unavailable")
+        return self._data
+
+    async def _fetch_api_response(self, identifier: str, token: str) -> httpx.Response:
+        """Call the link API once through the seam (no seam retries).
+
+        The resolver's own refresh/429 loop is the retry contract, so
+        the seam runs with attempts=1: it only unifies the timeout and
+        the error type. A 429 raises RateLimitedError immediately.
+        """
+        loop = asyncio.get_running_loop()
+        wait = self.min_interval - (loop.time() - self._last_request)
+        if wait > 0:
+            await self._sleep(wait)
+        self._last_request = loop.time()
+        response = await get_with_retries(
+            self.client,
+            urljoin(self.page_url, "/api/lien.php"),
+            params={"j": token, "l": identifier},
+            headers={"Referer": self.page_url},
+            attempts=1,
+            follow_redirects=False,
+            sleep=self._sleep,
+        )
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+
+            detail = (
+                f"Retry-After reçu : {retry_after}."
+                if retry_after
+                else "Aucun délai Retry-After fourni par le serveur."
+            )
+
+            raise RateLimitedError(
+                "Anime-Sama limite actuellement les requêtes. " + detail
+            )
+
+        if response.status_code >= 400:
+            raise error_for_response(response)
+        return response
+
+    @staticmethod
+    def _parse_api_payload(response: httpx.Response) -> dict[str, Any]:
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise LinkError(
+                "API did not return JSON (possibly a verification page)"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise LinkError("API response must be an object")
+        return payload
+
+    async def resolve(self, reference: str) -> str:
         if not reference:
             return ""
         if not reference.startswith("lien:"):
@@ -122,47 +214,15 @@ class LinkResolver:
         identifier = reference[5:]
         if not identifier.isdecimal():
             raise LinkError("Invalid lien ID")
-        if self.data is None:
-            await self.load()
         refreshed = False
         for attempt in range(3):
-            key = (self.data.token, identifier)
+            data = await self._ensure_data()
+            key = (data.token, identifier)
             if key in self.cache:
                 return self.cache[key]
             try:
-                loop = asyncio.get_running_loop()
-                wait = self.min_interval - (loop.time() - self._last_request)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                self._last_request = loop.time()
-                response = await self.client.get(
-                    urljoin(self.page_url, "/api/lien.php"),
-                    params={"j": self.data.token, "l": identifier},
-                    headers={"Referer": self.page_url},
-                    follow_redirects=False,
-                )
-                if response.status_code == 429:
-                    retry_after = response.headers.get("Retry-After")
-
-                    detail = (
-                        f"Retry-After reçu : {retry_after}."
-                        if retry_after
-                        else "Aucun délai Retry-After fourni par le serveur."
-                    )
-
-                    raise RateLimitedError(
-                        "Anime-Sama limite actuellement les requêtes. " + detail
-                    )
-
-                response.raise_for_status()
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    raise LinkError(
-                        "API did not return JSON (possibly a verification page)"
-                    ) from exc
-                if not isinstance(payload, dict):
-                    raise LinkError("API response must be an object")
+                response = await self._fetch_api_response(identifier, data.token)
+                payload = self._parse_api_payload(response)
                 if payload.get("u"):
                     value = validate_url(payload["u"])
                     self.cache[key] = value
@@ -171,7 +231,7 @@ class LinkResolver:
                 if error == "expire" and not refreshed:
                     refreshed = True
                     async with self._refresh_lock:
-                        if self.data.token == key[0]:
+                        if self._data is not None and self._data.token == key[0]:
                             await self.load()
                     continue
                 if error in ("absent", "expire"):
@@ -183,5 +243,5 @@ class LinkResolver:
             except Exception:
                 if attempt == 2:
                     raise
-            await asyncio.sleep((1, 3)[min(attempt, 1)])
+            await self._sleep((1, 3)[min(attempt, 1)])
         raise LinkError("Resolution failed after token refresh")

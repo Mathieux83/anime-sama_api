@@ -1,13 +1,22 @@
 """Resilient GET helper shared by site resolution and catalogue fetches."""
 
 import asyncio
+import functools
+import tomllib
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from importlib import metadata
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
 
 import httpx
 from httpx._client import UseClientDefault
 
 _BACKOFF_DELAYS = (0.5, 1.0, 2.0)
+_RETRYABLE_STATUSES = (408, 429)
+_RETRY_AFTER_MAX_DELAY = 30.0
 
 
 class SiteRequestError(httpx.HTTPError):
@@ -35,8 +44,81 @@ def _request_or_none(
     """Return the attached request, or None when httpx has not set one."""
     try:
         return source.request
-    except RuntimeError:
+    except (RuntimeError, AttributeError):
         return None
+
+
+class OwnedClientMixin:
+    """Client lifecycle shared by owners of internally created clients.
+
+    Owners assign ``client`` and ``_owns_client`` in ``__init__``
+    (building the client with :func:`make_internal_client` when none
+    is injected). Only an owned client is closed; a client injected
+    by the caller is never closed by the library.
+    """
+
+    client: httpx.AsyncClient
+    _owns_client: bool
+
+    def _init_client(self, client: httpx.AsyncClient | None) -> None:
+        """Adopt ``client`` or create an owned internal one."""
+        self._owns_client = client is None
+        self.client = client if client is not None else make_internal_client()
+
+    async def aclose(self) -> None:
+        """Close the internally created client; injected clients stay open."""
+        if self._owns_client:
+            await self.client.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+
+@functools.lru_cache(maxsize=1)
+def _package_version() -> str:
+    """Return the package version from its single source.
+
+    Installed metadata (built from ``pyproject.toml``) wins. In a
+    source checkout without installed metadata, ``pyproject.toml``
+    next to the package is read directly, so a version bump only
+    ever edits that one file. ``0+unknown`` is the documented last
+    resort when neither is available.
+    """
+    try:
+        return metadata.version("anime-sama-cli-api")
+    except metadata.PackageNotFoundError:
+        pass
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    try:
+        with pyproject.open("rb") as handle:
+            data = tomllib.load(handle)
+        return str(data["project"]["version"])
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        return "0+unknown"
+
+
+def make_internal_client(
+    *, timeout: float = 10.0, follow_redirects: bool = False
+) -> httpx.AsyncClient:
+    """Create a library-owned client with an identifying User-Agent.
+
+    Owners that create their client through this helper must close it
+    (see their ``aclose``); clients injected by callers are never
+    closed by the library and keep their own headers and timeout.
+    """
+    return httpx.AsyncClient(
+        headers={"User-Agent": f"anime-sama-cli-api/{_package_version()}"},
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+    )
 
 
 def is_redirect_status(response: httpx.Response) -> bool:
@@ -57,7 +139,7 @@ def is_definitive_failure(status_code: int) -> bool:
     as are 5xx responses, transport failures, and residual 3xx
     responses; only definitive failures may be remembered.
     """
-    return 400 <= status_code < 500 and status_code not in (408, 429)
+    return 400 <= status_code < 500 and status_code not in _RETRYABLE_STATUSES
 
 
 def error_for_response(response: httpx.Response) -> SiteRequestError:
@@ -91,37 +173,103 @@ def error_for_response(response: httpx.Response) -> SiteRequestError:
     return SiteRequestError(message, request=request)
 
 
+def _retry_after_delay(
+    response: httpx.Response, *, now: datetime | None = None
+) -> float | None:
+    """Parse Retry-After (whole seconds or HTTP date), clamped to [0, 30].
+
+    Returns None when the header is absent or unparseable, so the
+    caller falls back to the regular backoff.
+    """
+    value = response.headers.get("retry-after")
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(int(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        seconds = (retry_at - (now or datetime.now(UTC))).total_seconds()
+    return min(max(seconds, 0.0), _RETRY_AFTER_MAX_DELAY)
+
+
+def _backoff_delay(attempt: int) -> float:
+    return _BACKOFF_DELAYS[min(attempt, len(_BACKOFF_DELAYS) - 1)]
+
+
+def _retry_delay(
+    response: httpx.Response, attempt: int, now: datetime | None = None
+) -> float:
+    if response.status_code in _RETRYABLE_STATUSES:
+        retry_after = _retry_after_delay(response, now=now)
+        if retry_after is not None:
+            return retry_after
+    return _backoff_delay(attempt)
+
+
+def _error_detail(error: httpx.HTTPError) -> str:
+    detail = str(error).strip()
+    if not detail:
+        # Some transport errors stringify to ""; the class name still
+        # tells the user what happened (e.g. a ReadTimeout).
+        detail = type(error).__name__
+    return detail
+
+
 async def get_with_retries(
     client: httpx.AsyncClient,
     url: str,
     *,
     params: Mapping[str, Any] | None = None,
-    timeout: float = 10.0,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = 10.0,
     attempts: int = 3,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     follow_redirects: bool | UseClientDefault = httpx.USE_CLIENT_DEFAULT,
+    now: Callable[[], datetime] | None = None,
 ) -> httpx.Response:
-    """GET ``url``, retrying transient failures (timeouts, 5xx) with backoff.
+    """GET ``url``, retrying transient failures with backoff.
 
-    The backoff delays (0.5 s, 1 s, 2 s) apply between attempts, so the
-    default ``attempts=3`` sleeps 0.5 s then 1 s; the 2 s delay only
-    applies from the fourth attempt on. ``follow_redirects`` defaults to
-    the client's own policy. Returns the response for any status below
-    500 so callers keep their own 4xx handling; raises
-    :class:`SiteRequestError` once the retries are exhausted. A redirect
-    loop raises immediately, without retries: it does not heal between
-    attempts.
+    Transient failures are transport errors (``httpx.TransportError``),
+    5xx responses, and 408/429 responses. Between attempts the backoff
+    delays (0.5 s, 1 s, 2 s) apply, except that a 408/429 carrying a
+    valid ``Retry-After`` header (whole seconds or HTTP date) waits
+    that long instead, clamped to [0, 30] seconds. ``timeout=None``
+    keeps the client's own timeout; the default is an explicit 10 s.
+    ``follow_redirects`` defaults to the client's own policy.
+    ``now`` supplies the clock for HTTP-date ``Retry-After`` values
+    (defaults to the wall clock); tests inject a fixed clock.
+
+    Returns the response for any status below 500 so callers keep
+    their own 4xx handling; a 408/429 that exhausts the retries is
+    returned the same way. Raises :class:`SiteRequestError` once the
+    retries are exhausted on a 5xx or a transport error. A redirect
+    loop and any non-transport ``httpx.HTTPError`` fail immediately,
+    without retries: they do not heal between attempts.
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}.")
-    last_error: httpx.HTTPError | None = None
+    # httpx reads timeout=None as "no timeout"; the client's own
+    # timeout is spelled USE_CLIENT_DEFAULT.
+    effective_timeout: float | UseClientDefault = (
+        httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+    )
+    last_error: httpx.TransportError | None = None
     last_response: httpx.Response | None = None
     for attempt in range(attempts):
         try:
             response = await client.get(
                 url,
                 params=params,
-                timeout=timeout,
+                headers=headers,
+                timeout=effective_timeout,
                 follow_redirects=follow_redirects,
             )
         except httpx.TooManyRedirects as exc:
@@ -133,29 +281,40 @@ async def get_with_retries(
                 "find_site_url.",
                 request=request,
             ) from exc
-        except httpx.HTTPError as exc:
+        except httpx.TransportError as exc:
             last_error = exc
             last_response = None
+            if attempt < attempts - 1:
+                await sleep(_backoff_delay(attempt))
+        except httpx.HTTPError as exc:
+            raise SiteRequestError(
+                f"Request to {url} failed ({_error_detail(exc)}); "
+                "please try again later.",
+                request=_request_or_none(exc),
+            ) from exc
         else:
-            if response.status_code < 500:
+            if response.status_code in _RETRYABLE_STATUSES:
+                if attempt == attempts - 1:
+                    return response
+                await sleep(
+                    _retry_delay(response, attempt, now() if now is not None else None)
+                )
+            elif response.status_code < 500:
                 return response
-            last_response = response
-            last_error = None
-        if attempt < attempts - 1:
-            await sleep(_BACKOFF_DELAYS[min(attempt, len(_BACKOFF_DELAYS) - 1)])
+            else:
+                last_response = response
+                last_error = None
+                if attempt < attempts - 1:
+                    await sleep(_backoff_delay(attempt))
     if last_response is not None:
         raise SiteRequestError(
             f"Request to {url} failed with status {last_response.status_code} "
             f"after {attempts} attempts; please try again later.",
             request=_request_or_none(last_response),
         )
-    detail = str(last_error).strip() if last_error is not None else ""
-    if not detail and last_error is not None:
-        # Some transport errors stringify to ""; the class name still
-        # tells the user what happened (e.g. a ReadTimeout).
-        detail = type(last_error).__name__
     raise SiteRequestError(
         f"Request to {url} failed after {attempts} attempts "
-        f"({detail}); please try again later.",
+        f"({_error_detail(last_error) if last_error is not None else 'unknown error'}); "
+        "please try again later.",
         request=_request_or_none(last_error) if last_error is not None else None,
     ) from last_error

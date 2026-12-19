@@ -6,7 +6,10 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
+
+import httpx
 
 from anime_sama_api.cli import downloader
 from anime_sama_api.cli.downloader import download_episodes
@@ -58,7 +61,9 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
         self, api_failure=False, download_failure=False, limited=False, all_fail=False
     ):
         client = Client(api_failure, limited)
-        resolver = LinkResolver(client, "https://example.test/saison1/vostfr/")
+        resolver = LinkResolver(
+            cast(httpx.AsyncClient, client), "https://example.test/saison1/vostfr/"
+        )
         resolver.data = parse_page(HTML)
         episode = Episode(
             Languages({"vostfr": DeferredPlayers(["lien:11", "lien:21"], resolver)}),
@@ -147,14 +152,16 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
     async def test_listing_does_not_resolve(self):
         client = Client()
         pages = await Season(
-            "https://example.test/saison1/", client=client
+            "https://example.test/saison1/", client=cast(httpx.AsyncClient, client)
         ).get_all_pages()
         self.assertTrue(pages)
         self.assertFalse(any(("/api/lien.php" in url for url, _ in client.calls)))
 
     async def test_public_async_api_is_lazy(self):
         client = Client()
-        resolver = LinkResolver(client, "https://example.test/vostfr/")
+        resolver = LinkResolver(
+            cast(httpx.AsyncClient, client), "https://example.test/vostfr/"
+        )
         resolver.data = parse_page(HTML)
         episode = Episode(
             Languages({"vostfr": DeferredPlayers(["lien:11", "lien:21"], resolver)})

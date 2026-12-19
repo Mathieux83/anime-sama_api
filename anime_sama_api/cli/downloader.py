@@ -3,10 +3,12 @@ import logging
 import random
 import threading
 import time
+import unicodedata
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlparse
 
 from rich import get_console
@@ -17,6 +19,7 @@ from rich.progress import (
     MofNCompleteColumn,
     Progress,
     ProgressColumn,
+    TaskID,
     TextColumn,
     TimeRemainingColumn,
     TotalFileSizeColumn,
@@ -26,11 +29,16 @@ from rich.table import Column
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
-from anime_sama_api.cli.config import PlayersConfig, config
-from anime_sama_api.cli.error_handling import YDL_log_filter, reaction_to
+if TYPE_CHECKING:
+    from yt_dlp import _LoggerProtocol, _Params
+
+from anime_sama_api.cli import config as config_module
+from anime_sama_api.cli.config import PlayersConfig
+from anime_sama_api.cli.error_handling import reaction_to, ydl_log_filter
 from anime_sama_api.episode import (
     DeferredPlayers,
     Episode,
+    Players,
     iter_resolved_players,
     resolve_reference,
 )
@@ -39,34 +47,83 @@ from anime_sama_api.langs import Lang
 from ..link_resolver import RateLimitedError
 
 logger = logging.getLogger(__name__)
-logger.addFilter(YDL_log_filter)
+logger.addFilter(ydl_log_filter)
 console = get_console()
-download_progress_list: list[str | ProgressColumn] = [
-    "[bold blue]{task.fields[episode_name]}",
-    BarColumn(bar_width=None),
-    "[progress.percentage]{task.percentage:>3.1f}%",
-    TransferSpeedColumn(),
-    TotalFileSizeColumn(),
-    TimeRemainingColumn(compact=True, elapsed_when_finished=True),
-]
-if config.show_players:
-    download_progress_list.insert(
-        1,
-        TextColumn(
-            "[green]{task.fields[site]}",
-            table_column=Column(max_width=12),
-            justify="right",
-        ),
+
+# The progress bars depend on the user config (``show_players``), which is
+# loaded lazily (see cli/config.py): build them on first download so that
+# importing this module never reads the config file from disk.
+download_progress: Progress
+total_progress: Progress
+progress: Group
+_progress_ready = False
+
+
+def _ensure_progress() -> None:
+    global download_progress, total_progress, progress, _progress_ready
+    if _progress_ready:
+        return
+    download_progress_list: list[str | ProgressColumn] = [
+        "[bold blue]{task.fields[episode_name]}",
+        BarColumn(bar_width=None),
+        "[progress.percentage]{task.percentage:>3.1f}%",
+        TransferSpeedColumn(),
+        TotalFileSizeColumn(),
+        TimeRemainingColumn(compact=True, elapsed_when_finished=True),
+    ]
+    if config_module.config.show_players:
+        download_progress_list.insert(
+            1,
+            TextColumn(
+                "[green]{task.fields[site]}",
+                table_column=Column(max_width=12),
+                justify="right",
+            ),
+        )
+    download_progress = Progress(*download_progress_list, console=console)
+    total_progress = Progress(
+        TextColumn("[bold cyan]{task.description}"),
+        BarColumn(bar_width=None),
+        MofNCompleteColumn(),
+        TimeRemainingColumn(elapsed_when_finished=True),
+        console=console,
     )
-download_progress = Progress(*download_progress_list, console=console)
-total_progress = Progress(
-    TextColumn("[bold cyan]{task.description}"),
-    BarColumn(bar_width=None),
-    MofNCompleteColumn(),
-    TimeRemainingColumn(elapsed_when_finished=True),
-    console=console,
-)
-progress = Group(total_progress, download_progress)
+    progress = Group(total_progress, download_progress)
+    _progress_ready = True
+
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+
+
+def sanitize_path_segment(segment: str) -> str:
+    """Make one path segment (series, season or episode name) safe to use
+    as a file or directory name.
+
+    Site-provided names are untrusted: separators, ``..`` traversals,
+    control characters and Windows-reserved device names are neutralized
+    so the produced file always stays inside the target directory.
+    """
+    # Unicode category Cc covers the C0 controls, DEL and the C1
+    # controls (U+0080-U+009F).
+    cleaned = "".join(
+        "_" if char in '/\\<>:"|?*' or unicodedata.category(char) == "Cc" else char
+        for char in segment
+    )
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.rstrip(" .").lstrip(" ")
+    if cleaned in ("", ".", ".."):
+        return "_"
+    if cleaned.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned
 
 
 def download(
@@ -81,8 +138,9 @@ def download(
     format_sort: str = "",
     ep_year: int | None = None,
     *,
-    _total_task_id=None,
+    _total_task_id: TaskID | None = None,
 ) -> bool:
+    _ensure_progress()
     if prefer_languages is None:
         prefer_languages = ["VOSTFR"]
     if players_config is None:
@@ -100,29 +158,31 @@ def download(
         full_path = (
             path
             / episode_path.format(
-                series=episode.series_name,
-                season=episode.season_name,
-                episode=episode.name,
+                series=sanitize_path_segment(episode.series_name),
+                season=sanitize_path_segment(episode.season_name),
+                episode=sanitize_path_segment(episode.name),
                 release_year_parentheses="" if ep_year is None else f" {ep_year}",
             )
         ).expanduser()
 
-        def hook(data: dict) -> None:
-            if data.get("status") != "downloading":
+        def hook(data: object) -> None:
+            if not isinstance(data, dict) or data.get("status") != "downloading":
                 return
             task.total = data.get("total_bytes") or data.get("total_bytes_estimate")
             download_progress.start_task(me)
             download_progress.update(me, completed=data.get("downloaded_bytes", 0))
 
-        option = {
+        option: _Params = {
             "outtmpl": f"{full_path}.%(ext)s",
             "concurrent_fragment_downloads": concurrent_fragment_downloads,
             "progress_hooks": [hook],
-            "logger": logger,
+            # yt-dlp accepts a stdlib Logger at runtime; the stub protocol
+            # describes yt-dlp's own logger class instead.
+            "logger": cast("_LoggerProtocol", logger),
             "format": video_format,
             "format_sort": format_sort.split(","),
             "continuedl": False,
-            "overwrite": False,
+            "overwrites": False,
         }
         success = False
         for player in episode.consume_player(
@@ -185,16 +245,16 @@ def download(
 
 
 def multi_download(
-    episodes,
-    path,
-    episode_path="{episode}",
-    concurrent_downloads=None,
-    prefer_languages=None,
-    players_config=None,
-    max_retry_time=1024,
-    video_format="",
-    format_sort="",
-    eps_years=None,
+    episodes: Sequence[Episode],
+    path: Path,
+    episode_path: str = "{episode}",
+    concurrent_downloads: dict[str, int] | None = None,
+    prefer_languages: list[Lang] | None = None,
+    players_config: PlayersConfig | None = None,
+    max_retry_time: int = 1024,
+    video_format: str = "",
+    format_sort: str = "",
+    eps_years: Sequence[int | None] | None = None,
 ) -> list[bool]:
     if not episodes:
         return []
@@ -203,6 +263,7 @@ def multi_download(
         prefer_languages = ["VOSTFR"]
     if players_config is None:
         players_config = PlayersConfig([], [])
+    _ensure_progress()
     years = list(eps_years or [])
     years += [None] * max(0, len(episodes) - len(years))
     batch = total_progress.add_task("Épisodes traités", total=len(episodes))
@@ -233,17 +294,39 @@ def multi_download(
 
 
 class LazyEpisode:
-    def __init__(self, episode, loop, resolve, stopped):
+    """Episode proxy resolving deferred player links on demand.
+
+    It delegates the ``Episode`` interface used by ``download`` (names,
+    languages, ``consume_player``) so downloads can start before every
+    link is resolved.
+    """
+
+    def __init__(
+        self,
+        episode: Episode,
+        loop: asyncio.AbstractEventLoop,
+        resolve: Callable[[Players, str], Awaitable[str]],
+        stopped: threading.Event,
+    ) -> None:
         self._episode = episode
         self._loop = loop
         self._resolve = resolve
         self._stopped = stopped
-        self.streams = []
+        self.streams: list[AsyncGenerator[str, None]] = []
 
     def __getattr__(self, name):
         return getattr(self._episode, name)
 
-    def consume_player(self, prefer_languages, prefer_players=None, ban_players=None):
+    def consume_player(
+        self,
+        prefer_languages: list[Lang],
+        prefer_players: list[str] | None = None,
+        ban_players: list[str] | None = None,
+    ) -> Generator[str]:
+        # Signature-compatible with Episode.consume_player (keyword
+        # included); deferred resolution does not order candidates
+        # by player, so the preference is accepted and ignored.
+        del prefer_players
         stream = iter_resolved_players(
             self._episode, prefer_languages, ban_players or (), self._resolve
         )
@@ -268,16 +351,46 @@ class LazyEpisode:
             yield url
 
 
-async def download_episodes(episodes, config, year=None):
+class DownloadConfig(Protocol):
+    """The config attributes ``download_episodes`` relies on (read-only)."""
+
+    @property
+    def download_path(self) -> Path: ...
+
+    @property
+    def episode_path(self) -> str: ...
+
+    @property
+    def concurrent_downloads(self) -> dict[str, int]: ...
+
+    @property
+    def prefer_languages(self) -> list[Lang]: ...
+
+    @property
+    def players_config(self) -> PlayersConfig: ...
+
+    @property
+    def max_retry_time(self) -> int: ...
+
+    @property
+    def format(self) -> str: ...
+
+    @property
+    def format_sort(self) -> str: ...
+
+
+async def download_episodes(
+    episodes: Sequence[Episode], config: DownloadConfig, year: int | None = None
+) -> bool:
     episodes = list(episodes)
     if not episodes:
         return True
     loop = asyncio.get_running_loop()
     stopped = threading.Event()
     api_slots = asyncio.Semaphore(3)
-    locks = {}
+    locks: dict[int, asyncio.Lock] = {}
 
-    async def resolve(players, reference):
+    async def resolve(players: Players, reference: str) -> str:
         async with api_slots:
             if stopped.is_set():
                 return ""
@@ -295,9 +408,10 @@ async def download_episodes(episodes, config, year=None):
 
     proxies = [LazyEpisode(ep, loop, resolve, stopped) for ep in episodes]
 
-    def run():
+    def run() -> list[bool]:
         return multi_download(
-            proxies,
+            # LazyEpisode delegates the Episode interface download() uses.
+            cast(list[Episode], proxies),
             config.download_path,
             config.episode_path,
             config.concurrent_downloads,

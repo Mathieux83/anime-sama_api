@@ -2,7 +2,7 @@ import asyncio
 
 from anime_sama_api.episode import Episode, iter_resolved_players
 
-from .config import config
+from . import config as config_module
 
 
 class EpisodesManager:
@@ -38,7 +38,9 @@ async def play_episode(episode):
     from . import internal_player
 
     async for url in iter_resolved_players(
-        episode, config.prefer_languages, config.players_config.bans
+        episode,
+        config_module.config.prefer_languages,
+        config_module.config.players_config.bans,
     ):
 
         class PlayerEpisode:
@@ -51,7 +53,9 @@ async def play_episode(episode):
             def consume_player(self, *args, url=url, **kwargs):
                 yield url
 
-        command = internal_player.play_episode(PlayerEpisode(), config.prefer_languages)
+        command = internal_player.play_episode(
+            PlayerEpisode(), config_module.config.prefer_languages
+        )
         if command is not None and await asyncio.to_thread(command.wait) == 0:
             return True
     return False

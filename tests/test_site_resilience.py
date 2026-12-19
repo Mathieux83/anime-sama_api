@@ -2,6 +2,11 @@
 
 import inspect
 import json
+import tomllib
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from importlib import metadata
+from pathlib import Path
 
 import httpx
 import pytest
@@ -10,19 +15,15 @@ import anime_sama_api
 from anime_sama_api import SiteRequestError as ExportedSiteRequestError
 from anime_sama_api import site_http, top_level
 from anime_sama_api.catalogue import Catalogue
-from anime_sama_api.site_http import SiteRequestError, get_with_retries
+from anime_sama_api.site_http import (
+    SiteRequestError,
+    get_with_retries,
+    make_internal_client,
+)
 from anime_sama_api.top_level import AnimeSama, find_site_url
+from tests.helpers import make_sleep_recorder
 
 pytest_plugins = ("pytest_asyncio",)
-
-
-def make_sleep_recorder():
-    delays = []
-
-    async def fake_sleep(delay):
-        delays.append(delay)
-
-    return delays, fake_sleep
 
 
 @pytest.mark.asyncio
@@ -408,7 +409,7 @@ async def test_catalogue_page_404_fails_immediately_and_is_remembered():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [408, 429])
 async def test_catalogue_page_recovers_after_retryable_4xx(status):
-    _delays, fake_sleep = make_sleep_recorder()
+    delays, fake_sleep = make_sleep_recorder()
     requests = []
 
     def handler(request):
@@ -419,13 +420,34 @@ async def test_catalogue_page_recovers_after_retryable_4xx(status):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
-        with pytest.raises(SiteRequestError, match=str(status)):
-            await catalogue.page()
-        assert len(requests) == 1
-
-        # 408/429 are transient: the next call re-issues a GET.
+        # The seam retries 408/429 internally: the first page() call
+        # already recovers (2 GETs, one backoff sleep).
         assert await catalogue.page() == CATALOGUE_HTML
         assert len(requests) == 2
+        assert delays == [0.5]
+
+
+@pytest.mark.asyncio
+async def test_catalogue_page_persistent_429_raises_and_is_not_remembered():
+    _delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) <= 3:
+            return httpx.Response(429, text="slow down")
+        return httpx.Response(200, text=CATALOGUE_HTML)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client, sleep=fake_sleep)
+        with pytest.raises(SiteRequestError, match="429"):
+            await catalogue.page()
+        # The seam exhausted its 3 attempts before returning the 429.
+        assert len(requests) == 3
+
+        # A 429 is transient: the next call re-issues a GET and recovers.
+        assert await catalogue.page() == CATALOGUE_HTML
+        assert len(requests) == 4
 
 
 @pytest.mark.asyncio
@@ -1123,3 +1145,339 @@ async def test_find_site_url_rewrites_cache_when_revalidation_redirects(tmp_path
     assert url == "https://anime-sama.tv/"
     data = json.loads(cache_path.read_text(encoding="utf-8"))
     assert data["url"] == "https://anime-sama.tv/"
+
+
+# --- Seam retries: 408/429, Retry-After, TransportError ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [408, 429])
+async def test_get_with_retries_honors_retry_after_seconds(status):
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                status, headers={"Retry-After": "1"}, text="retry later"
+            )
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client, "https://example.test/page", sleep=fake_sleep
+        )
+
+    assert response.status_code == 200
+    assert len(requests) == 2
+    assert delays == [1.0]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_returns_429_after_exhausting_retries():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "2"}, text="slow down")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client, "https://example.test/page", sleep=fake_sleep
+        )
+
+    # An exhausted 429 is returned, not raised: callers keep their
+    # own 429 semantics.
+    assert response.status_code == 429
+    assert len(requests) == 3
+    assert delays == [2.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_clamps_retry_after_to_thirty_seconds():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"}, text="slow")
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client, "https://example.test/page", sleep=fake_sleep
+        )
+
+    assert response.status_code == 200
+    assert delays == [30.0]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_parses_retry_after_http_date():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+    # Fixed injected clock: the expected delay is exact, with no
+    # dependence on the wall clock or second truncation.
+    fixed_now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
+    retry_at = format_datetime(fixed_now + timedelta(seconds=3), usegmt=True)
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"Retry-After": retry_at}, text="slow")
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client,
+            "https://example.test/page",
+            sleep=fake_sleep,
+            now=lambda: fixed_now,
+        )
+
+    assert response.status_code == 200
+    assert delays == [3.0]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_retry_after_past_date_means_no_wait():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+    fixed_now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
+    retry_at = format_datetime(fixed_now - timedelta(seconds=10), usegmt=True)
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(408, headers={"Retry-After": retry_at}, text="slow")
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client,
+            "https://example.test/page",
+            sleep=fake_sleep,
+            now=lambda: fixed_now,
+        )
+
+    assert response.status_code == 200
+    assert delays == [0.0]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_invalid_retry_after_falls_back_to_backoff():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"Retry-After": "soon"}, text="slow")
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client, "https://example.test/page", sleep=fake_sleep
+        )
+
+    assert response.status_code == 200
+    assert delays == [0.5]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_429_without_header_uses_backoff():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) <= 2:
+            return httpx.Response(429, text="slow down")
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client, "https://example.test/page", sleep=fake_sleep
+        )
+
+    assert response.status_code == 200
+    assert len(requests) == 3
+    assert delays == [0.5, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_single_attempt_returns_429_immediately():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "5"}, text="slow down")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await get_with_retries(
+            client, "https://example.test/page", attempts=1, sleep=fake_sleep
+        )
+
+    assert response.status_code == 429
+    assert len(requests) == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_does_not_retry_non_transport_http_error():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        raise httpx.HTTPError("boom")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SiteRequestError, match="boom"):
+            await get_with_retries(
+                client, "https://example.test/page", sleep=fake_sleep
+            )
+
+    # Only TransportError is retried; a plain HTTPError fails at once.
+    assert len(requests) == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_timeout_none_uses_client_timeout():
+    _delays, fake_sleep = make_sleep_recorder()
+    timeouts = []
+
+    def handler(request):
+        timeouts.append(request.extensions["timeout"])
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), timeout=7.0
+    ) as client:
+        await get_with_retries(
+            client, "https://example.test/page", timeout=None, sleep=fake_sleep
+        )
+
+    assert timeouts == [{"connect": 7.0, "read": 7.0, "write": 7.0, "pool": 7.0}]
+
+
+@pytest.mark.asyncio
+async def test_get_with_retries_passes_headers():
+    _delays, fake_sleep = make_sleep_recorder()
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("referer"))
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await get_with_retries(
+            client,
+            "https://example.test/page",
+            headers={"Referer": "https://example.test/from/"},
+            sleep=fake_sleep,
+        )
+
+    assert seen == ["https://example.test/from/"]
+
+
+def pyproject_version():
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    with pyproject.open("rb") as handle:
+        return str(tomllib.load(handle)["project"]["version"])
+
+
+@pytest.mark.asyncio
+async def test_make_internal_client_sets_user_agent_and_timeout():
+    client = make_internal_client()
+    try:
+        try:
+            expected_version = metadata.version("anime-sama-cli-api")
+        except metadata.PackageNotFoundError:
+            expected_version = pyproject_version()
+        assert client.headers["user-agent"] == f"anime-sama-cli-api/{expected_version}"
+        assert client.timeout == httpx.Timeout(10.0)
+        assert client.follow_redirects is False
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_make_internal_client_cli_settings_keep_user_agent():
+    # The CLI builds its client through this helper with a 30 s
+    # timeout and redirect following; the project User-Agent must
+    # survive those settings.
+    client = make_internal_client(timeout=30.0, follow_redirects=True)
+    try:
+        assert client.headers["user-agent"].startswith("anime-sama-cli-api/")
+        assert client.timeout == httpx.Timeout(30.0)
+        assert client.follow_redirects is True
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_make_internal_client_version_falls_back_to_pyproject(monkeypatch):
+    # Without installed metadata (source checkout), the version comes
+    # from pyproject.toml: a bump edits that single file.
+    def missing_metadata(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", missing_metadata)
+    client = make_internal_client()
+    try:
+        assert (
+            client.headers["user-agent"] == f"anime-sama-cli-api/{pyproject_version()}"
+        )
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anime_sama_owned_client_has_user_agent_and_closes():
+    anime_sama = AnimeSama(SITE_URL)
+    assert anime_sama.client.headers["user-agent"].startswith("anime-sama-cli-api/")
+    assert anime_sama.client.timeout == httpx.Timeout(10.0)
+    await anime_sama.aclose()
+    assert anime_sama.client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_anime_sama_context_manager_closes_owned_client():
+    async with AnimeSama(SITE_URL) as anime_sama:
+        assert not anime_sama.client.is_closed
+    assert anime_sama.client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_anime_sama_does_not_close_injected_client():
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    ) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client)
+        await anime_sama.aclose()
+        assert not client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_catalogue_owned_client_has_user_agent_and_closes():
+    catalogue = Catalogue(CATALOGUE_URL)
+    assert catalogue.client.headers["user-agent"].startswith("anime-sama-cli-api/")
+    async with catalogue:
+        assert not catalogue.client.is_closed
+    assert catalogue.client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_catalogue_does_not_close_injected_client():
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    ) as client:
+        catalogue = Catalogue(CATALOGUE_URL, client=client)
+        await catalogue.aclose()
+        assert not client.is_closed

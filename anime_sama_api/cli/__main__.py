@@ -4,7 +4,7 @@ import asyncio
 import logging
 from urllib.error import URLError
 
-from httpx import AsyncClient, HTTPError
+from httpx import HTTPError
 from rich import get_console
 from rich.logging import RichHandler
 
@@ -12,18 +12,21 @@ from anime_sama_api.cli.downloader import download_episodes
 from anime_sama_api.cli.utils import install_clean_prompts
 from anime_sama_api.link_resolver import LinkError, RateLimitedError
 from anime_sama_api.season import EpisodeDataUnavailableError
+from anime_sama_api.site_http import make_internal_client
 from anime_sama_api.top_level import AnimeSama, find_site_url
 
+from . import config as config_module
 from . import utils as cli_utils
-from .config import config
 
 console = get_console()
 
 
 async def async_main():
     query = cli_utils.safe_input("Anime name: ", str)
-    async with AsyncClient(timeout=30, follow_redirects=True) as client:
-        url = config.url or await find_site_url(client, config.provider_url)
+    async with make_internal_client(timeout=30.0, follow_redirects=True) as client:
+        url = config_module.config.url or await find_site_url(
+            client, config_module.config.provider_url
+        )
         if not url:
             raise URLError("Could not find the Anime-Sama domain")
         with console.status("Searching..."):
@@ -53,8 +56,10 @@ async def async_main():
                 episodes.extend(available)
         if not episodes:
             return True
-        if config.download:
-            return await download_episodes(episodes, config, await catalogue.year())
+        if config_module.config.download:
+            return await download_episodes(
+                episodes, config_module.config, await catalogue.year()
+            )
 
 
 def main():

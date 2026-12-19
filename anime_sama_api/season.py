@@ -1,17 +1,31 @@
+import asyncio
 import logging
 import re
 from ast import literal_eval
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import get_args
 
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 
 from anime_sama_api.episode import DeferredPlayers
 
 from .episode import Episode, Languages, Players
 from .langs import LangId, flagid2lang, lang2ids
-from .link_resolver import LinkError, LinkResolver, RateLimitedError, parse_page
+from .link_resolver import (
+    LinkError,
+    LinkResolver,
+    PageData,
+    RateLimitedError,
+    parse_page,
+)
+from .site_http import (
+    OwnedClientMixin,
+    error_for_response,
+    get_with_retries,
+    is_redirect_status,
+)
 from .utils import remove_some_js_comments, split_and_strip
 
 logger = logging.getLogger(__name__)
@@ -28,70 +42,109 @@ class SeasonLangPage:
     episodes_js: str = ""
 
 
-class Season:
+class Season(OwnedClientMixin):
     def __init__(
         self,
         url: str,
         name: str = "",
         series_name: str = "",
         client: AsyncClient | None = None,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.url = url
         self.site_url = "/".join(url.split("/")[:3]) + "/"
         self.name = name or url.split("/")[-2]
         self.series_name = series_name or url.split("/")[-3]
-        self.client = client or AsyncClient()
+        self._init_client(client)
+        self._sleep = sleep
+        self._api_rows: dict[LangId, list[DeferredPlayers]] = {}
 
-    async def get_all_pages(self):
-        pages = []
+    async def _fetch_language_page(self, lang_id: LangId) -> Response | None:
+        """Fetch one language page through the seam; None means absent.
+
+        A 404 marks the language as absent (skipped by the caller). A
+        429 that survived the seam retries raises RateLimitedError
+        naming the Retry-After header; any other error status or a
+        residual 3xx raises the seam's SiteRequestError. Exhausted
+        5xx/transport failures raise SiteRequestError from the seam.
+        """
+        page_url = self.url.rstrip("/") + "/" + lang_id + "/"
+        response = await get_with_retries(
+            self.client, page_url, follow_redirects=True, sleep=self._sleep
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code == 429:
+            delay = response.headers.get("Retry-After", "non fourni")
+            raise RateLimitedError(
+                "Limitation lors du chargement HTML. Retry-After : " + delay
+            )
+        if response.status_code >= 400 or is_redirect_status(response):
+            raise error_for_response(response)
+        return response
+
+    @staticmethod
+    def _build_deferred_rows(
+        data: PageData, resolver: LinkResolver
+    ) -> list[DeferredPlayers]:
+        """Transpose the epsN arrays into one DeferredPlayers per episode."""
+        arrays = [data.players[n] for n in sorted(data.players)]
+        rows = []
+        for index in range(max(map(len, arrays), default=0)):
+            refs = [a[index] if index < len(a) else "" for a in arrays]
+            if not data.final_order and len(refs) > 1:
+                refs[0], refs[1] = (refs[1], refs[0])
+            rows.append(DeferredPlayers([r for r in refs if r], resolver))
+        return rows
+
+    def _map_vostfr_flag_to_missing_language(self, pages: list[SeasonLangPage]) -> None:
+        """Reuse the vostfr page for the flag language when it is missing.
+
+        Some vostfr pages carry another language's flag next to the
+        VOSTFR label; when that language has no page of its own, the
+        vostfr page (and its rows) also serves as that language.
+        """
+        mapping = {p.lang_id: p for p in pages}
+        if "vostfr" not in mapping:
+            return
+        matches = re.findall(
+            'src="[^"]*flag_([^"]+?)\\.png".*?<span[^>]*>\\s*VOSTFR\\s*</span>',
+            remove_some_js_comments(mapping["vostfr"].html),
+            re.DOTALL | re.IGNORECASE,
+        )
+        if matches and matches[0] in flagid2lang:
+            for target in lang2ids[flagid2lang[matches[0]]]:
+                if target not in mapping:
+                    pages.append(replace(mapping["vostfr"], lang_id=target))
+                    self._api_rows[target] = self._api_rows["vostfr"]
+                    break
+
+    async def get_all_pages(self) -> list[SeasonLangPage]:
+        pages: list[SeasonLangPage] = []
         self._api_rows = {}
         for lang_id in get_args(LangId):
-            page_url = self.url.rstrip("/") + "/" + lang_id + "/"
-            response = await self.client.get(page_url, follow_redirects=True)
-            if response.status_code == 404:
+            response = await self._fetch_language_page(lang_id)
+            if response is None:
                 continue
-            if response.status_code == 429:
-                delay = response.headers.get("Retry-After", "non fourni")
-                raise RateLimitedError(
-                    "Limitation lors du chargement HTML. Retry-After : " + delay
-                )
-            response.raise_for_status()
+            page_url = self.url.rstrip("/") + "/" + lang_id + "/"
             try:
                 data = parse_page(response.text)
             except LinkError as exc:
                 logger.warning("Page langue ignorée (%s) : %s", page_url, exc)
                 continue
-            resolver = LinkResolver(self.client, str(response.url))
+            resolver = LinkResolver(self.client, str(response.url), sleep=self._sleep)
             resolver.data = data
-            arrays = [data.players[n] for n in sorted(data.players)]
-            rows = []
-            for index in range(max(map(len, arrays), default=0)):
-                refs = [a[index] if index < len(a) else "" for a in arrays]
-                if not data.final_order and len(refs) > 1:
-                    refs[0], refs[1] = (refs[1], refs[0])
-                rows.append(DeferredPlayers([r for r in refs if r], resolver))
-            self._api_rows[lang_id] = rows
+            self._api_rows[lang_id] = self._build_deferred_rows(data, resolver)
             pages.append(SeasonLangPage(lang_id=lang_id, html=response.text))
-        mapping = {p.lang_id: p for p in pages}
-        if "vostfr" in mapping:
-            matches = re.findall(
-                'src="[^"]*flag_([^"]+?)\\.png".*?<span[^>]*>\\s*VOSTFR\\s*</span>',
-                remove_some_js_comments(mapping["vostfr"].html),
-                re.DOTALL | re.IGNORECASE,
-            )
-            if matches and matches[0] in flagid2lang:
-                for target in lang2ids[flagid2lang[matches[0]]]:
-                    if target not in mapping:
-                        pages.append(replace(mapping["vostfr"], lang_id=target))
-                        self._api_rows[target] = self._api_rows["vostfr"]
-                        break
+        self._map_vostfr_flag_to_missing_language(pages)
         if not pages:
             raise EpisodeDataUnavailableError(
                 "Aucune page avec données bdd exploitable : " + self.url
             )
         return pages
 
-    def _get_players_from(self, page):
+    def _get_players_from(self, page: SeasonLangPage) -> list[DeferredPlayers]:
         return self._api_rows[page.lang_id]
 
     def _get_episodes_names(
@@ -166,7 +219,7 @@ class Season:
     @staticmethod
     def _extend_episodes(
         current: list[tuple[str, Languages]],
-        new: tuple[SeasonLangPage, list[str], list[Players]],
+        new: tuple[SeasonLangPage, list[str], Sequence[Players]],
     ) -> list[tuple[str, Languages]]:
         """
         Extend a list of episodes AKA (name, languages) from a list names and players corresponding
@@ -224,3 +277,7 @@ class Season:
         if not isinstance(value, Season):
             return False
         return self.url == value.url
+
+    def __hash__(self) -> int:
+        # __eq__ compares URLs only, so the hash must too.
+        return hash(self.url)

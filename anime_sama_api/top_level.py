@@ -20,10 +20,12 @@ from .episode import Episode
 from .langs import Lang, flagid2lang, flags
 from .season import Season
 from .site_http import (
+    OwnedClientMixin,
     SiteRequestError,
     error_for_response,
     get_with_retries,
     is_redirect_status,
+    make_internal_client,
 )
 from .utils import filter_literal
 
@@ -433,7 +435,7 @@ async def find_site_url(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> str | None:
     owned_client = client is None
-    client = client or AsyncClient()
+    client = client if client is not None else make_internal_client()
     try:
         origin, maintenance = await _resolve_site_url_via_provider(
             client, provider_url, sleep
@@ -471,7 +473,7 @@ class EpisodeRelease:
         )
 
 
-class AnimeSama:
+class AnimeSama(OwnedClientMixin):
     def __init__(
         self,
         site_url: str,
@@ -480,7 +482,7 @@ class AnimeSama:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.site_url = site_url
-        self.client = client or AsyncClient()
+        self._init_client(client)
         self._sleep = sleep
 
     async def _get_homepage_section(self, section_name: str, how_many: int = 1) -> str:
@@ -672,14 +674,6 @@ class AnimeSama:
         for page_response in responses:
             if page_response is None:
                 continue
-
-            # catalogues += list(self._yield_catalogues_from(response.text))
-            # catalogues = [
-            #      *catalogue
-            #      for response in response
-            #      if not response.is_error
-            #      for catalogue in self._yield_catalogues_from(response.text)
-            #  ]
 
             catalogues.extend(self._yield_catalogues_from(page_response.text))
 

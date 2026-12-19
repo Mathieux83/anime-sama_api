@@ -1,18 +1,28 @@
 import ctypes
-import os
 import re
 import sys
 from collections.abc import Callable
 from ctypes import wintypes
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from rich import print as print_func
 
-input_func = input
+input_func: Callable[..., str] = input
 T = TypeVar("T")
 
 
-def safe_input(
+class _SafeInput(Protocol):
+    """Prompt-and-transform loop; ``install_clean_prompts`` swaps it."""
+
+    def __call__(
+        self,
+        text: str,
+        transform: Callable[[str], T],
+        exceptions: tuple[type[Exception], ...] = ...,
+    ) -> T: ...
+
+
+def _safe_input(
     text: str,
     transform: Callable[[str], T],
     exceptions: tuple[type[Exception], ...] = (ValueError, IndexError),
@@ -24,6 +34,9 @@ def safe_input(
             return transform(output)
         except exceptions:
             pass
+
+
+safe_input: _SafeInput = _safe_input
 
 
 def print_selection(
@@ -69,15 +82,16 @@ def select_range(
             return choices
         ints_set: set[int] = set()
         for args in string.split(","):
-            ints = [int(num) if num.strip() else None for num in args.split("-")]
-            if len(ints) == 1 and ints[0] is not None:
-                ints_set.add(ints[0])
-            elif len(ints) == 2:
-                if ints[0] is None:
-                    ints[0] = 1
-                if ints[1] is None:
-                    ints[1] = len(choices)
-                ints_set.update(range(ints[0], ints[1] + 1))
+            parts = args.split("-")
+            if len(parts) == 1:
+                single = parts[0].strip()
+                if not single:
+                    raise ValueError
+                ints_set.add(int(single))
+            elif len(parts) == 2:
+                start = int(parts[0]) if parts[0].strip() else 1
+                end = int(parts[1]) if parts[1].strip() else len(choices)
+                ints_set.update(range(start, end + 1))
             else:
                 raise ValueError
         return [choices[i - 1] for i in ints_set]
@@ -94,11 +108,11 @@ def normalize(title: str) -> str:
 ANSI_ESCAPE = re.compile("\\x1b\\[[0-?]*[ -/]*[@-~]")
 
 
-def enable_terminal_colors():
+def enable_terminal_colors() -> bool:
     """Activer les séquences ANSI sous Windows si possible."""
     if not sys.stdout.isatty():
         return False
-    if os.name != "nt":
+    if sys.platform != "win32":
         return True
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
@@ -114,15 +128,19 @@ def enable_terminal_colors():
     return bool(kernel32.SetConsoleMode(stdout_handle, mode.value | 4))
 
 
-def install_clean_prompts():
-    global safe_input, input_func
-    if getattr(safe_input, "_blue_input_fix", False):
+_blue_input_installed = False
+
+
+def install_clean_prompts() -> None:
+    global safe_input, input_func, _blue_input_installed
+    if _blue_input_installed:
         return
+    _blue_input_installed = True
     original_safe_input = safe_input
     original_input_func = input_func
     colors_enabled = enable_terminal_colors()
 
-    def blue_input(*args, **kwargs):
+    def blue_input(*args: str, **kwargs: Any) -> str:
         if not colors_enabled:
             return original_input_func(*args, **kwargs)
         sys.stdout.write("\x1b[0;34m")
@@ -133,10 +151,13 @@ def install_clean_prompts():
             sys.stdout.write("\x1b[0m")
             sys.stdout.flush()
 
-    def clean_safe_input(text, transform, exceptions=(ValueError, IndexError)):
+    def clean_safe_input(
+        text: str,
+        transform: Callable[[str], T],
+        exceptions: tuple[type[Exception], ...] = (ValueError, IndexError),
+    ) -> T:
         clean_text = ANSI_ESCAPE.sub("", text)
         return original_safe_input(clean_text, transform, exceptions)
 
-    clean_safe_input._blue_input_fix = True
     input_func = blue_input
     safe_input = clean_safe_input
