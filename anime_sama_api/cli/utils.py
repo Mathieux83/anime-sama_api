@@ -11,6 +11,10 @@ input_func: Callable[..., str] = input
 T = TypeVar("T")
 
 
+class EmptySelectionError(Exception):
+    """A selection was requested from an empty list of choices."""
+
+
 class _SafeInput(Protocol):
     """Prompt-and-transform loop; ``install_clean_prompts`` swaps it."""
 
@@ -39,14 +43,9 @@ def _safe_input(
 safe_input: _SafeInput = _safe_input
 
 
-def print_selection(
-    choices: list[Any], print_choices: bool = True, exit: bool = True
-) -> None:
+def print_selection(choices: list[Any], print_choices: bool = True) -> None:
     if len(choices) == 0:
-        print_func("[red]No result")
-        if exit:
-            sys.exit(404)
-        return
+        raise EmptySelectionError("No result.")
     if len(choices) == 1:
         print_func(f"-> [blue]{choices[0]}")
         return
@@ -109,7 +108,7 @@ ANSI_ESCAPE = re.compile("\\x1b\\[[0-?]*[ -/]*[@-~]")
 
 
 def enable_terminal_colors() -> bool:
-    """Activer les séquences ANSI sous Windows si possible."""
+    """Enable ANSI sequences on Windows when possible."""
     if not sys.stdout.isatty():
         return False
     if sys.platform != "win32":

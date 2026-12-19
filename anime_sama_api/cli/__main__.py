@@ -10,7 +10,7 @@ from rich import get_console
 from rich.logging import RichHandler
 
 from anime_sama_api.cli.downloader import download_episodes
-from anime_sama_api.cli.utils import install_clean_prompts
+from anime_sama_api.cli.utils import EmptySelectionError, install_clean_prompts
 from anime_sama_api.link_resolver import LinkError, RateLimitedError
 from anime_sama_api.season import EpisodeDataUnavailableError
 from anime_sama_api.site_http import make_internal_client, package_version
@@ -91,12 +91,16 @@ def main(argv: list[str] | None = None) -> int:
     except RateLimitedError as exc:
         console.print("Server rate limit: " + str(exc), style="red", markup=False)
         return 2
+    except EmptySelectionError as exc:
+        console.print(str(exc), style="red", markup=False)
+        return 1
     except (
         LinkError,
         EpisodeDataUnavailableError,
         HTTPError,
         URLError,
         PlayerLaunchError,
+        config_module.ConfigError,
     ) as exc:
         console.print("Error: " + str(exc), style="red", markup=False)
         return 1

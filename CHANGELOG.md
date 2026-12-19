@@ -32,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   expose `aclose()` and async context-manager support. The CLI's own
   client carries the same header and is closed by the CLI. Injected
   clients are never closed by the library.
+- `CliExtraMissingError` (a subclass of `ImportError`) is exported
+  from `anime_sama_api` (`__all__`), so callers can catch the
+  missing-`[cli]`-extra case precisely instead of relying on
+  process exit.
 
 ### Changed
 
@@ -41,6 +45,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `sys.exit(404)`. The CLI catches it, prints the error, and exits
   with code 1; library code embedding the player must handle the
   exception instead of relying on process exit.
+- **Breaking (empty selection):** `print_selection` no longer takes
+  an `exit` parameter and no longer terminates the process on an
+  empty choice list; it raises `EmptySelectionError` ("No result.").
+  The CLI catches it, prints the message, and exits with code 1
+  (previously `sys.exit(404)`). Library code embedding the CLI
+  selection helpers must handle the exception.
+- **Breaking (missing `[cli]` extra):** without the `cli` extra,
+  `download` and `multi_download` now raise `CliExtraMissingError`
+  naming the install command, instead of printing the hint and
+  calling `sys.exit(1)`. `anime_sama_api.main()` still prints the
+  hint and returns exit code 1 in that situation.
 - **Breaking (sync deferred players):**
   `DeferredPlayers.sort_and_filter` no longer raises `RuntimeError`.
   It resolves the `lien:` references synchronously (see Fixed) and
@@ -79,6 +94,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   removed from `anime_sama_api.cli.play_menu`; play-mode sequencing
   is internal to `play_menu.async_main`. Code importing either name
   must drop the import.
+- Stub methods that only raised `NotImplementedError` were removed:
+  `Catalogue.broadcasting_date()` (Anime-Sama exposes no reliable
+  broadcast date; use `Catalogue.year()`), `EpisodeRelease.get_real_episodes()`,
+  and `AnimeSama.planning()`, `AnimeSama.new_content()`,
+  `AnimeSama.classics()` and `AnimeSama.highlights()`. Code calling
+  any of them must drop the call; `AnimeSama.new_episodes()` and
+  `AnimeSama.search()` are unchanged.
 
 ### Fixed
 
@@ -120,6 +142,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   message instead of being retried.
 - Error messages for definitive failures (for example 404) no longer
   suggest trying again later, since retrying cannot fix them.
+- Unknown or malformed episode-name formats on a season page (an
+  unrecognized `resetListe` call, `newSP()`/`newSPF()` without
+  arguments, unparseable argument literals) now raise
+  `EpisodeDataUnavailableError` naming the format and the page URL,
+  instead of `NotImplementedError` or a raw `SyntaxError`/`ValueError`
+  crash. The CLI reports it as a clean error with exit code 1.
+- A string `internal_player_command` is parsed correctly for Windows
+  paths containing spaces (`C:\Program Files\mpv.exe` stays one
+  program, with or without following arguments), and quoted argument
+  values such as `--title="a b"` stay a single token. The TOML list
+  form is unchanged.
+- Configuration errors are reported cleanly by the CLI (English
+  message, exit code 1) instead of a traceback: a malformed
+  `config.toml`, an `internal_player_command` with an unbalanced
+  quote, an unknown config key, or an unreadable config file all
+  surface as `ConfigError`.
 
 
 ## [0.4.1.4] - 2026-12-19

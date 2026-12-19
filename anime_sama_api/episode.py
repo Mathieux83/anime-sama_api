@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 
 
 class Players(list[str]):
+    """A list of direct player URLs for one language.
+
+    The first two URLs are swapped on construction and
+    ``vidmoly.to`` hosts are rewritten to ``vidmoly.net``.
+    """
+
     def __init__(self, players: Iterable[str] = ()) -> None:
         super().__init__(players)
         self._resolver: LinkResolver | None = None
@@ -37,6 +43,7 @@ class Players(list[str]):
         self._resolver = resolver
 
     def swap_players(self) -> None:
+        """Swap the first two players, when at least two are present."""
         if len(self) < 2:
             return
         self[0], self[1] = (self[1], self[0])
@@ -47,6 +54,7 @@ class Players(list[str]):
     def sort_and_filter(
         self, prefer_players: list[str], ban_players: list[str]
     ) -> list[str]:
+        """Return the URLs with banned hosts dropped, preferred hosts first."""
         return _sort_and_filter(self, prefer_players, ban_players)
 
 
@@ -79,6 +87,11 @@ def _sort_and_filter(
 
 
 class Languages(dict[LangId, Players]):
+    """Player lists keyed by site language ID (``LangId``).
+
+    An empty mapping logs a "No player available" warning.
+    """
+
     def __init__(self, *args: dict[LangId, Players], **kargs: Players) -> None:
         super().__init__(*args, **kargs)
         if not self:
@@ -86,6 +99,7 @@ class Languages(dict[LangId, Players]):
 
     @property
     def availables(self) -> dict[Lang, list[Players]]:
+        """The same player lists regrouped by display language (``Lang``)."""
         availables: dict[Lang, list[Players]] = {}
         for lang_id, players in self.items():
             if availables.get(id2lang[lang_id]) is None:
@@ -99,6 +113,7 @@ class Languages(dict[LangId, Players]):
         prefer_players: list[str],
         ban_players: list[str],
     ) -> Generator[str]:
+        """Yield URLs by language, then player preference, without duplicates."""
         available = self.availables
         seen_urls: set[str] = set()
         for language in ordered_languages(prefer_languages, available):
@@ -111,6 +126,14 @@ class Languages(dict[LangId, Players]):
 
 @dataclass(frozen=True)
 class Episode:
+    """One episode: its player URLs per language, plus display names.
+
+    ``best()`` returns the first playable URL (or ``None``);
+    ``consume_player()`` / ``aconsume_player()`` stream the URLs in
+    preference order. Deferred ``lien:`` references are resolved on
+    demand (see ``DeferredPlayers``).
+    """
+
     languages: Languages
     series_name: str = ""
     season_name: str = ""
@@ -119,25 +142,30 @@ class Episode:
 
     @property
     def name(self) -> str:
+        """The episode name, stripped of surrounding whitespace."""
         return self._name.strip()
 
     @property
     def fancy_name(self) -> str:
+        """The name followed by flag emoji for non-VOSTFR languages."""
         return f"{self._name.lstrip()} " + " ".join(
             flags[lang] for lang in self.languages.availables if lang != "VOSTFR"
         )
 
     @property
     def season_number(self) -> int:
+        """The first number in the season name, or 0 when there is none."""
         match_season_number = re.search("\\d+", self.season_name)
         return int(match_season_number.group(0)) if match_season_number else 0
 
     @property
     def long_name(self) -> str:
+        """``season_name - name``."""
         return f"{self.season_name} - {self.name}"
 
     @property
     def short_name(self) -> str:
+        """``Series S01E02``-style compact identifier."""
         return f"{self.series_name} S{self.season_number:02}E{self.index:02}"
 
     def __str__(self) -> str:
@@ -180,8 +208,20 @@ class Episode:
         except StopIteration:
             return None
 
-    async def aconsume_player(self, prefer_languages=None, ban_players=None):
-        """Yield resolved URLs on demand, suitable for the current HTML/API backend."""
+    async def aconsume_player(
+        self,
+        prefer_languages: list[Lang] | None = None,
+        ban_players: list[str] | None = None,
+    ) -> AsyncGenerator[str]:
+        """Yield resolved player URLs lazily, in preference order.
+
+        Deferred ``lien:`` references are resolved on demand on this
+        episode's own client. ``prefer_languages`` defaults to
+        ``["VOSTFR"]``; remaining languages follow as fallbacks.
+        References that fail to resolve are skipped with a warning,
+        ``RateLimitedError`` propagates, and URLs whose hostname is
+        in ``ban_players`` are dropped.
+        """
         async for url in iter_resolved_players(
             self,
             ["VOSTFR"] if prefer_languages is None else prefer_languages,
@@ -313,9 +353,17 @@ def _resolve_references_sync(players: DeferredPlayers) -> list[str]:
         return pool.submit(worker).result()
 
 
-def candidates_for(episode, prefer_languages):
+def candidates_for(
+    episode: Episode, prefer_languages: list[Lang]
+) -> Generator[tuple[Lang, Players, str]]:
+    """Yield ``(language, players, reference)`` candidates in order.
+
+    Languages follow ``ordered_languages(prefer_languages)``; empty
+    and duplicate references are dropped, where duplicates are
+    keyed by owning resolver (for deferred players) and reference.
+    """
     order = ordered_languages(prefer_languages)
-    seen = set()
+    seen: set[tuple[int | None, str]] = set()
     for language in order:
         for lang_id, players in episode.languages.items():
             if id2lang[lang_id] != language:
@@ -332,17 +380,33 @@ def candidates_for(episode, prefer_languages):
                     yield (language, players, ref)
 
 
-async def resolve_reference(players, reference):
+async def resolve_reference(players: Players, reference: str) -> str:
+    """Resolve one candidate reference to a playable URL.
+
+    Deferred players resolve through their ``LinkResolver``; a bare
+    ``lien:`` reference without a resolver raises ``LinkError``;
+    any other reference is validated as a direct URL.
+    """
     if isinstance(players, DeferredPlayers):
         return await players.resolver.resolve(reference)
     if reference.startswith("lien:"):
-        raise LinkError("Référence sans contexte de résolution")
+        raise LinkError("lien: reference without a resolution context")
     return validate_url(reference)
 
 
 async def iter_resolved_players(
-    episode, prefer_languages, ban_players=(), resolve=None
-):
+    episode: Episode,
+    prefer_languages: list[Lang],
+    ban_players: Iterable[str] = (),
+    resolve: Callable[[Players, str], Awaitable[str]] | None = None,
+) -> AsyncGenerator[str]:
+    """Yield *episode*'s resolved player URLs in preference order.
+
+    Candidates come from ``candidates_for`` and are resolved with
+    *resolve* (``resolve_reference`` by default). Failed resolutions
+    are skipped with a warning, ``RateLimitedError`` propagates,
+    and URLs whose hostname is in ``ban_players`` are dropped.
+    """
     resolver = resolve or resolve_reference
     bans = set(ban_players)
     candidates = list(candidates_for(episode, prefer_languages))
@@ -365,6 +429,8 @@ async def iter_resolved_players(
         yield url
 
 
-def ordered_languages(prefer_languages, available=()):
+def ordered_languages(
+    prefer_languages: Iterable[Lang], available: Iterable[Lang] = ()
+) -> list[Lang]:
     """Preserve configured priorities, then append fallback languages once."""
     return list(dict.fromkeys([*prefer_languages, *lang2ids, *available]))

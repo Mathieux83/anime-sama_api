@@ -22,8 +22,11 @@ class PlayerLaunchError(RuntimeError):
 class PlayableEpisode(Protocol):
     """Anything ``play_episode`` can play: it only needs ``best()``.
 
-    ``Episode`` satisfies this, and so does the resolved-URL wrapper
-    built by the play menu.
+    ``best()`` returns the first playable URL, or ``None`` when no
+    player resolves (``play_episode`` then reports it and returns
+    ``None``). Non-skippable resolution failures propagate:
+    ``Episode.best()`` raises ``RateLimitedError`` when the site
+    rate-limits resolution. ``Episode`` satisfies this protocol.
     """
 
     def best(self, prefer_languages: list[Lang]) -> str | None: ...
