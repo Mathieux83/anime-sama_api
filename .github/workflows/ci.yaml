@@ -2,6 +2,10 @@ name: CI
 
 on:
   push:
+    # Branch pushes only: tag pushes are covered by release.yaml, which
+    # re-runs the test matrix before publishing to PyPI.
+    branches:
+      - "**"
   pull_request:
 
 permissions:
@@ -25,10 +29,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: "0.13.3"
           python-version: ${{ matrix.python-version }}
@@ -43,6 +47,46 @@ jobs:
 
       - name: Run tests
         run: uv run pytest tests
+
+      - name: Minimize uv cache
+        run: uv cache prune --ci
+
+  quality:
+    name: Quality (ruff, mypy, ty, coverage)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.13.3"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install the project
+        run: uv sync --all-extras --dev
+
+      - name: Lint (ruff check)
+        run: uv run ruff check .
+
+      - name: Format check (ruff format)
+        run: uv run ruff format --check .
+
+      - name: Type check (mypy)
+        run: uv run mypy anime_sama_api
+
+      - name: Type check (ty)
+        run: uv run ty check
+
+      - name: Run tests with coverage floor
+        run: uv run pytest tests --cov=anime_sama_api --cov-report=term-missing --cov-fail-under=70
 
       - name: Minimize uv cache
         run: uv cache prune --ci
