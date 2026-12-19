@@ -1,56 +1,156 @@
-> [!WARNING]
-> This project is an updated fork of the main repo of Niniko, with his authorization I only work in this fork no PR was send for now.
-
----
-
 # Anime-Sama API
 
-An API for anime-sama, also provides a CLI to download videos.
+An API for Anime-Sama, with a CLI to download or play episodes.
 
-I have implemented all the features I care about. This project is now in maintenance mode.
+This project is the maintained fork of
+[Sky-NiniKo/anime-sama_api](https://github.com/Sky-NiniKo/anime-sama_api),
+developed with the upstream maintainer's authorization. The upstream
+pull request #29 was closed cleanly, and this fork is the active,
+maintained version of the project. It is published on
+PyPI as `anime-sama-cli-api`.
 
-# Installation
+## Installation
 
 Requirements:
 
 - Python **3.11** or higher
 
-You can simply install it with (note that you can use tools like pipx to isolate the installation):
+For the Python API only:
 
 ```bash
 pip install anime-sama-cli-api
 ```
 
-For the CLI (downloader included), install the `cli` extra instead:
+For the CLI (downloader and player included), install the `cli` extra
+instead:
 
 ```bash
 pip install 'anime-sama-cli-api[cli]'
 ```
 
-And to run it:
+Isolated installs work too, for example with pipx or uv:
+
+```bash
+pipx install 'anime-sama-cli-api[cli]'
+uv tool install 'anime-sama-cli-api[cli]'
+```
+
+## CLI usage
+
+Run the CLI:
 
 ```bash
 anime-sama
 ```
 
+The CLI is interactive: it asks for an anime name, then lets you pick
+a result and its season(s). With a single season selected, you then
+pick the episode(s) to process; with several seasons selected, every
+episode of those seasons is processed.
+
+By default, the selected episodes are downloaded. To play them
+instead, set `download = false` in the configuration (see below):
+each selected episode is then resolved and played in order in an
+external player. The player is configured with
+`internal_player_command` (default: `mpv`), and it must be installed
+on your system — the CLI reports a clear error if the configured
+player cannot be found.
+
+Other flags:
+
+```bash
+anime-sama --help     # show usage
+anime-sama --version  # show the installed version
+```
+
 ## Configuration
 
-You can customize the config at :
+The configuration file is created automatically on first launch, from
+the defaults packaged with the CLI. Its location depends on your
+platform:
 
 - Linux: `~/.config/anime-sama_api/config.toml`
-- Windows: `%LOCALAPPDATA%/anime-sama_api/config.toml`
+- Windows: `%LOCALAPPDATA%\anime-sama_api\config.toml`
 - macOS: `~/Library/Application Support/anime-sama_api/config.toml`
 
----
+A `./config.toml` in the current directory takes priority over the
+platform location above.
 
-# For developers
+Main settings (see the packaged `config.toml` for the full list and
+comments):
 
-## Requirements
+- `prefer_languages`: languages in preference order (default:
+  `["VOSTFR"]`).
+- `download`: `true` downloads the selected episodes, `false` plays
+  them.
+- `download_path`: where downloads are written.
+- `episode_path`: how downloads are organized, using `{series}`,
+  `{season}`, `{episode}` and `{release_year_parentheses}`.
+- `internal_player_command`: the external player used in play mode
+  (default: `"mpv"`).
+- `[players_hostname]`: `prefers` ranks player hostnames first,
+  `bans` excludes hostnames.
+
+## Python API
+
+### Asynchronous usage
+
+```python
+import asyncio
+
+from anime_sama_api import AnimeSama, find_site_url
+
+
+async def main() -> None:
+    site_url = await find_site_url()
+    if site_url is None:
+        raise RuntimeError("Could not resolve the Anime-Sama site URL")
+
+    async with AnimeSama(site_url) as anime_sama:
+        catalogues = await anime_sama.search("Naruto")
+        seasons = await catalogues[0].seasons()
+        episodes = await seasons[0].episodes()
+
+        async for url in episodes[0].aconsume_player(["VOSTFR"]):
+            print(url)
+            break
+
+
+asyncio.run(main())
+```
+
+`find_site_url()` resolves the current Anime-Sama domain through the
+provider (`https://anime-sama.pw/` by default), so your code does not
+need to hard-code a domain that may move.
+
+### Synchronous usage
+
+Once you have an `Episode`, player URLs can also be obtained
+synchronously:
+
+```python
+url = episode.best(["VOSTFR"])  # first URL, or None
+
+for url in episode.consume_player(["VOSTFR"]):
+    print(url)
+```
+
+For episodes backed by deferred players, these calls resolve the
+player references synchronously, which performs network I/O and
+blocks until resolution completes. The synchronous bridge resolves
+through a fresh HTTP client, so a transport or headers injected into
+the episode's client are not carried over. In asynchronous code,
+prefer `aconsume_player()`, which resolves lazily on the episode's
+own client without blocking the event loop.
+
+## For developers
+
+Requirements:
 
 - git
 - [uv](https://docs.astral.sh/uv/#installation)
 
-## Install locally
+Clone and install locally:
 
 ```bash
 git clone https://github.com/Mathieux83/anime-sama_api.git
@@ -58,22 +158,54 @@ cd anime-sama_api
 uv sync --all-extras --dev
 ```
 
-## Run
+Run the CLI from the checkout:
 
 ```bash
 uv run anime-sama
 ```
 
-## Update
+Run the full test suite — offline tests plus live tests against the
+real Anime-Sama site, which must be reachable:
 
-In the `anime_sama` folder:
+```bash
+uv run pytest tests
+```
+
+Run only the offline tests:
+
+```bash
+uv run pytest tests -m "not live"
+```
+
+Run only the live tests:
+
+```bash
+uv run pytest tests -m live
+```
+
+In CI (the `CI` environment variable is set, as on GitHub Actions) the
+live tests are deselected automatically, so CI stays deterministic and
+offline; an explicit `-m` expression is always honoured.
+
+On Windows PowerShell, these shortcuts can be added to your profile:
+
+```powershell
+function test-all { uv run pytest tests }
+function test-offline { uv run pytest tests -m "not live" }
+```
+
+Update a local checkout by running, in the `anime-sama_api` folder:
 
 ```bash
 git pull
 ```
 
----
-
 ## Contribution
 
-I am open to contribution. Please only open a PR for ONE change. AKA, don't do "Various improvements" and explain your motivation behind your improvement ("Various typos fix"/"Cleanup" is fine).
+Contributions are welcome. Please open a PR for **one change only**,
+and explain the motivation behind it: a focused PR is easier to
+review, test, and revert if needed. "Various improvements" PRs will
+be asked to split; grouped typo fixes or cleanups are fine.
+
+See [GLOSSARY.md](GLOSSARY.md) for the project's vocabulary and
+[CHANGELOG.md](CHANGELOG.md) for release notes.

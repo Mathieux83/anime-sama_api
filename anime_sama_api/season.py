@@ -25,6 +25,7 @@ from .site_http import (
     error_for_response,
     get_with_retries,
     is_redirect_status,
+    make_internal_client,
 )
 from .utils import remove_some_js_comments, split_and_strip
 
@@ -133,7 +134,18 @@ class Season(OwnedClientMixin):
             except LinkError as exc:
                 logger.warning("Page langue ignorée (%s) : %s", page_url, exc)
                 continue
-            resolver = LinkResolver(self.client, str(response.url), sleep=self._sleep)
+            # The sync bridge resolves through an isolated resolver
+            # with a fresh client: when this season owns its client
+            # (an internal one), the factory rebuilds the same kind;
+            # with an injected client, the resolver falls back to the
+            # internal default instead of cloning the injection.
+            client_factory = make_internal_client if self._owns_client else None
+            resolver = LinkResolver(
+                self.client,
+                str(response.url),
+                sleep=self._sleep,
+                client_factory=client_factory,
+            )
             resolver.data = data
             self._api_rows[lang_id] = self._build_deferred_rows(data, resolver)
             pages.append(SeasonLangPage(lang_id=lang_id, html=response.text))

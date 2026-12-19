@@ -1,65 +1,84 @@
 import asyncio
 
+from rich import get_console
+
 from anime_sama_api.episode import Episode, iter_resolved_players
 
 from . import config as config_module
+from . import internal_player
+
+console = get_console()
 
 
-class EpisodesManager:
-    def __init__(self, episodes: list[Episode], current_index: int = 0) -> None:
-        self.episodes = episodes
-        self.current_index = current_index
-
-    def __next__(self) -> Episode:
-        if self.current_index < len(self.episodes) - 1:
-            self.current_index += 1
-            return self.episodes[self.current_index]
-
-        raise StopIteration
-
-    def previous(self) -> Episode:
-        if self.current_index > 0:
-            self.current_index -= 1
-            return self.episodes[self.current_index]
-
-        raise StopIteration
-
-    @property
-    def current(self) -> Episode:
-        return self.episodes[self.current_index]
+def _display_name(episode: Episode) -> str:
+    return episode.name or episode.short_name
 
 
-class PlayMenu:
-    def print_menu(self) -> None:
-        pass
+async def play_episode(episode: Episode) -> bool:
+    """Play one episode; return True when the player exits with code 0.
 
-
-async def play_episode(episode):
-    from . import internal_player
-
+    Resolved URLs are tried in order until one plays through. When
+    no URL resolves, or every attempt exits non-zero, an English
+    message names the episode and the result is False.
+    ``PlayerLaunchError`` propagates: a missing player is fatal
+    for the whole session, not just this episode.
+    """
+    resolved_any = False
+    last_exit_code: int | None = None
     async for url in iter_resolved_players(
         episode,
         config_module.config.prefer_languages,
         config_module.config.players_config.bans,
     ):
-
-        class PlayerEpisode:
-            def __getattr__(self, name):
-                return getattr(episode, name)
-
-            def best(self, prefer_languages, url=url):
-                return url
-
-            def consume_player(self, *args, url=url, **kwargs):
-                yield url
-
-        command = internal_player.play_episode(
-            PlayerEpisode(), config_module.config.prefer_languages
-        )
-        if command is not None and await asyncio.to_thread(command.wait) == 0:
+        resolved_any = True
+        command = internal_player.play_url(url)
+        last_exit_code = await asyncio.to_thread(command.wait)
+        if last_exit_code == 0:
             return True
+
+    if not resolved_any:
+        console.print(
+            f"No playable URL could be resolved for episode {_display_name(episode)}.",
+            style="red",
+            markup=False,
+        )
+    else:
+        console.print(
+            f"The player exited with code {last_exit_code} while playing "
+            f"episode {_display_name(episode)}.",
+            style="red",
+            markup=False,
+        )
     return False
 
 
-async def async_main(episodes: list[Episode]):
-    return await play_episode(episodes[0])
+async def async_main(episodes: list[Episode]) -> bool:
+    """Play every selected episode in order.
+
+    A failed episode is reported and playback continues with the
+    next one. Returns True only when every episode played through;
+    otherwise a summary names the failures and the result is False.
+    """
+    if not episodes:
+        return True
+
+    total = len(episodes)
+    failed: list[Episode] = []
+    for index, episode in enumerate(episodes, start=1):
+        console.print(
+            f"Playing episode {index}/{total}: {_display_name(episode)}",
+            markup=False,
+        )
+        if not await play_episode(episode):
+            failed.append(episode)
+
+    if failed:
+        names = ", ".join(_display_name(episode) for episode in failed)
+        console.print(
+            f"Finished with errors: {len(failed)} of {total} episode(s) "
+            f"could not be played: {names}.",
+            style="red",
+            markup=False,
+        )
+        return False
+    return True

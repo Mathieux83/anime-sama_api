@@ -1,5 +1,6 @@
 """CLI using the package's HTML backend and lazy API resolution."""
 
+import argparse
 import asyncio
 import logging
 from urllib.error import URLError
@@ -12,11 +13,13 @@ from anime_sama_api.cli.downloader import download_episodes
 from anime_sama_api.cli.utils import install_clean_prompts
 from anime_sama_api.link_resolver import LinkError, RateLimitedError
 from anime_sama_api.season import EpisodeDataUnavailableError
-from anime_sama_api.site_http import make_internal_client
+from anime_sama_api.site_http import make_internal_client, package_version
 from anime_sama_api.top_level import AnimeSama, find_site_url
 
 from . import config as config_module
+from . import play_menu
 from . import utils as cli_utils
+from .internal_player import PlayerLaunchError
 
 console = get_console()
 
@@ -60,9 +63,21 @@ async def async_main():
             return await download_episodes(
                 episodes, config_module.config, await catalogue.year()
             )
+        else:
+            return await play_menu.async_main(episodes)
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="anime-sama",
+        description=(
+            "Search Anime-Sama and download or play episodes from the terminal."
+        ),
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"anime-sama {package_version()}"
+    )
+    parser.parse_args(argv)
     install_clean_prompts()
     logging.basicConfig(
         level=logging.INFO, format="%(message)s", handlers=[RichHandler()]
@@ -76,7 +91,13 @@ def main():
     except RateLimitedError as exc:
         console.print("Server rate limit: " + str(exc), style="red", markup=False)
         return 2
-    except (LinkError, EpisodeDataUnavailableError, HTTPError, URLError) as exc:
+    except (
+        LinkError,
+        EpisodeDataUnavailableError,
+        HTTPError,
+        URLError,
+        PlayerLaunchError,
+    ) as exc:
         console.print("Error: " + str(exc), style="red", markup=False)
         return 1
 
