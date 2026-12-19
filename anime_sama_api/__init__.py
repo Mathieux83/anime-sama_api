@@ -22,7 +22,7 @@ except ImportError:
 
         sys.exit(1)
 
-    def main() -> int:
+    def main(argv: list[str] | None = None) -> int:
         _cli_unavailable()
 
     # Fallback stubs for the CLI-only entry points: the real signatures
@@ -31,10 +31,10 @@ except ImportError:
     multi_download = cast(Callable[..., list[bool]], _cli_unavailable)
 else:
 
-    def main() -> int:
+    def main(argv: list[str] | None = None) -> int:
         from .cli.__main__ import main as cli_main
 
-        return cli_main()
+        return cli_main(argv)
 
 
 __all__ = [

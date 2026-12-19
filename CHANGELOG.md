@@ -4,10 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.2.0] - Unreleased
 
 ### Added
 
+- CLI play mode: with `download = false`, the selected episodes are
+  now played sequentially in the configured external player
+  (`internal_player_command`, `mpv` by default) instead of the CLI
+  returning silently. An episode with no resolved URL or a failing
+  player is reported by name and playback continues with the next
+  one, ending with a summary.
+- `anime-sama --help` and `anime-sama --version` (argparse; an
+  unknown argument prints usage and exits with code 2).
+- `GLOSSARY.md` documenting the project vocabulary (provider,
+  transfer page, site URL, last valid URL cache, seam, deferred
+  players, live test, definitive vs transient failure).
 - Site GETs now retry HTTP 408 and 429 responses, honoring the
   `Retry-After` header (seconds or HTTP date, capped at 30 s). An
   exhausted 408/429 returns the response so callers keep their
@@ -24,6 +35,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Breaking (player errors):** internal-player failures now raise
+  `PlayerLaunchError`, naming the configured command (an empty
+  `internal_player_command` included), instead of calling
+  `sys.exit(404)`. The CLI catches it, prints the error, and exits
+  with code 1; library code embedding the player must handle the
+  exception instead of relying on process exit.
+- **Breaking (sync deferred players):**
+  `DeferredPlayers.sort_and_filter` no longer raises `RuntimeError`.
+  It resolves the `lien:` references synchronously (see Fixed) and
+  returns the sorted, filtered URLs; code that caught the
+  `RuntimeError` to detect deferred players should be removed.
 - Season language pages and `LinkResolver` page/API calls now go
   through the shared site-GET seam: transport retries are limited to
   `httpx.TransportError`, and `timeout=None` means "use the client's
@@ -51,8 +73,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The same applies to `utils.is_Literal` → `is_literal` and
   `error_handling.YDL_log_filter` → `ydl_log_filter`.
 
+### Removed
+
+- The unused `PlayMenu` stub and the `EpisodesManager` helper were
+  removed from `anime_sama_api.cli.play_menu`; play-mode sequencing
+  is internal to `play_menu.async_main`. Code importing either name
+  must drop the import.
+
 ### Fixed
 
+- Live tests no longer hard-code an Anime-Sama domain: they resolve
+  the current site once per session through `find_site_url` and build
+  their expected catalogue/season URLs from it, so a domain migration
+  no longer rots them. The live download test now downloads a real
+  short episode (Gumball, `video_format="worst"`) instead of a baked-in
+  player URL. Live tests are part of the default local run
+  (`uv run pytest tests`); under CI (the `CI` environment variable is
+  present) they are deselected automatically so CI stays deterministic
+  and offline, and an explicit `-m` expression is always honoured.
+- The synchronous API now works on episodes backed by deferred
+  players: `Episode.best()` and `Episode.consume_player()` resolve
+  the `lien:` references synchronously (network I/O), through a
+  worker-thread bridge when an event loop is already running in the
+  calling thread. The bridge resolves through a fresh HTTP client,
+  closed in its own loop, so the caller's client is never reused
+  across event loops (a transport or headers injected into that
+  client are not carried over). Failed resolutions are skipped with
+  a warning and rate limiting propagates, mirroring
+  `aconsume_player()`, which is unchanged and remains the
+  recommended path in asynchronous code.
 - Download paths are sanitized: series, season and episode names from
   the site can no longer escape the target directory through `/`, `\`,
   `..`, control characters (including the C1 controls
@@ -71,6 +120,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   message instead of being retried.
 - Error messages for definitive failures (for example 404) no longer
   suggest trying again later, since retrying cannot fix them.
+
 
 ## [0.4.1.4] - 2026-12-19
 

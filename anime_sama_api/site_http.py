@@ -83,7 +83,7 @@ class OwnedClientMixin:
 
 
 @functools.lru_cache(maxsize=1)
-def _package_version() -> str:
+def package_version() -> str:
     """Return the package version from its single source.
 
     Installed metadata (built from ``pyproject.toml``) wins. In a
@@ -115,7 +115,7 @@ def make_internal_client(
     closed by the library and keep their own headers and timeout.
     """
     return httpx.AsyncClient(
-        headers={"User-Agent": f"anime-sama-cli-api/{_package_version()}"},
+        headers={"User-Agent": f"anime-sama-cli-api/{package_version()}"},
         timeout=timeout,
         follow_redirects=follow_redirects,
     )

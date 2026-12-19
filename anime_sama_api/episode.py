@@ -1,7 +1,10 @@
+import asyncio
 import logging
 import re
-from collections.abc import Generator, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import TypeVar
 from urllib.parse import urlparse, urlsplit
 
 from httpx import HTTPError
@@ -44,23 +47,35 @@ class Players(list[str]):
     def sort_and_filter(
         self, prefer_players: list[str], ban_players: list[str]
     ) -> list[str]:
+        return _sort_and_filter(self, prefer_players, ban_players)
 
-        def ban_filter(player: str) -> bool:
-            player_hostname = urlparse(player).hostname
-            if player_hostname is None:
-                return False
-            return player_hostname in ban_players
 
-        def key(player: str) -> int:
-            player_hostname = urlparse(player).hostname
-            if player_hostname is None:
-                return 0
-            try:
-                return prefer_players.index(player_hostname) - len(prefer_players)
-            except ValueError:
-                return 0
+def _sort_and_filter(
+    urls: Iterable[str], prefer_players: list[str], ban_players: list[str]
+) -> list[str]:
+    """Drop banned hostnames, then rank preferred hostnames first.
 
-        return sorted([player for player in self if not ban_filter(player)], key=key)
+    Shared by ``Players.sort_and_filter`` (direct URLs) and
+    ``DeferredPlayers.sort_and_filter`` (URLs after resolution), so both
+    apply the exact same ordering to the URLs they end up with.
+    """
+
+    def ban_filter(player: str) -> bool:
+        player_hostname = urlparse(player).hostname
+        if player_hostname is None:
+            return False
+        return player_hostname in ban_players
+
+    def key(player: str) -> int:
+        player_hostname = urlparse(player).hostname
+        if player_hostname is None:
+            return 0
+        try:
+            return prefer_players.index(player_hostname) - len(prefer_players)
+        except ValueError:
+            return 0
+
+    return sorted([player for player in urls if not ban_filter(player)], key=key)
 
 
 class Languages(dict[LangId, Players]):
@@ -134,6 +149,17 @@ class Episode:
         prefer_players: list[str] | None = None,
         ban_players: list[str] | None = None,
     ) -> Generator[str]:
+        """Yield player URLs in preference order.
+
+        Episodes backed by deferred players resolve their references
+        synchronously, which performs network I/O and blocks until each
+        language's references are resolved. The synchronous bridge
+        resolves through a fresh HTTP client (see
+        :meth:`LinkResolver.isolated`), so a transport or headers
+        injected into the episode's client are not carried over. In
+        asynchronous code, prefer ``aconsume_player()`` so resolution
+        stays lazy, non-blocking, and on the episode's own client.
+        """
         if prefer_players is None:
             prefer_players = []
         if ban_players is None:
@@ -143,6 +169,12 @@ class Episode:
         )
 
     def best(self, prefer_languages: list[Lang]) -> str | None:
+        """Return the first player URL, or ``None`` if none resolves.
+
+        For deferred episodes this resolves references synchronously
+        (network I/O) through a fresh HTTP client; in asynchronous
+        code, prefer ``aconsume_player()``.
+        """
         try:
             return next(self.consume_player(prefer_languages))
         except StopIteration:
@@ -178,9 +210,107 @@ class DeferredPlayers(Players):
     def sort_and_filter(
         self, prefer_players: list[str], ban_players: list[str]
     ) -> list[str]:
-        raise RuntimeError(
-            "Liens différés : utiliser Episode.aconsume_player() ou la CLI."
-        )
+        """Resolve the deferred references, then sort/filter the URLs.
+
+        Resolving references performs network I/O, so this synchronous
+        call blocks until every reference has been resolved or
+        skipped. The bridge resolves through an isolated resolver
+        with a fresh HTTP client, closed in the bridge's own loop:
+        the episode's client and its connection pool are never used
+        from another loop, and a transport or headers injected into
+        that client are not carried over. In asynchronous code,
+        prefer ``Episode.aconsume_player()``, which resolves lazily
+        on the episode's own client without blocking the event loop.
+
+        References whose resolution fails with ``LinkError`` or
+        ``HTTPError`` are skipped with a warning, mirroring
+        ``iter_resolved_players``; ``RateLimitedError`` propagates.
+        Duplicate URLs are dropped, preserving resolution order, before
+        ``_sort_and_filter`` runs on the resolved URLs.
+        """
+        resolved = _resolve_references_sync(self)
+        return _sort_and_filter(resolved, prefer_players, ban_players)
+
+
+_Candidate = TypeVar("_Candidate")
+
+
+async def _iter_resolved_urls(
+    candidates: Iterable[_Candidate],
+    resolve: Callable[[_Candidate], Awaitable[str]],
+    *,
+    describe: Callable[[_Candidate], str],
+) -> AsyncGenerator[str]:
+    """Yield resolved URLs for *candidates*, skipping failures.
+
+    The single resolve/skip policy shared by the synchronous bridge
+    (``_collect_resolved_urls``) and ``iter_resolved_players``:
+    ``LinkError``/``HTTPError`` failures are skipped with an English
+    warning naming the candidate through *describe*,
+    ``RateLimitedError`` propagates, and falsy or duplicate URLs are
+    dropped, preserving resolution order.
+    """
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            url = await resolve(candidate)
+        except RateLimitedError:
+            raise
+        except (LinkError, HTTPError) as exc:
+            logger.warning(
+                "%s: resolution failed (%s), skipping",
+                describe(candidate),
+                type(exc).__name__,
+            )
+            continue
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        yield url
+
+
+async def _collect_resolved_urls(players: DeferredPlayers) -> list[str]:
+    """Collect *players*' resolved URLs through an isolated resolver.
+
+    The isolated resolver's fresh client is created and closed inside
+    this coroutine's loop, so the bridge never touches the original
+    resolver's client or lock from a foreign loop.
+    """
+    isolated = players.resolver.isolated()
+    async with isolated.client:
+        return [
+            url
+            async for url in _iter_resolved_urls(
+                list(players), isolated.resolve, describe=repr
+            )
+        ]
+
+
+def _resolve_references_sync(players: DeferredPlayers) -> list[str]:
+    """Run deferred resolution to completion from synchronous code.
+
+    Resolution always goes through an isolated resolver with a fresh
+    HTTP client (see ``_collect_resolved_urls``), closed in the
+    bridge's loop; the original client is never reused cross-loop.
+    Without a running event loop in the current thread, a single
+    ``asyncio.run`` collects the resolved URLs. When a loop is already
+    running in this thread (synchronous API called from a coroutine),
+    ``asyncio.run`` executes in a worker thread instead, and its result
+    or exception is propagated back to the caller.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_collect_resolved_urls(players))
+
+    def worker() -> list[str]:
+        return asyncio.run(_collect_resolved_urls(players))
+
+    with ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="deferred-players-resolver"
+    ) as pool:
+        # Future.result() re-raises whatever the worker raised.
+        return pool.submit(worker).result()
 
 
 def candidates_for(episode, prefer_languages):
@@ -214,24 +344,22 @@ async def iter_resolved_players(
     episode, prefer_languages, ban_players=(), resolve=None
 ):
     resolver = resolve or resolve_reference
-    seen_urls = set()
     bans = set(ban_players)
-    for language, players, reference in candidates_for(episode, prefer_languages):
-        try:
-            url = await resolver(players, reference)
-        except RateLimitedError:
-            raise
-        except (LinkError, HTTPError) as exc:
-            logger.warning(
-                "%s / %s : résolution échouée (%s), candidat suivant",
-                episode.name,
-                language,
-                type(exc).__name__,
-            )
-            continue
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
+    candidates = list(candidates_for(episode, prefer_languages))
+
+    async def resolve_candidate(
+        candidate: tuple[Lang, Players, str],
+    ) -> str:
+        _language, players, reference = candidate
+        return await resolver(players, reference)
+
+    def describe(candidate: tuple[Lang, Players, str]) -> str:
+        language, _players, reference = candidate
+        return f"{episode.name} / {language}: {reference!r}"
+
+    async for url in _iter_resolved_urls(
+        candidates, resolve_candidate, describe=describe
+    ):
         if urlsplit(url).hostname in bans:
             continue
         yield url

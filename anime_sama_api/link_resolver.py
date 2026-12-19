@@ -11,7 +11,12 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from .site_http import error_for_response, get_with_retries, is_redirect_status
+from .site_http import (
+    error_for_response,
+    get_with_retries,
+    is_redirect_status,
+    make_internal_client,
+)
 
 
 class LinkError(RuntimeError):
@@ -112,6 +117,7 @@ class LinkResolver:
         page_url: str,
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self.client = client
         self.page_url = page_url
@@ -121,6 +127,36 @@ class LinkResolver:
         self._last_request = 0.0
         self._refresh_lock = asyncio.Lock()
         self._sleep = sleep
+        self._client_factory = client_factory
+
+    def isolated(self) -> "LinkResolver":
+        """Return a resolver safe to use from another event loop.
+
+        The clone carries the same ``page_url``, parsed page data and
+        resolution cache (plain objects: ``load()`` replaces the page
+        data rather than mutating it), but a fresh client built by
+        ``client_factory`` — or by :func:`make_internal_client` when
+        no factory was given — plus a fresh refresh lock and
+        rate-limit clock. Nothing bound to the caller's event loop
+        (connection pool, lock) is shared, so the clone can run in a
+        worker loop without poisoning the original client.
+
+        The caller owns the fresh client and must close it in the
+        loop that used it, e.g. ``async with clone.client:``. A
+        transport or headers injected into the original client are
+        not carried over to the fresh one.
+        """
+        factory = self._client_factory or make_internal_client
+        clone = LinkResolver(
+            factory(),
+            self.page_url,
+            sleep=self._sleep,
+            client_factory=self._client_factory,
+        )
+        clone._data = self._data
+        clone.cache = dict(self.cache)
+        clone.min_interval = self.min_interval
+        return clone
 
     async def load(self) -> str:
         response = await get_with_retries(

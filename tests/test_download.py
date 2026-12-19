@@ -6,7 +6,8 @@ import pytest
 import anime_sama_api.cli.downloader as downloader_module
 from anime_sama_api.cli.downloader import LazyEpisode, download, multi_download
 from anime_sama_api.episode import Episode, Languages, Players, resolve_reference
-from tests.helpers import FAKE_PAYLOAD, make_fake_youtube_dl
+from anime_sama_api.top_level import AnimeSama
+from tests.helpers import FAKE_PAYLOAD, make_fake_youtube_dl, run_sync
 
 PLAYER_URL = "https://player.example/video-1"
 
@@ -92,18 +93,60 @@ def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
 
 
 @pytest.mark.live
-def test_download_live(tmp_path):
-    episode = Episode(
-        Languages(
-            vf=Players(),
-            vostfr=Players(["https://s22.anime-sama.to/s2/"]),
-        ),
-        _name="Episode 1",
+def test_download_live(tmp_path, live_site_url):
+    # Build the episode from the real catalogue on the resolved site:
+    # a hard-coded player URL rots at the next domain migration.
+    # Gumball episodes are short, and video_format="worst" bounds the
+    # download weight to a single small file.
+    #
+    # Seasons are tried in order, first episode of each, stopping at
+    # the first successful download: some player hosts serve HLS
+    # tokens bound to the client IP, which legitimately fail behind
+    # rotating-egress proxies, and yt-dlp does not support every host.
+    # Walking the seasons keeps this test about download() working
+    # end to end on the live site, not about one host's token policy.
+    # If no season downloads, the test fails explicitly.
+    async def gumball_first_episodes() -> list[Episode]:
+        anime_sama = AnimeSama(site_url=live_site_url)
+        results = await anime_sama.search("gumball")
+        catalogue = next(
+            (
+                result
+                for result in results
+                if result.url.endswith("/catalogue/le-monde-incroyable-de-gumball/")
+            ),
+            None,
+        )
+        assert catalogue is not None, "Gumball catalogue not found in live search"
+        seasons = await catalogue.seasons()
+        assert seasons, "Gumball catalogue exposes no season on the live site"
+        first_episodes = []
+        for season in seasons:
+            episodes = await season.episodes()
+            assert episodes, (
+                f"Gumball {season.name} exposes no episode on the live site"
+            )
+            first_episodes.append(episodes[0])
+        return first_episodes
+
+    attempted: list[str] = []
+    for index, episode in enumerate(run_sync(gumball_first_episodes())):
+        target = tmp_path / f"season-{index + 1}"
+        target.mkdir()
+        downloaded = download(
+            episode,
+            target,
+            video_format="worst",
+            prefer_languages=["VF", "VOSTFR"],
+        )
+        if downloaded:
+            produced = [path for path in target.rglob("*") if path.is_file()]
+            assert produced, "live download produced no file"
+            assert all(path.stat().st_size > 0 for path in produced)
+            return
+        attempted.append(episode.season_name)
+
+    raise AssertionError(
+        "live download failed for the first episode of every Gumball "
+        f"season tried: {attempted}"
     )
-
-    result = download(episode, tmp_path, prefer_languages=["VF", "VOSTFR"])
-
-    assert result is True
-    produced = [path for path in tmp_path.rglob("*") if path.is_file()]
-    assert produced, "live download produced no file"
-    assert all(path.stat().st_size > 0 for path in produced)
