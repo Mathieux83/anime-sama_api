@@ -19,7 +19,12 @@ from .catalogue import Catalogue, Type
 from .episode import Episode
 from .langs import Lang, flagid2lang, flags
 from .season import Season
-from .site_http import SiteRequestError, error_for_response, get_with_retries
+from .site_http import (
+    SiteRequestError,
+    error_for_response,
+    get_with_retries,
+    is_redirect_status,
+)
 from .utils import filter_literal
 
 logger = logging.getLogger(__name__)
@@ -479,9 +484,11 @@ class AnimeSama:
         self._sleep = sleep
 
     async def _get_homepage_section(self, section_name: str, how_many: int = 1) -> str:
-        homepage = await get_with_retries(self.client, self.site_url, sleep=self._sleep)
+        homepage = await get_with_retries(
+            self.client, self.site_url, sleep=self._sleep, follow_redirects=True
+        )
 
-        if homepage.is_error or homepage.is_redirect:
+        if homepage.is_error or is_redirect_status(homepage):
             raise error_for_response(homepage)
 
         sections = homepage.text.split("<!--")
@@ -631,8 +638,9 @@ class AnimeSama:
             f"{self.site_url}catalogue/",
             params=params,
             sleep=self._sleep,
+            follow_redirects=True,
         )
-        if response.is_error or response.is_redirect:
+        if response.is_error or is_redirect_status(response):
             raise error_for_response(response)
         return response
 
