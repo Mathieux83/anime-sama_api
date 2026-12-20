@@ -4,7 +4,29 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.4.2.0] - Unreleased
+## [0.4.2.1] - Unreleased
+
+### Added
+
+- `EpisodeDataUnavailableError` (a subclass of `RuntimeError`) is
+  exported from `anime_sama_api` (`__all__`), so callers can catch
+  the episode-data failure case precisely instead of importing it
+  from the internal `anime_sama_api.season` module.
+
+### Fixed
+
+- The CLI config sync no longer rewrites user values: customized
+  `format`, `format_sort`, and `[players_hostname]` settings in the
+  user `config.toml` were forced back to the packaged defaults on
+  load, and anything written inside the `[players_hostname]`
+  section (for example a `download_path` added at the end of the
+  file) was deleted. The sync is now strictly additive — it only
+  adds managed keys that are missing, with their packaged
+  defaults, and leaves every existing line untouched. A key placed
+  inside the wrong table is now reported as a configuration error
+  naming the key instead of being silently removed.
+
+## [0.4.2.0] - 2026-12-19
 
 ### Added
 

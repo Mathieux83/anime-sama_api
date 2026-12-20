@@ -4,7 +4,7 @@ from typing import NoReturn, cast
 from .catalogue import Catalogue
 from .episode import Episode, Languages, Players
 from .langs import Lang, LangId, flags, id2lang, lang2ids
-from .season import Season
+from .season import EpisodeDataUnavailableError, Season
 from .site_http import SiteRequestError
 from .top_level import AnimeSama, find_site_url
 
@@ -52,6 +52,7 @@ __all__ = [
     "Catalogue",
     "CliExtraMissingError",
     "Episode",
+    "EpisodeDataUnavailableError",
     "Lang",
     "LangId",
     "Languages",
