@@ -367,11 +367,15 @@ def write_system_config(
 
     The working directory holds no local ``config.toml``, so the
     system file is the one read (and the one the sync may write).
+    Written as bytes so the fixture is byte-identical on every
+    platform: text mode would translate ``\n`` to ``\r\n`` on
+    Windows, corrupting the CRLF fixture into ``\r\r\n`` and
+    breaking the byte-exact assertions.
     """
     system_dir = tmp_path / "system-config"
     system_dir.mkdir()
     system_file = system_dir / "config.toml"
-    system_file.write_text(toml_text, encoding="utf-8")
+    system_file.write_bytes(toml_text.encode("utf-8"))
     monkeypatch.setattr(
         config_module,
         "user_config_dir",
@@ -393,7 +397,7 @@ def test_custom_user_config_survives_load_unchanged(
     config = config_module.load_config()
 
     assert system_file.read_text(encoding="utf-8") == CUSTOM_CONFIG
-    assert system_file.stat().st_mtime == old_mtime
+    assert system_file.stat().st_mtime_ns == old_mtime * 1_000_000_000
     assert str(config.download_path) == r"O:\Streaming\Animes"
     assert config.download is False
     assert config.show_players is True
@@ -513,10 +517,8 @@ def test_first_launch_creates_the_default_config(
 
     config = config_module.load_config()
 
-    packaged_text = (Path(config_module.__file__).parent / "config.toml").read_text(
-        encoding="utf-8"
-    )
-    assert (system_dir / "config.toml").read_text(encoding="utf-8") == packaged_text
+    packaged_bytes = (Path(config_module.__file__).parent / "config.toml").read_bytes()
+    assert (system_dir / "config.toml").read_bytes() == packaged_bytes
     assert config.download_path == Path("~/Downloads/Anime-Sama").expanduser()
     assert config.format == "bestvideo*+bestaudio/best"
 
@@ -620,6 +622,40 @@ def test_multiline_basic_string_bracket_line_is_not_a_section(
     assert system_file.read_bytes() == after_first_load
 
 
+def test_crlf_multiline_string_bracket_line_is_not_a_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # The multiline-string guard on a Windows CRLF file: the missing
+    # key is added outside the string, every original line keeps its
+    # CRLF bytes, and the inserted line uses CRLF too.
+    toml_text = (
+        'format = "worst"\r\n'
+        'internal_player_command = """mpv\r\n'
+        "[not-a-section]\r\n"
+        '--flag"""\r\n'
+        "\r\n"
+        "[players_hostname]\r\n"
+        'prefers = ["sibnet.ru"]\r\n'
+        "bans = []\r\n"
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config = config_module.load_config()
+
+    raw = system_file.read_bytes()
+    assert b'format_sort = "res"\r\n' in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+    for original_line in toml_text.splitlines():
+        assert original_line.encode("utf-8") + b"\r\n" in raw
+    data = tomllib.loads(raw.decode("utf-8"))
+    assert data["internal_player_command"] == "mpv\n[not-a-section]\n--flag"
+    assert data["format_sort"] == "res"
+    assert config.internal_player_command == ["mpv", "[not-a-section]", "--flag"]
+
+    config_module.load_config()
+    assert system_file.read_bytes() == raw
+
+
 def test_multiline_literal_string_players_line_does_not_attract_additions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -705,7 +741,7 @@ def test_complete_config_without_final_newline_is_not_rewritten(
     config_module.load_config()
 
     assert system_file.read_bytes() == toml_text.encode("utf-8")
-    assert system_file.stat().st_mtime == old_mtime
+    assert system_file.stat().st_mtime_ns == old_mtime * 1_000_000_000
 
 
 def test_missing_key_added_when_file_has_no_final_newline(
@@ -760,7 +796,7 @@ def test_inline_players_table_is_left_alone_and_defaults_apply(
     config = config_module.load_config()
 
     assert system_file.read_text(encoding="utf-8") == toml_text
-    assert system_file.stat().st_mtime == old_mtime
+    assert system_file.stat().st_mtime_ns == old_mtime * 1_000_000_000
     assert config.players_config.prefers == ["sibnet.ru"]
     assert config.players_config.bans == []
 
@@ -791,7 +827,7 @@ def test_invalid_config_with_missing_managed_key_writes_nothing(
         config_module.load_config()
 
     assert system_file.read_text(encoding="utf-8") == toml_text
-    assert system_file.stat().st_mtime == old_mtime
+    assert system_file.stat().st_mtime_ns == old_mtime * 1_000_000_000
 
 
 def test_toml_value_serializes_non_bmp_and_specials_as_valid_toml():

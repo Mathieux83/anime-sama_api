@@ -213,86 +213,113 @@ def _missing_lines(
     ]
 
 
-def _line_can_be_a_header(lines: list[str]) -> list[bool]:
-    """Per line: does it start outside strings, arrays and inline tables?
+@dataclass
+class _TomlScan:
+    """Scanner state while walking TOML lines for header detection.
 
-    Tracks multiline basic and literal strings,
-    single-line strings, comments and ``[]``/``{}`` nesting across
-    lines, so a ``[...]`` line inside a multiline string value or an
-    array continuation is never mistaken for a section header. The
-    input already parsed as valid TOML, so strings are terminated.
+    Tracks multiline basic and literal strings, single-line
+    strings, comments and ``[]``/``{}`` nesting across lines, so a
+    ``[...]`` line inside a multiline string value or an array
+    continuation is never mistaken for a section header. The input
+    already parsed as valid TOML, so strings are terminated.
     """
-    eligible: list[bool] = []
+
     multiline: str | None = None  # "basic" or "literal"
-    bracket_depth = 0
-    brace_depth = 0
-    for line in lines:
-        eligible.append(multiline is None and bracket_depth == 0 and brace_depth == 0)
-        single_line: str | None = None
+    single_line: str | None = None
+    bracket_depth: int = 0
+    brace_depth: int = 0
+
+    @property
+    def at_top_level(self) -> bool:
+        """True when the next line starts outside strings and nesting."""
+        return (
+            self.multiline is None and self.bracket_depth == 0 and self.brace_depth == 0
+        )
+
+    def scan_line(self, line: str) -> None:
+        self.single_line = None
         index = 0
         while index < len(line):
-            char = line[index]
-            if multiline == "basic":
-                if char == "\\":
-                    index += 2
-                    continue
-                if line.startswith('"""', index):
-                    run = 0
-                    while index + run < len(line) and line[index + run] == '"':
-                        run += 1
-                    # A closing run is 3-5 quotes (extra quotes are
-                    # string content); consume it and leave the string.
-                    index += run if run <= 5 else 3
-                    multiline = None
-                    continue
-                index += 1
-                continue
-            if multiline == "literal":
-                if line.startswith("'" * 3, index):
-                    run = 0
-                    while index + run < len(line) and line[index + run] == "'":
-                        run += 1
-                    index += run if run <= 5 else 3
-                    multiline = None
-                    continue
-                index += 1
-                continue
-            if single_line == "basic":
-                if char == "\\":
-                    index += 2
-                    continue
-                if char == '"':
-                    single_line = None
-                index += 1
-                continue
-            if single_line == "literal":
-                if char == "'":
-                    single_line = None
-                index += 1
-                continue
-            if char == "#":
-                break
-            if line.startswith('"""', index):
-                multiline = "basic"
-                index += 3
-                continue
-            if line.startswith("'" * 3, index):
-                multiline = "literal"
-                index += 3
-                continue
-            if char == '"':
-                single_line = "basic"
-            elif char == "'":
-                single_line = "literal"
-            elif char == "[":
-                bracket_depth += 1
-            elif char == "]":
-                bracket_depth = max(0, bracket_depth - 1)
-            elif char == "{":
-                brace_depth += 1
-            elif char == "}":
-                brace_depth = max(0, brace_depth - 1)
-            index += 1
+            index = self._step(line, index)
+
+    def _step(self, line: str, index: int) -> int:
+        if self.multiline is not None:
+            return self._step_multiline(line, index)
+        if self.single_line is not None:
+            return self._step_single_line(line, index)
+        return self._step_plain(line, index)
+
+    def _step_multiline(self, line: str, index: int) -> int:
+        if self.multiline == "basic" and line[index] == "\\":
+            return index + 2
+        quote = '"' if self.multiline == "basic" else "'"
+        if line.startswith(quote * 3, index):
+            self.multiline = None
+            return _closing_run_end(line, index, quote)
+        return index + 1
+
+    def _step_single_line(self, line: str, index: int) -> int:
+        char = line[index]
+        if self.single_line == "basic" and char == "\\":
+            return index + 2
+        quote = '"' if self.single_line == "basic" else "'"
+        if char == quote:
+            self.single_line = None
+        return index + 1
+
+    def _step_plain(self, line: str, index: int) -> int:
+        char = line[index]
+        if char == "#":
+            return len(line)
+        opening = _multiline_opening(line, index)
+        if opening is not None:
+            self.multiline = opening
+            return index + 3
+        if char in "\"'":
+            self.single_line = "basic" if char == '"' else "literal"
+        else:
+            self._track_bracket(char)
+        return index + 1
+
+    def _track_bracket(self, char: str) -> None:
+        if char == "[":
+            self.bracket_depth += 1
+        elif char == "]":
+            self.bracket_depth = max(0, self.bracket_depth - 1)
+        elif char == "{":
+            self.brace_depth += 1
+        elif char == "}":
+            self.brace_depth = max(0, self.brace_depth - 1)
+
+
+def _multiline_opening(line: str, index: int) -> str | None:
+    """``"basic"``/``"literal"`` when a multiline string opens here."""
+    if line.startswith('"""', index):
+        return "basic"
+    if line.startswith("'" * 3, index):
+        return "literal"
+    return None
+
+
+def _closing_run_end(line: str, index: int, quote: str) -> int:
+    """Index just past a multiline closing run of ``quote``.
+
+    A closing run is 3-5 quotes (extra quotes are string content);
+    a longer run closes the string after its first 3 quotes.
+    """
+    run = 0
+    while index + run < len(line) and line[index + run] == quote:
+        run += 1
+    return index + (run if run <= 5 else 3)
+
+
+def _line_can_be_a_header(lines: list[str]) -> list[bool]:
+    """Per line: does it start outside strings, arrays and inline tables?"""
+    scan = _TomlScan()
+    eligible: list[bool] = []
+    for line in lines:
+        eligible.append(scan.at_top_level)
+        scan.scan_line(line)
     return eligible
 
 
@@ -364,6 +391,96 @@ def _additions_verified(
     return top_level_ok and players_ok and appended_ok
 
 
+def _plan_players_additions(
+    user_data: dict[str, Any],
+    default_players: Any,
+    lines: list[str],
+    eligible: list[bool],
+    newline: str,
+) -> tuple[list[str], dict[str, Any], dict[str, Any] | None, int | None]:
+    """Plan the ``[players_hostname]`` part of the additive sync.
+
+    Returns ``(lines_to_insert, additions, section_to_append,
+    header_index)``: missing sub-keys go under an existing header,
+    a wholly missing section is appended, and a section defined
+    inline or through dotted keys (no header to insert under)
+    plans nothing, leaving the defaults to apply in memory.
+    """
+    if PLAYERS_SECTION_KEY not in user_data:
+        appended = default_players if isinstance(default_players, dict) else None
+        return [], {}, appended, None
+    user_players = user_data[PLAYERS_SECTION_KEY]
+    if not isinstance(user_players, dict) or not isinstance(default_players, dict):
+        return [], {}, None, None
+    lines_to_insert = _missing_lines(
+        MANAGED_PLAYERS_KEYS, user_players, default_players, newline
+    )
+    if not lines_to_insert:
+        return [], {}, None, None
+    header = _find_header(lines, eligible, _PLAYERS_SECTION_HEADER)
+    if header is None:
+        return [], {}, None, None
+    additions = {
+        key: default_players[key]
+        for key in MANAGED_PLAYERS_KEYS
+        if key not in user_players and key in default_players
+    }
+    return lines_to_insert, additions, None, header
+
+
+def _with_appended_players_section(
+    new_text: str, default_text: str, newline: str
+) -> str | None:
+    """``new_text`` plus the packaged ``[players_hostname]`` section.
+
+    ``None`` when the packaged text has no such section to copy.
+    """
+    section_match = _PLAYERS_SECTION.search(default_text)
+    if section_match is None:
+        return None
+    section_text = newline.join(section_match.group(0).splitlines())
+    if new_text:
+        if not new_text.endswith(newline):
+            new_text += newline
+        new_text += newline
+    return new_text + section_text + newline
+
+
+def _insert_additions(
+    lines: list[str],
+    eligible: list[bool],
+    top_level_lines: list[str],
+    players_lines: list[str],
+    players_header: int | None,
+    newline: str,
+) -> str:
+    """``lines`` with the planned additions inserted, joined back.
+
+    Players sub-keys go right after their header, top-level keys
+    before the first section (or at end of file when there is
+    none). The players insertion runs first: its header sits at or
+    after the first section, so the top-level index stays valid.
+    Only lines actually inserted after gain a missing newline.
+    """
+
+    def terminate(index: int) -> None:
+        if 0 <= index < len(lines) and not lines[index].endswith(("\n", "\r")):
+            lines[index] += newline
+
+    if players_lines and players_header is not None:
+        terminate(players_header)
+        lines[players_header + 1 : players_header + 1] = players_lines
+
+    if top_level_lines:
+        first_section = _find_header(lines, eligible, _SECTION_HEADER)
+        insert_at = len(lines) if first_section is None else first_section
+        if insert_at == len(lines):
+            terminate(insert_at - 1)
+        lines[insert_at:insert_at] = top_level_lines
+
+    return "".join(lines)
+
+
 def _add_missing_managed_keys(
     user_text: str,
     user_data: dict[str, Any],
@@ -400,75 +517,34 @@ def _add_missing_managed_keys(
         for key in MANAGED_TOP_LEVEL_KEYS
         if key not in user_data and key in default_data
     }
-
-    players_lines: list[str] = []
-    players_additions: dict[str, Any] = {}
-    appended_players: dict[str, Any] | None = None
-    default_players = default_data.get(PLAYERS_SECTION_KEY)
-    players_header: int | None = None
-    if PLAYERS_SECTION_KEY not in user_data:
-        if isinstance(default_players, dict):
-            appended_players = default_players
-    elif isinstance(user_data[PLAYERS_SECTION_KEY], dict) and isinstance(
-        default_players, dict
-    ):
-        candidate_lines = _missing_lines(
-            MANAGED_PLAYERS_KEYS,
-            user_data[PLAYERS_SECTION_KEY],
-            default_players,
+    players_lines, players_additions, appended_players, players_header = (
+        _plan_players_additions(
+            user_data,
+            default_data.get(PLAYERS_SECTION_KEY),
+            lines,
+            eligible,
             newline,
         )
-        if candidate_lines:
-            players_header = _find_header(lines, eligible, _PLAYERS_SECTION_HEADER)
-            if players_header is None:
-                # The section is defined inline (``players_hostname =
-                # {...}``) or through dotted keys: there is no header
-                # to insert under, and the missing sub-keys fall back
-                # to their defaults in memory instead.
-                candidate_lines = []
-            else:
-                players_lines = candidate_lines
-                players_additions = {
-                    key: default_players[key]
-                    for key in MANAGED_PLAYERS_KEYS
-                    if key not in user_data[PLAYERS_SECTION_KEY]
-                    and key in default_players
-                }
+    )
 
     if not top_level_lines and not players_lines and appended_players is None:
         return user_text
 
-    def terminate(index: int) -> None:
-        # Only lines we actually insert after gain a missing newline.
-        if 0 <= index < len(lines) and not lines[index].endswith(("\n", "\r")):
-            lines[index] += newline
-
-    # Insert under the players header first: it sits at or after the
-    # first section, so the top-level insertion index stays valid.
-    if players_lines and players_header is not None:
-        terminate(players_header)
-        lines[players_header + 1 : players_header + 1] = players_lines
-
-    if top_level_lines:
-        first_section = _find_header(lines, eligible, _SECTION_HEADER)
-        insert_at = len(lines) if first_section is None else first_section
-        if insert_at == len(lines):
-            terminate(insert_at - 1)
-        lines[insert_at:insert_at] = top_level_lines
-
-    new_text = "".join(lines)
+    new_text = _insert_additions(
+        lines,
+        eligible,
+        top_level_lines,
+        players_lines,
+        players_header,
+        newline,
+    )
 
     if appended_players is not None:
-        section_match = _PLAYERS_SECTION.search(default_text)
-        if section_match is None:
+        with_section = _with_appended_players_section(new_text, default_text, newline)
+        if with_section is None:
             appended_players = None
         else:
-            section_text = newline.join(section_match.group(0).splitlines())
-            if new_text:
-                if not new_text.endswith(newline):
-                    new_text += newline
-                new_text += newline
-            new_text += section_text + newline
+            new_text = with_section
 
     if not _additions_verified(
         new_text,
