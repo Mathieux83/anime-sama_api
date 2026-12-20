@@ -2,13 +2,12 @@
 # missing managed keys to the user config (existing user values are
 # never rewritten), then merge user values over the defaults. The
 # exported ``config`` singleton is lazy (see bottom).
-import json
 import logging
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from shutil import copy
 from typing import TYPE_CHECKING, Any
 
 # import platformdirs for config_dir and download_dir
@@ -106,11 +105,11 @@ def _parse_player_command(command: str) -> list[str]:
 # Managed keys are the technical options the sync guarantees exist in
 # the user config: a missing one is added with its packaged default,
 # a present one is never modified or removed, whatever its value.
-MANAGED_KEYS = {
-    "format",
-    "format_sort",
-    "players_hostname",
-}
+# These constants are the single source of truth for the sync.
+MANAGED_TOP_LEVEL_KEYS = ("format", "format_sort")
+PLAYERS_SECTION_KEY = "players_hostname"
+MANAGED_PLAYERS_KEYS = ("prefers", "bans")
+MANAGED_KEYS = frozenset({*MANAGED_TOP_LEVEL_KEYS, PLAYERS_SECTION_KEY})
 
 
 @dataclass(frozen=True)
@@ -136,14 +135,233 @@ class Config:
     concurrent_downloads: dict[str, int]
 
 
-_SECTION_HEADER = re.compile(r"^\s*\[")
-_PLAYERS_SECTION_HEADER = re.compile(r"^\s*\[players_hostname\]\s*(?:#.*)?$")
-_PLAYERS_SECTION = re.compile(r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)")
+_BARE_KEY = r"[A-Za-z0-9_-]+"
+_QUOTED_KEY = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')"""
+_TOML_KEY = rf"(?:{_BARE_KEY}|{_QUOTED_KEY})"
+_SECTION_HEADER = re.compile(
+    rf"^\s*\[\[?\s*{_TOML_KEY}(?:\s*\.\s*{_TOML_KEY})*\s*\]\]?\s*(?:#.*)?$"
+)
+_PLAYERS_SECTION_HEADER = re.compile(
+    rf"^\s*\[\s*(?:{PLAYERS_SECTION_KEY}|\"{PLAYERS_SECTION_KEY}\"|"
+    rf"'{PLAYERS_SECTION_KEY}')\s*\]\s*(?:#.*)?$"
+)
+_PLAYERS_SECTION = re.compile(rf"(?ms)^\[{PLAYERS_SECTION_KEY}\].*?(?=^\[|\Z)")
+
+
+def _toml_string(value: str) -> str:
+    """Serialize ``value`` as a TOML basic string.
+
+    Non-ASCII characters (including non-BMP ones) are emitted as-is:
+    TOML files are UTF-8, and JSON-style surrogate-pair escapes
+    are not valid TOML.
+    """
+    escapes = {
+        '"': '\\"',
+        "\\": "\\\\",
+        "\b": "\\b",
+        "\t": "\\t",
+        "\n": "\\n",
+        "\f": "\\f",
+        "\r": "\\r",
+    }
+    parts = []
+    for char in value:
+        if char in escapes:
+            parts.append(escapes[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            parts.append(f"\\u{ord(char):04X}")
+        else:
+            parts.append(char)
+    return '"' + "".join(parts) + '"'
 
 
 def _toml_value(value: Any) -> str:
-    """Serialize a packaged default as a TOML value (strings, lists)."""
-    return json.dumps(value)
+    """Serialize a packaged default as a TOML value.
+
+    Supports strings, booleans, integers, floats and lists thereof;
+    anything else raises ``TypeError`` rather than emitting text
+    TOML would reject.
+    """
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    raise TypeError(f"Cannot serialize {type(value).__name__} as a TOML default value")
+
+
+def _missing_lines(
+    keys: tuple[str, ...],
+    present: dict[str, Any],
+    defaults: dict[str, Any],
+    newline: str,
+) -> list[str]:
+    """Lines adding each of ``keys`` absent from ``present``."""
+    return [
+        f"{key} = {_toml_value(defaults[key])}{newline}"
+        for key in keys
+        if key not in present and key in defaults
+    ]
+
+
+def _line_can_be_a_header(lines: list[str]) -> list[bool]:
+    """Per line: does it start outside strings, arrays and inline tables?
+
+    Tracks multiline basic and literal strings,
+    single-line strings, comments and ``[]``/``{}`` nesting across
+    lines, so a ``[...]`` line inside a multiline string value or an
+    array continuation is never mistaken for a section header. The
+    input already parsed as valid TOML, so strings are terminated.
+    """
+    eligible: list[bool] = []
+    multiline: str | None = None  # "basic" or "literal"
+    bracket_depth = 0
+    brace_depth = 0
+    for line in lines:
+        eligible.append(multiline is None and bracket_depth == 0 and brace_depth == 0)
+        single_line: str | None = None
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if multiline == "basic":
+                if char == "\\":
+                    index += 2
+                    continue
+                if line.startswith('"""', index):
+                    run = 0
+                    while index + run < len(line) and line[index + run] == '"':
+                        run += 1
+                    # A closing run is 3-5 quotes (extra quotes are
+                    # string content); consume it and leave the string.
+                    index += run if run <= 5 else 3
+                    multiline = None
+                    continue
+                index += 1
+                continue
+            if multiline == "literal":
+                if line.startswith("'" * 3, index):
+                    run = 0
+                    while index + run < len(line) and line[index + run] == "'":
+                        run += 1
+                    index += run if run <= 5 else 3
+                    multiline = None
+                    continue
+                index += 1
+                continue
+            if single_line == "basic":
+                if char == "\\":
+                    index += 2
+                    continue
+                if char == '"':
+                    single_line = None
+                index += 1
+                continue
+            if single_line == "literal":
+                if char == "'":
+                    single_line = None
+                index += 1
+                continue
+            if char == "#":
+                break
+            if line.startswith('"""', index):
+                multiline = "basic"
+                index += 3
+                continue
+            if line.startswith("'" * 3, index):
+                multiline = "literal"
+                index += 3
+                continue
+            if char == '"':
+                single_line = "basic"
+            elif char == "'":
+                single_line = "literal"
+            elif char == "[":
+                bracket_depth += 1
+            elif char == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif char == "{":
+                brace_depth += 1
+            elif char == "}":
+                brace_depth = max(0, brace_depth - 1)
+            index += 1
+    return eligible
+
+
+def _find_header(
+    lines: list[str], eligible: list[bool], pattern: re.Pattern[str]
+) -> int | None:
+    """Index of the first header line matching ``pattern``, if any."""
+    return next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if eligible[index] and pattern.match(line.rstrip("\r\n"))
+        ),
+        None,
+    )
+
+
+def _is_preserved(new_value: Any, user_value: Any) -> bool:
+    """True when every user value survives unchanged in ``new_value``.
+
+    Dicts may only gain keys; any other value must be strictly equal
+    (same type, same value).
+    """
+    if isinstance(user_value, dict):
+        return isinstance(new_value, dict) and all(
+            key in new_value and _is_preserved(new_value[key], value)
+            for key, value in user_value.items()
+        )
+    return type(new_value) is type(user_value) and new_value == user_value
+
+
+def _additions_verified(
+    new_text: str,
+    user_data: dict[str, Any],
+    top_level_additions: dict[str, Any],
+    players_additions: dict[str, Any],
+    appended_players: dict[str, Any] | None,
+) -> bool:
+    """Re-parse ``new_text`` and check the additions landed correctly.
+
+    Every pre-existing user value must be preserved, and each added
+    key must be present in the parsed data with its packaged
+    default. Any mismatch means the text scan misread the file
+    (e.g. a header look-alike inside a string), so the caller must
+    not write.
+    """
+    try:
+        new_data = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    if not _is_preserved(new_data, user_data):
+        return False
+    top_level_ok = all(
+        new_data.get(key) == value for key, value in top_level_additions.items()
+    )
+    new_players = new_data.get(PLAYERS_SECTION_KEY)
+    players_ok = not players_additions or (
+        isinstance(new_players, dict)
+        and all(
+            new_players.get(key) == value for key, value in players_additions.items()
+        )
+    )
+    appended_ok = appended_players is None or (
+        isinstance(new_players, dict)
+        and all(
+            new_players.get(key) == value for key, value in appended_players.items()
+        )
+    )
+    return top_level_ok and players_ok and appended_ok
 
 
 def _add_missing_managed_keys(
@@ -160,71 +378,111 @@ def _add_missing_managed_keys(
     the first section header (appending them at end of file would
     put them inside the last table), missing ``prefers``/``bans`` go
     right after the ``[players_hostname]`` header, and a missing
-    section is appended at end of file. Existing lines keep their
-    exact bytes, CRLF included; inserted lines use the file's own
-    line ending. Returns ``user_text`` unchanged when nothing is
-    missing.
+    section is appended at end of file. Header detection ignores
+    lines inside multiline strings and arrays, and the result is
+    verified by re-parsing: if any user value changed or an added
+    key is not where it belongs, ``user_text`` is returned
+    unchanged (the defaults then apply in memory only). Existing
+    lines keep their exact bytes, CRLF included; inserted lines use
+    the file's own line ending. Returns ``user_text`` unchanged
+    when nothing is missing, so a complete file is never rewritten,
+    not even to add a final newline.
     """
     newline = "\r\n" if "\r\n" in user_text else "\n"
     lines = user_text.splitlines(keepends=True)
-    if lines and not lines[-1].endswith(("\n", "\r")):
-        lines[-1] += newline
+    eligible = _line_can_be_a_header(lines)
 
-    top_level_additions = [
-        f"{key} = {_toml_value(default_data[key])}{newline}"
-        for key in ("format", "format_sort")
+    top_level_lines = _missing_lines(
+        MANAGED_TOP_LEVEL_KEYS, user_data, default_data, newline
+    )
+    top_level_additions = {
+        key: default_data[key]
+        for key in MANAGED_TOP_LEVEL_KEYS
         if key not in user_data and key in default_data
-    ]
+    }
 
-    players_additions: list[str] = []
-    append_section = False
-    default_players = default_data.get("players_hostname")
-    if "players_hostname" not in user_data:
-        append_section = isinstance(default_players, dict)
-    elif isinstance(user_data["players_hostname"], dict) and isinstance(
+    players_lines: list[str] = []
+    players_additions: dict[str, Any] = {}
+    appended_players: dict[str, Any] | None = None
+    default_players = default_data.get(PLAYERS_SECTION_KEY)
+    players_header: int | None = None
+    if PLAYERS_SECTION_KEY not in user_data:
+        if isinstance(default_players, dict):
+            appended_players = default_players
+    elif isinstance(user_data[PLAYERS_SECTION_KEY], dict) and isinstance(
         default_players, dict
     ):
-        players_additions = [
-            f"{sub_key} = {_toml_value(default_players[sub_key])}{newline}"
-            for sub_key in ("prefers", "bans")
-            if sub_key not in user_data["players_hostname"]
-            and sub_key in default_players
-        ]
-
-    if players_additions:
-        header_index = next(
-            (
-                index
-                for index, line in enumerate(lines)
-                if _PLAYERS_SECTION_HEADER.match(line)
-            ),
-            None,
+        candidate_lines = _missing_lines(
+            MANAGED_PLAYERS_KEYS,
+            user_data[PLAYERS_SECTION_KEY],
+            default_players,
+            newline,
         )
-        if header_index is None:
-            # The section is defined inline (``players_hostname =
-            # {...}``) or through dotted keys: there is no header to
-            # insert under, and the missing sub-keys fall back to
-            # their defaults in memory instead.
-            players_additions = []
-        else:
-            lines[header_index + 1 : header_index + 1] = players_additions
+        if candidate_lines:
+            players_header = _find_header(lines, eligible, _PLAYERS_SECTION_HEADER)
+            if players_header is None:
+                # The section is defined inline (``players_hostname =
+                # {...}``) or through dotted keys: there is no header
+                # to insert under, and the missing sub-keys fall back
+                # to their defaults in memory instead.
+                candidate_lines = []
+            else:
+                players_lines = candidate_lines
+                players_additions = {
+                    key: default_players[key]
+                    for key in MANAGED_PLAYERS_KEYS
+                    if key not in user_data[PLAYERS_SECTION_KEY]
+                    and key in default_players
+                }
 
-    if top_level_additions:
-        first_section = next(
-            (index for index, line in enumerate(lines) if _SECTION_HEADER.match(line)),
-            len(lines),
-        )
-        lines[first_section:first_section] = top_level_additions
+    if not top_level_lines and not players_lines and appended_players is None:
+        return user_text
+
+    def terminate(index: int) -> None:
+        # Only lines we actually insert after gain a missing newline.
+        if 0 <= index < len(lines) and not lines[index].endswith(("\n", "\r")):
+            lines[index] += newline
+
+    # Insert under the players header first: it sits at or after the
+    # first section, so the top-level insertion index stays valid.
+    if players_lines and players_header is not None:
+        terminate(players_header)
+        lines[players_header + 1 : players_header + 1] = players_lines
+
+    if top_level_lines:
+        first_section = _find_header(lines, eligible, _SECTION_HEADER)
+        insert_at = len(lines) if first_section is None else first_section
+        if insert_at == len(lines):
+            terminate(insert_at - 1)
+        lines[insert_at:insert_at] = top_level_lines
 
     new_text = "".join(lines)
 
-    if append_section:
+    if appended_players is not None:
         section_match = _PLAYERS_SECTION.search(default_text)
-        if section_match is not None:
+        if section_match is None:
+            appended_players = None
+        else:
             section_text = newline.join(section_match.group(0).splitlines())
-            if new_text and not new_text.endswith(newline * 2):
+            if new_text:
+                if not new_text.endswith(newline):
+                    new_text += newline
                 new_text += newline
             new_text += section_text + newline
+
+    if not _additions_verified(
+        new_text,
+        user_data,
+        top_level_additions,
+        players_additions,
+        appended_players,
+    ):
+        logger.warning(
+            "Config sync skipped: the missing managed keys could not "
+            "be added without altering existing values; defaults "
+            "apply in memory only."
+        )
+        return user_text
 
     return new_text
 
@@ -244,17 +502,23 @@ def sync_managed_config(
     packaged config is copied as-is.
     """
 
-    default_text = default_config_file.read_text(encoding="utf-8")
+    # Read and write bytes: text mode would translate CRLF line
+    # endings on read, destroying the user's exact line endings.
+    default_bytes = default_config_file.read_bytes()
+    default_text = default_bytes.decode("utf-8")
     default_data = _parse_toml(default_text, default_config_file)
 
     # First launch: simply copy the packaged config
     if not system_config_file.exists():
         system_config_file.parent.mkdir(parents=True, exist_ok=True)
-        system_config_file.write_text(default_text, encoding="utf-8")
+        system_config_file.write_bytes(default_bytes)
         logger.info("Default config created at %s", system_config_file)
         return
 
-    user_text = system_config_file.read_text(encoding="utf-8")
+    try:
+        user_text = system_config_file.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Invalid config file {system_config_file}: {exc}") from exc
     user_data = _parse_toml(user_text, system_config_file)
 
     new_text = _add_missing_managed_keys(
@@ -265,7 +529,7 @@ def sync_managed_config(
 
     # Never write a file our own additions broke.
     _parse_toml(new_text, system_config_file)
-    system_config_file.write_text(new_text, encoding="utf-8")
+    system_config_file.write_bytes(new_text.encode("utf-8"))
     logger.info(
         "Config file updated with missing managed keys: %s",
         system_config_file,
@@ -282,28 +546,32 @@ def _load_packaged_defaults() -> tuple[Path, dict[str, Any]]:
     return default_config_file, _load_toml(default_config_file)
 
 
+def _system_config_file() -> Path:
+    """Path of the system config.toml (e.g. ~/AppData/Local/...)."""
+    return Path(user_config_dir("anime-sama_api", appauthor=False)) / "config.toml"
+
+
 def _load_user_config(default_config_file: Path) -> dict[str, Any]:
-    """Sync managed keys, then read the user config (local wins).
+    """Read the effective user config without writing anything.
 
     Priority: ``./config.toml`` in the current directory, then the
-    system config directory (e.g. ~/AppData/Local/anime-sama_api).
+    system config directory. The system file is parsed even when a
+    local file wins, so a syntactically invalid system file is
+    reported instead of silently ignored. Persisting missing
+    managed keys is ``sync_managed_config``'s job, called by
+    ``_build_config`` only after the effective config validates,
+    so a config that fails to load is never written to.
     """
+    system_config_file = _system_config_file()
+    system_data: dict[str, Any] | None = None
+    if system_config_file.exists():
+        system_data = _load_toml(system_config_file)
+
     local_config = Path("config.toml")
-    system_config_dir = Path(user_config_dir("anime-sama_api", appauthor=False))
-    system_config_file = system_config_dir / "config.toml"
-
-    # Sync managed options before reading the user config
-    sync_managed_config(default_config_file, system_config_file)
-
     if local_config.exists():
         return _load_toml(local_config)
-    if system_config_file.exists():
-        return _load_toml(system_config_file)
-
-    # Recreate default config if not found anywhere
-    system_config_dir.mkdir(parents=True, exist_ok=True)
-    copy(default_config_file, system_config_file)
-    logger.info("Default config created at %s", system_config_file)
+    if system_data is not None:
+        return system_data
     return {}
 
 
@@ -390,7 +658,13 @@ def _build_config() -> Config:
             f"{type(max_retry_time).__name__}"
         )
 
-    return Config(**config_dict)
+    config = Config(**config_dict)
+
+    # The effective config is valid: now persist any missing managed
+    # keys (or create the default file on first launch). Validating
+    # first means a config that fails to load is never written to.
+    sync_managed_config(default_config_file, _system_config_file())
+    return config
 
 
 # The exported ``config`` singleton is loaded lazily through the module

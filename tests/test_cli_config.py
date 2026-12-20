@@ -405,7 +405,7 @@ def test_custom_user_config_survives_load_unchanged(
     assert config.players_config.bans == ["sendvid.com"]
 
 
-def test_download_path_after_players_section_is_kept_and_reported(
+def test_key_after_players_section_is_kept_and_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     # A key written after [players_hostname] belongs to that table in
@@ -573,11 +573,234 @@ def test_crlf_config_keeps_its_lines_when_a_key_is_added(
 
     config = config_module.load_config()
 
-    after = system_file.read_text(encoding="utf-8")
-    data = tomllib.loads(after)
+    # Assert on raw bytes: splitlines() would hide a lone-LF insertion.
+    raw = system_file.read_bytes()
+    assert b'format_sort = "res"\r\n' in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+    for original_line in toml_text.splitlines():
+        assert original_line.encode("utf-8") + b"\r\n" in raw
+    data = tomllib.loads(raw.decode("utf-8"))
     assert data["format_sort"] == "res"
     assert data["format"] == "worst"
     assert data["download_path"] == r"O:\Streaming\Animes"
     assert config.format == "worst"
-    for original_line in toml_text.splitlines():
-        assert original_line in after.splitlines()
+
+    config_module.load_config()
+    assert system_file.read_bytes() == raw
+
+
+def test_multiline_basic_string_bracket_line_is_not_a_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A "[...]" line inside a """...""" value is string content, not a
+    # section header: the missing top-level key must be added outside
+    # the string and the user's value must stay byte-identical.
+    toml_text = (
+        'format = "worst"\n'
+        'internal_player_command = """mpv\n'
+        "[not-a-section]\n"
+        '--flag"""\n'
+        "\n"
+        "[players_hostname]\n"
+        'prefers = ["sibnet.ru"]\n'
+        "bans = []\n"
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config = config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["internal_player_command"] == "mpv\n[not-a-section]\n--flag"
+    assert data["format_sort"] == "res"
+    assert config.internal_player_command == ["mpv", "[not-a-section]", "--flag"]
+    assert config.format_sort == "res"
+
+    after_first_load = system_file.read_bytes()
+    config_module.load_config()
+    assert system_file.read_bytes() == after_first_load
+
+
+def test_multiline_literal_string_players_line_does_not_attract_additions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A "[players_hostname]" line inside a '''...''' value must not
+    # receive the missing bans key; the real section below does.
+    toml_text = (
+        "episode_path = '''\n"
+        "[players_hostname]\n"
+        "'''\n"
+        'format = "worst"\n'
+        'format_sort = "res,br"\n'
+        "\n"
+        "[players_hostname]\n"
+        'prefers = ["sibnet.ru"]\n'
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config = config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["episode_path"] == "[players_hostname]\n"
+    assert data["players_hostname"] == {"prefers": ["sibnet.ru"], "bans": []}
+    assert config.episode_path == "[players_hostname]\n"
+
+    after_first_load = system_file.read_bytes()
+    config_module.load_config()
+    assert system_file.read_bytes() == after_first_load
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["[ players_hostname ]", '["players_hostname"]', "['players_hostname']"],
+)
+def test_players_header_valid_toml_forms_receive_missing_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str
+):
+    toml_text = (
+        'format = "worst"\n'
+        'format_sort = "res,br"\n'
+        "\n"
+        f"{header}\n"
+        'prefers = ["sibnet.ru"]\n'
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["players_hostname"] == {"prefers": ["sibnet.ru"], "bans": []}
+
+    after_first_load = system_file.read_bytes()
+    config_module.load_config()
+    assert system_file.read_bytes() == after_first_load
+
+
+def test_players_header_with_trailing_comment_receives_missing_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = (
+        'format = "worst"\n'
+        'format_sort = "res,br"\n'
+        "\n"
+        "[players_hostname] # mine\n"
+        'prefers = ["sibnet.ru"]\n'
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["players_hostname"] == {"prefers": ["sibnet.ru"], "bans": []}
+
+
+def test_complete_config_without_final_newline_is_not_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = CUSTOM_CONFIG.rstrip("\n")
+    assert not toml_text.endswith("\n")
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+    old_mtime = 1_700_000_000
+    os.utime(system_file, (old_mtime, old_mtime))
+
+    config_module.load_config()
+
+    assert system_file.read_bytes() == toml_text.encode("utf-8")
+    assert system_file.stat().st_mtime == old_mtime
+
+
+def test_missing_key_added_when_file_has_no_final_newline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = 'download_path = "O:\\\\Streaming\\\\Animes"'
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["download_path"] == r"O:\Streaming\Animes"
+    assert data["format"] == "bestvideo*+bestaudio/best"
+    assert data["format_sort"] == "res"
+    assert data["players_hostname"] == {"prefers": DEFAULT_PREFERS, "bans": []}
+
+    after_first_load = system_file.read_bytes()
+    config_module.load_config()
+    assert system_file.read_bytes() == after_first_load
+
+
+def test_empty_system_config_gets_managed_keys_and_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    system_file = write_system_config(tmp_path, monkeypatch, "")
+
+    config = config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["format"] == "bestvideo*+bestaudio/best"
+    assert data["format_sort"] == "res"
+    assert data["players_hostname"] == {"prefers": DEFAULT_PREFERS, "bans": []}
+    assert config.format == "bestvideo*+bestaudio/best"
+
+    after_first_load = system_file.read_bytes()
+    config_module.load_config()
+    assert system_file.read_bytes() == after_first_load
+
+
+def test_inline_players_table_is_left_alone_and_defaults_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = (
+        'format = "worst"\n'
+        'format_sort = "res,br"\n'
+        'players_hostname = {prefers = ["sibnet.ru"]}\n'
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+    old_mtime = 1_700_000_000
+    os.utime(system_file, (old_mtime, old_mtime))
+
+    config = config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == toml_text
+    assert system_file.stat().st_mtime == old_mtime
+    assert config.players_config.prefers == ["sibnet.ru"]
+    assert config.players_config.bans == []
+
+
+@pytest.mark.parametrize(
+    "invalid_line",
+    ["mystery_key = 42", 'max_retry_time = "abc"'],
+)
+def test_invalid_config_with_missing_managed_key_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_line: str
+):
+    # Validation happens before the additive sync writes: a config
+    # that fails to load must stay byte-identical even when a managed
+    # key is also missing.
+    toml_text = (
+        invalid_line + "\n"
+        'format = "worst"\n'
+        "\n"
+        "[players_hostname]\n"
+        'prefers = ["sibnet.ru"]\n'
+        "bans = []\n"
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+    old_mtime = 1_700_000_000
+    os.utime(system_file, (old_mtime, old_mtime))
+
+    with pytest.raises(config_module.ConfigError):
+        config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == toml_text
+    assert system_file.stat().st_mtime == old_mtime
+
+
+def test_toml_value_serializes_non_bmp_and_specials_as_valid_toml():
+    values = [
+        "emoji \U0001f600",
+        'quote " and backslash \\ and newline\nand tab\t',
+        ["\U0001f600", "plain"],
+        [],
+    ]
+    for value in values:
+        parsed = tomllib.loads(f"key = {config_module._toml_value(value)}\n")
+        assert parsed["key"] == value
