@@ -3,8 +3,16 @@
 The seam under test is ``load_config`` reading a user ``config.toml``
 merged over the packaged defaults. A string command must survive
 Windows paths containing spaces; the TOML list form passes through.
+
+The managed-key sync at the same seam must be strictly additive: it
+adds missing managed keys with their packaged defaults and never
+rewrites or deletes a value the user already set. The tests at the
+bottom of this file assert the system config file's content after
+``load_config()``, not only the returned ``Config``.
 """
 
+import os
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -317,3 +325,259 @@ def test_load_config_applies_migrations_end_to_end(
     assert config.prefer_languages == ["VOSTFR"]
     assert config.episode_path == "{series}/{episode}"
     assert config.download_path == tmp_path / "Downloads" / "Anime-Sama"
+
+
+# --- Managed-key sync: strictly additive, user values are never rewritten ---
+
+DEFAULT_PREFERS = [
+    "ansembed.net",
+    "uqload.vc",
+    "jamespatterncamera.com",
+    "sendvid.com",
+    "sibnet.ru",
+]
+
+CUSTOM_CONFIG = """# my settings, do not touch
+prefer_languages = ["VOSTFR"]
+download_path = "O:\\\\Streaming\\\\Animes"
+episode_path = "{series}/{season}/{episode}"
+download = false
+show_players = true
+max_retry_time = 1024
+format = "worst"
+format_sort = "res,br"
+internal_player_command = "C:\\\\Program Files (x86)\\\\mpvu\\\\mpv.exe"
+url = ""
+provider_url = "https://anime-sama.pw/"
+
+[concurrent_downloads]
+fragment = 3
+video = 5
+
+[players_hostname]
+prefers = ["sibnet.ru"]
+bans = ["sendvid.com"]
+"""
+
+
+def write_system_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml_text: str
+) -> Path:
+    """Put ``toml_text`` in the system config dir and load from there.
+
+    The working directory holds no local ``config.toml``, so the
+    system file is the one read (and the one the sync may write).
+    """
+    system_dir = tmp_path / "system-config"
+    system_dir.mkdir()
+    system_file = system_dir / "config.toml"
+    system_file.write_text(toml_text, encoding="utf-8")
+    monkeypatch.setattr(
+        config_module,
+        "user_config_dir",
+        lambda *args, **kwargs: str(system_dir),
+    )
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    return system_file
+
+
+def test_custom_user_config_survives_load_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    system_file = write_system_config(tmp_path, monkeypatch, CUSTOM_CONFIG)
+    old_mtime = 1_700_000_000
+    os.utime(system_file, (old_mtime, old_mtime))
+
+    config = config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == CUSTOM_CONFIG
+    assert system_file.stat().st_mtime == old_mtime
+    assert str(config.download_path) == r"O:\Streaming\Animes"
+    assert config.download is False
+    assert config.show_players is True
+    assert config.format == "worst"
+    assert config.format_sort == "res,br"
+    assert config.internal_player_command == [r"C:\Program Files (x86)\mpvu\mpv.exe"]
+    assert config.provider_url == "https://anime-sama.pw/"
+    assert config.players_config.prefers == ["sibnet.ru"]
+    assert config.players_config.bans == ["sendvid.com"]
+
+
+def test_download_path_after_players_section_is_kept_and_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A key written after [players_hostname] belongs to that table in
+    # TOML. The sync must not delete the line to hide the problem:
+    # the file stays intact and the load reports the misplaced key.
+    toml_text = (
+        'download_path = "O:\\\\Streaming\\\\Animes"\n'
+        'format = "bestvideo*+bestaudio/best"\n'
+        'format_sort = "res"\n'
+        "\n"
+        "[players_hostname]\n"
+        'prefers = ["sibnet.ru"]\n'
+        "bans = []\n"
+        'episode_path = "{series}"\n'
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    with pytest.raises(config_module.ConfigError, match="episode_path"):
+        config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == toml_text
+
+
+def test_missing_managed_keys_are_added_with_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = (
+        'download_path = "O:\\\\Streaming\\\\Animes"\n'
+        'format = "worst"\n'
+        "\n"
+        "[players_hostname]\n"
+        'prefers = ["sibnet.ru"]\n'
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config = config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["format_sort"] == "res"
+    assert data["format"] == "worst"
+    assert data["download_path"] == r"O:\Streaming\Animes"
+    assert data["players_hostname"] == {"prefers": ["sibnet.ru"], "bans": []}
+    assert config.format == "worst"
+    assert config.format_sort == "res"
+    assert config.players_config.bans == []
+
+    after_first_load = system_file.read_text(encoding="utf-8")
+    config_module.load_config()
+    assert system_file.read_text(encoding="utf-8") == after_first_load
+
+
+def test_missing_players_section_and_top_level_keys_are_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = (
+        'download_path = "O:\\\\Streaming\\\\Animes"\n'
+        "\n"
+        "[concurrent_downloads]\n"
+        "fragment = 3\n"
+        "video = 5\n"
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config = config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["format"] == "bestvideo*+bestaudio/best"
+    assert data["format_sort"] == "res"
+    assert data["concurrent_downloads"] == {"fragment": 3, "video": 5}
+    assert data["players_hostname"] == {"prefers": DEFAULT_PREFERS, "bans": []}
+    assert data["download_path"] == r"O:\Streaming\Animes"
+    assert config.players_config.prefers == DEFAULT_PREFERS
+
+    after_first_load = system_file.read_text(encoding="utf-8")
+    config_module.load_config()
+    assert system_file.read_text(encoding="utf-8") == after_first_load
+
+
+def test_top_level_keys_are_added_before_a_leading_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = "[players_hostname]\nprefers = []\nbans = []\n"
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config_module.load_config()
+
+    data = tomllib.loads(system_file.read_text(encoding="utf-8"))
+    assert data["format"] == "bestvideo*+bestaudio/best"
+    assert data["format_sort"] == "res"
+    assert data["players_hostname"] == {"prefers": [], "bans": []}
+
+
+def test_first_launch_creates_the_default_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    system_dir = tmp_path / "system-config"
+    monkeypatch.setattr(
+        config_module,
+        "user_config_dir",
+        lambda *args, **kwargs: str(system_dir),
+    )
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    config = config_module.load_config()
+
+    packaged_text = (Path(config_module.__file__).parent / "config.toml").read_text(
+        encoding="utf-8"
+    )
+    assert (system_dir / "config.toml").read_text(encoding="utf-8") == packaged_text
+    assert config.download_path == Path("~/Downloads/Anime-Sama").expanduser()
+    assert config.format == "bestvideo*+bestaudio/best"
+
+
+def test_unknown_key_is_an_error_and_the_file_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = "mystery_key = 42\n" + CUSTOM_CONFIG
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    with pytest.raises(config_module.ConfigError, match="mystery_key"):
+        config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == toml_text
+
+
+def test_invalid_value_type_is_an_error_and_valid_values_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = CUSTOM_CONFIG.replace("max_retry_time = 1024", 'max_retry_time = "abc"')
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    with pytest.raises(config_module.ConfigError, match="max_retry_time"):
+        config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == toml_text
+
+
+def test_invalid_toml_is_an_error_and_the_file_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Single backslashes in a TOML basic string are invalid escapes.
+    toml_text = 'download_path = "O:\\Streaming\\Animes"\n'
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    with pytest.raises(config_module.ConfigError, match="Invalid config file"):
+        config_module.load_config()
+
+    assert system_file.read_text(encoding="utf-8") == toml_text
+
+
+def test_crlf_config_keeps_its_lines_when_a_key_is_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    toml_text = (
+        'download_path = "O:\\\\Streaming\\\\Animes"\r\n'
+        'format = "worst"\r\n'
+        "\r\n"
+        "[players_hostname]\r\n"
+        'prefers = ["sibnet.ru"]\r\n'
+        "bans = []\r\n"
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+
+    config = config_module.load_config()
+
+    after = system_file.read_text(encoding="utf-8")
+    data = tomllib.loads(after)
+    assert data["format_sort"] == "res"
+    assert data["format"] == "worst"
+    assert data["download_path"] == r"O:\Streaming\Animes"
+    assert config.format == "worst"
+    for original_line in toml_text.splitlines():
+        assert original_line in after.splitlines()

@@ -1,6 +1,8 @@
-# Config loading in three steps: read the packaged defaults, sync the
-# managed keys into the user config, then merge user values over the
-# defaults. The exported ``config`` singleton is lazy (see bottom).
+# Config loading in three steps: read the packaged defaults, add any
+# missing managed keys to the user config (existing user values are
+# never rewritten), then merge user values over the defaults. The
+# exported ``config`` singleton is lazy (see bottom).
+import json
 import logging
 import re
 import tomllib
@@ -101,6 +103,9 @@ def _parse_player_command(command: str) -> list[str]:
     return _split_command(text)
 
 
+# Managed keys are the technical options the sync guarantees exist in
+# the user config: a missing one is added with its packaged default,
+# a present one is never modified or removed, whatever its value.
 MANAGED_KEYS = {
     "format",
     "format_sort",
@@ -131,15 +136,112 @@ class Config:
     concurrent_downloads: dict[str, int]
 
 
+_SECTION_HEADER = re.compile(r"^\s*\[")
+_PLAYERS_SECTION_HEADER = re.compile(r"^\s*\[players_hostname\]\s*(?:#.*)?$")
+_PLAYERS_SECTION = re.compile(r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)")
+
+
+def _toml_value(value: Any) -> str:
+    """Serialize a packaged default as a TOML value (strings, lists)."""
+    return json.dumps(value)
+
+
+def _add_missing_managed_keys(
+    user_text: str,
+    user_data: dict[str, Any],
+    default_text: str,
+    default_data: dict[str, Any],
+) -> str:
+    """Return ``user_text`` with missing managed keys added.
+
+    Additions only: a key already present keeps its exact line and
+    nothing is removed, so customized ``format``/``format_sort``/
+    ``[players_hostname]`` values survive. Top-level keys go before
+    the first section header (appending them at end of file would
+    put them inside the last table), missing ``prefers``/``bans`` go
+    right after the ``[players_hostname]`` header, and a missing
+    section is appended at end of file. Existing lines keep their
+    exact bytes, CRLF included; inserted lines use the file's own
+    line ending. Returns ``user_text`` unchanged when nothing is
+    missing.
+    """
+    newline = "\r\n" if "\r\n" in user_text else "\n"
+    lines = user_text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += newline
+
+    top_level_additions = [
+        f"{key} = {_toml_value(default_data[key])}{newline}"
+        for key in ("format", "format_sort")
+        if key not in user_data and key in default_data
+    ]
+
+    players_additions: list[str] = []
+    append_section = False
+    default_players = default_data.get("players_hostname")
+    if "players_hostname" not in user_data:
+        append_section = isinstance(default_players, dict)
+    elif isinstance(user_data["players_hostname"], dict) and isinstance(
+        default_players, dict
+    ):
+        players_additions = [
+            f"{sub_key} = {_toml_value(default_players[sub_key])}{newline}"
+            for sub_key in ("prefers", "bans")
+            if sub_key not in user_data["players_hostname"]
+            and sub_key in default_players
+        ]
+
+    if players_additions:
+        header_index = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if _PLAYERS_SECTION_HEADER.match(line)
+            ),
+            None,
+        )
+        if header_index is None:
+            # The section is defined inline (``players_hostname =
+            # {...}``) or through dotted keys: there is no header to
+            # insert under, and the missing sub-keys fall back to
+            # their defaults in memory instead.
+            players_additions = []
+        else:
+            lines[header_index + 1 : header_index + 1] = players_additions
+
+    if top_level_additions:
+        first_section = next(
+            (index for index, line in enumerate(lines) if _SECTION_HEADER.match(line)),
+            len(lines),
+        )
+        lines[first_section:first_section] = top_level_additions
+
+    new_text = "".join(lines)
+
+    if append_section:
+        section_match = _PLAYERS_SECTION.search(default_text)
+        if section_match is not None:
+            section_text = newline.join(section_match.group(0).splitlines())
+            if new_text and not new_text.endswith(newline * 2):
+                new_text += newline
+            new_text += section_text + newline
+
+    return new_text
+
+
 def sync_managed_config(
     default_config_file: Path,
     system_config_file: Path,
 ) -> None:
-    """Sync only the managed technical options between two config files.
+    """Add missing managed keys to the user's config.toml.
 
-    Copies the managed keys from the installed package's config.toml
-    into the user's config.toml (AppData / system config), preserving
-    comments, blank lines, and user preferences.
+    The sync is strictly additive: a managed key (``format``,
+    ``format_sort``, ``[players_hostname]``) absent from the user
+    file is added with its packaged default, and a key already
+    present is never modified or removed, so user customizations
+    survive every load. The file is rewritten only when a key was
+    actually added. On first launch (no user file yet), the
+    packaged config is copied as-is.
     """
 
     default_text = default_config_file.read_text(encoding="utf-8")
@@ -155,42 +257,17 @@ def sync_managed_config(
     user_text = system_config_file.read_text(encoding="utf-8")
     user_data = _parse_toml(user_text, system_config_file)
 
-    # Check whether a managed technical option changed
-    changed = any(user_data.get(key) != default_data.get(key) for key in MANAGED_KEYS)
-
-    if not changed:
+    new_text = _add_missing_managed_keys(
+        user_text, user_data, default_text, default_data
+    )
+    if new_text == user_text:
         return
 
-    # 1. Update format and format_sort
-    for key in ("format", "format_sort"):
-        pattern = re.compile(rf"(?m)^(\s*{key}\s*=\s*).*$")
-
-        replacement = rf'\1"{default_data[key]}"'
-
-        if pattern.search(user_text):
-            user_text = pattern.sub(replacement, user_text, count=1)
-        else:
-            user_text += f'\n{key} = "{default_data[key]}"\n'
-
-    # 2. Update the [players_hostname] section
-    section_pattern = re.compile(r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)")
-
-    default_section_match = re.search(
-        r"(?ms)^\[players_hostname\].*?(?=^\[|\Z)",
-        default_text,
-    )
-
-    if default_section_match:
-        user_text = section_pattern.sub(
-            default_section_match.group(0),
-            user_text,
-            count=1,
-        )
-
-    system_config_file.write_text(user_text, encoding="utf-8")
-
+    # Never write a file our own additions broke.
+    _parse_toml(new_text, system_config_file)
+    system_config_file.write_text(new_text, encoding="utf-8")
     logger.info(
-        "Config file Up-to-Date : %s",
+        "Config file updated with missing managed keys: %s",
         system_config_file,
     )
 
