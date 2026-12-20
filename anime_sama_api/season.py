@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 class EpisodeDataUnavailableError(RuntimeError):
-    pass
+    """Raised when a season's episode data cannot be retrieved or parsed."""
 
 
 @dataclass
