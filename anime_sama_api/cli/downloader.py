@@ -126,6 +126,15 @@ def sanitize_path_segment(segment: str) -> str:
     return cleaned
 
 
+class _DownloadStopped(Exception):
+    """Stop requested through the ``stopped`` event during a download.
+
+    Raised by the yt-dlp progress hook so an in-flight download aborts
+    at the next progress report instead of running to completion;
+    ``download`` catches it and returns False.
+    """
+
+
 def download(
     episode: Episode,
     path: Path,
@@ -139,6 +148,7 @@ def download(
     ep_year: int | None = None,
     *,
     _total_task_id: TaskID | None = None,
+    stopped: threading.Event | None = None,
 ) -> bool:
     """Download one episode with yt-dlp; return True on success.
 
@@ -148,13 +158,20 @@ def download(
     or every attempt fails. ``episode_path`` is a format template
     (``{series}``, ``{season}``, ``{episode}``,
     ``{release_year_parentheses}``) joined under ``path``; the
-    substituted segments are sanitized.
+    substituted segments are sanitized. When ``stopped`` is given and
+    gets set (Ctrl+C), the download aborts promptly -- in-flight via
+    the progress hook, between retries by waking the backoff wait --
+    and returns False.
     """
     _ensure_progress()
     if prefer_languages is None:
         prefer_languages = ["VOSTFR"]
     if players_config is None:
         players_config = PlayersConfig([], [])
+    if stopped is not None and stopped.is_set():
+        if _total_task_id is not None:
+            total_progress.update(_total_task_id, advance=1)
+        return False
     if not any(episode.languages.values()):
         logger.error("No player available")
         if _total_task_id is not None:
@@ -176,6 +193,8 @@ def download(
         ).expanduser()
 
         def hook(data: object) -> None:
+            if stopped is not None and stopped.is_set():
+                raise _DownloadStopped
             if not isinstance(data, dict) or data.get("status") != "downloading":
                 return
             task.total = data.get("total_bytes") or data.get("total_bytes_estimate")
@@ -198,6 +217,8 @@ def download(
         for player in episode.consume_player(
             prefer_languages, players_config.prefers, players_config.bans
         ):
+            if stopped is not None and stopped.is_set():
+                break
             download_progress.reset(
                 me,
                 start=False,
@@ -222,6 +243,8 @@ def download(
                                 player,
                             )
                         break
+                except _DownloadStopped:
+                    return False
                 except DownloadError as exception:
                     match reaction_to(exception.msg):
                         case "continue":
@@ -235,7 +258,14 @@ def download(
                                 exception.msg,
                                 retry_time,
                             )
-                            time.sleep(retry_time * random.uniform(0.8, 1.2))
+                            delay = retry_time * random.uniform(0.8, 1.2)
+                            if stopped is not None:
+                                # Interruptible backoff: Ctrl+C must not
+                                # wait out a sleep of up to ~512 s.
+                                if stopped.wait(delay):
+                                    return False
+                            else:
+                                time.sleep(delay)
                             retry_time *= 2
                         case "crash":
                             raise
@@ -265,12 +295,16 @@ def multi_download(
     video_format: str = "",
     format_sort: str = "",
     eps_years: Sequence[int | None] | None = None,
+    *,
+    stopped: threading.Event | None = None,
 ) -> list[bool]:
     """Download several episodes concurrently; return one bool per episode.
 
     Episodes download in parallel threads (``concurrent_downloads``
     sets the ``video``/``fragment`` worker counts); results keep
-    the input order. An empty input returns an empty list.
+    the input order. An empty input returns an empty list. Setting
+    ``stopped`` aborts every in-flight download promptly (see
+    ``download``).
     """
     if not episodes:
         return []
@@ -303,6 +337,7 @@ def multi_download(
                 format_sort,
                 ep_year=year,
                 _total_task_id=batch,
+                stopped=stopped,
             )
             for episode, year in zip(episodes, years)
         ]
@@ -440,6 +475,7 @@ async def download_episodes(
             config.format,
             config.format_sort,
             [year] * len(proxies),
+            stopped=stopped,
         )
 
     worker = asyncio.create_task(asyncio.to_thread(run))

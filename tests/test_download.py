@@ -1,11 +1,18 @@
 import asyncio
 import threading
-from typing import cast
+import time
+from types import SimpleNamespace
+from typing import Any, ClassVar, cast
 
 import pytest
 
 import anime_sama_api.cli.downloader as downloader_module
-from anime_sama_api.cli.downloader import LazyEpisode, download, multi_download
+from anime_sama_api.cli.downloader import (
+    LazyEpisode,
+    download,
+    download_episodes,
+    multi_download,
+)
 from anime_sama_api.episode import (
     DeferredPlayers,
     Episode,
@@ -179,6 +186,140 @@ async def test_preferred_host_resolves_whole_language_before_first_url():
     # Both VOSTFR references resolved before choosing; VF untouched.
     assert fake.calls == ["lien:1", "lien:2"]
     await stream.aclose()
+
+
+def make_retryable_youtube_dl():
+    """Fake YoutubeDL whose every attempt fails with a retryable error."""
+
+    class RetryableYoutubeDL:
+        instances: ClassVar[list[Any]] = []
+
+        def __init__(self, params):
+            self.params = params
+            self.urls = []
+            RetryableYoutubeDL.instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            self.urls = list(urls)
+            raise downloader_module.DownloadError(
+                "HTTPError 503: Service Temporarily Unavailable"
+            )
+
+    return RetryableYoutubeDL
+
+
+def test_download_retry_wait_stops_promptly_when_stopped_set(monkeypatch, tmp_path):
+    # Ctrl+C path: the backoff between retries can reach ~512 s, so the
+    # wait must wake up as soon as the stop event is set instead of
+    # sleeping through it. The jitter is pinned to a 60 s delay; without
+    # an interruptible wait this test would take a minute.
+    fake = make_retryable_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    monkeypatch.setattr(downloader_module.random, "uniform", lambda a, b: 60.0)
+    stopped = threading.Event()
+    timer = threading.Timer(0.2, stopped.set)
+    timer.start()
+    try:
+        started = time.monotonic()
+        result = download(make_episode(), tmp_path, stopped=stopped)
+        elapsed = time.monotonic() - started
+    finally:
+        timer.cancel()
+
+    assert result is False
+    assert elapsed < 5
+    assert len(fake.instances) == 1
+
+
+def test_download_hook_aborts_when_stopped_set_during_download(monkeypatch, tmp_path):
+    # A stop requested mid-download must abort through the progress
+    # hook instead of letting yt-dlp run to completion.
+    stopped = threading.Event()
+
+    class StoppingYoutubeDL:
+        instances: ClassVar[list[Any]] = []
+
+        def __init__(self, params):
+            self.params = params
+            StoppingYoutubeDL.instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            stopped.set()
+            for hook in self.params.get("progress_hooks", []):
+                hook(
+                    {
+                        "status": "downloading",
+                        "downloaded_bytes": 1,
+                        "total_bytes": 10,
+                    }
+                )
+            return 0
+
+    monkeypatch.setattr(downloader_module, "YoutubeDL", StoppingYoutubeDL)
+
+    result = download(make_episode(), tmp_path, stopped=stopped)
+
+    assert result is False
+    assert len(StoppingYoutubeDL.instances) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_multi_download_with_stopped_set_attempts_nothing(monkeypatch, tmp_path):
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    stopped = threading.Event()
+    stopped.set()
+    episodes = [make_episode("Episode 1"), make_episode("Episode 2")]
+
+    results = multi_download(episodes, tmp_path, stopped=stopped)
+
+    assert results == [False, False]
+    assert fake.instances == []
+
+
+def test_download_episodes_cancellation_interrupts_retry_wait(monkeypatch, tmp_path):
+    # End to end Ctrl+C: cancelling download_episodes while a worker is
+    # parked in the retry backoff must return promptly, not after the
+    # (here pinned to 60 s) sleep.
+    fake = make_retryable_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    monkeypatch.setattr(downloader_module.random, "uniform", lambda a, b: 60.0)
+    config = SimpleNamespace(
+        download_path=tmp_path,
+        episode_path="{episode}",
+        concurrent_downloads={"video": 1, "fragment": 1},
+        prefer_languages=["VOSTFR"],
+        players_config=SimpleNamespace(prefers=[], bans=[]),
+        max_retry_time=1024,
+        format="",
+        format_sort="",
+    )
+
+    async def cancel_during_backoff():
+        task = asyncio.create_task(download_episodes([make_episode()], config))
+        await asyncio.sleep(0.5)
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return time.monotonic() - started
+
+    elapsed = run_sync(cancel_during_backoff())
+
+    assert elapsed < 5
+    assert len(fake.instances) == 1
 
 
 @pytest.mark.live
