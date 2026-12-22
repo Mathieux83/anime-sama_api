@@ -53,6 +53,21 @@ def test_download_writes_expected_file_and_returns_true(monkeypatch, tmp_path):
     assert fake.instances[0].urls == [PLAYER_URL]
 
 
+def test_download_escapes_percent_signs_in_outtmpl(monkeypatch, tmp_path):
+    # yt-dlp expands %(field)s in outtmpl: a literal % in the target
+    # path or episode name (e.g. "50%(id)s") must be doubled to %% so
+    # it is not replaced by the video id; only the trailing %(ext)s
+    # stays a template.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+
+    result = download(make_episode("50%(id)s"), tmp_path / "100%")
+
+    assert result is True
+    outtmpl = fake.instances[0].params["outtmpl"]
+    assert outtmpl == str(tmp_path / "100%%" / "50%%(id)s") + ".%(ext)s"
+
+
 def test_download_returns_false_and_writes_nothing_on_download_error(
     monkeypatch, tmp_path
 ):

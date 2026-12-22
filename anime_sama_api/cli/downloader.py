@@ -202,7 +202,7 @@ def download(
             download_progress.update(me, completed=data.get("downloaded_bytes", 0))
 
         option: _Params = {
-            "outtmpl": f"{full_path}.%(ext)s",
+            "outtmpl": str(full_path).replace("%", "%%") + ".%(ext)s",
             "concurrent_fragment_downloads": concurrent_fragment_downloads,
             "progress_hooks": [hook],
             # yt-dlp accepts a stdlib Logger at runtime; the stub protocol
