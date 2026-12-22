@@ -182,3 +182,50 @@ def test_print_selection(choices):
         print_selection([], print_choices=False)
 
     output.assert_exhausted()
+
+
+def _render_print_selection(choices):
+    # Real Rich rendering (not the print mock): markup errors and
+    # swallowed site brackets only show up through an actual Console.
+    from io import StringIO
+
+    from rich.console import Console
+
+    stream = StringIO()
+    console = Console(
+        file=stream, force_terminal=True, width=200, color_system="standard"
+    )
+    utils.print_func = console.print  # ty: ignore[invalid-assignment]
+    print_selection(choices)
+    return stream.getvalue()
+
+
+def test_print_selection_escapes_site_markup():
+    output = _render_print_selection(
+        ["[/bold] Titre", "[red]Rouge[/red]", "Titre [VF] [2024] [] ["]
+    )
+    plain = utils.ANSI_ESCAPE.sub("", output)
+    # Site names are shown verbatim, brackets included, without crashing.
+    assert "[/bold] Titre" in plain
+    assert "[red]Rouge[/red]" in plain
+    assert "Titre [VF] [2024] [] [" in plain
+    # Internal labels keep their Rich formatting (ANSI, no literal tags).
+    assert "\x1b[" in output
+    assert "[green]" not in plain
+    assert "[white]" not in plain
+    assert "[yellow]" not in plain
+
+
+def test_print_selection_single_escapes_site_markup():
+    output = _render_print_selection(["[red]Solo[/red]"])
+    plain = utils.ANSI_ESCAPE.sub("", output)
+    assert "-> [red]Solo[/red]" in plain
+    assert "\x1b[" in output
+    assert "[blue]" not in plain
+
+
+def test_print_selection_normal_names_unchanged():
+    output = _render_print_selection(["abc", "def"])
+    plain = utils.ANSI_ESCAPE.sub("", output)
+    assert plain == "[1] abc\n[2] def\n"
+    assert "\x1b[" in output
