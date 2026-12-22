@@ -216,9 +216,11 @@ async def test_async_main_with_no_episodes_raises_empty_selection(
 def test_cli_entry_points_without_cli_extra_raise_instead_of_exiting(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    # Blocking the downloader import simulates an install without the
-    # [cli] extra; reloading the package re-runs its fallback branch.
-    monkeypatch.setitem(sys.modules, "anime_sama_api.cli.downloader", None)
+    # Blocking rich (a [cli] extra dependency) and dropping the cached
+    # downloader simulates an install without the [cli] extra; reloading
+    # the package re-runs its fallback branch.
+    monkeypatch.delitem(sys.modules, "anime_sama_api.cli.downloader", raising=False)
+    monkeypatch.setitem(sys.modules, "rich", None)
     importlib.reload(anime_sama_api)
     # The fallback raises before touching its arguments, so stand-ins
     # cast to the real types keep the call sites type-correct.
