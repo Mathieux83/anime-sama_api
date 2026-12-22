@@ -90,11 +90,16 @@ def _sort_and_filter(
 class Languages(dict[LangId, Players]):
     """Player lists keyed by site language ID (``LangId``).
 
-    An empty mapping logs a "No player available" warning.
+    Unknown language IDs are dropped at construction, with a warning
+    naming the ID. An empty mapping logs a "No player available" warning.
     """
 
     def __init__(self, *args: dict[LangId, Players], **kargs: Players) -> None:
         super().__init__(*args, **kargs)
+        for lang_id in list(self):
+            if lang_id not in id2lang:
+                logger.warning("Unknown lang_id %r, dropping players", lang_id)
+                del self[lang_id]
         if not self:
             logger.warning("No player available for %s", self)
 
