@@ -114,10 +114,6 @@ def select_range(
     )
 
 
-def normalize(title: str) -> str:
-    return re.sub("[^\\w\\s]", "", title.lower().strip())
-
-
 ANSI_ESCAPE = re.compile("\\x1b\\[[0-?]*[ -/]*[@-~]")
 
 
