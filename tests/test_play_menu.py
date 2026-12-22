@@ -13,6 +13,7 @@ import pytest
 
 from anime_sama_api.cli import config as config_module
 from anime_sama_api.cli import internal_player, play_menu
+from anime_sama_api.cli.config import PlayersConfig
 from anime_sama_api.cli.internal_player import PlayerLaunchError
 from anime_sama_api.link_resolver import LinkError
 from tests.helpers import FakeProcess, RecordingConsole, make_config, make_episode
@@ -118,3 +119,45 @@ async def test_empty_player_command_raises_before_launch(
 
     with pytest.raises(PlayerLaunchError):
         await play_menu.async_main([episode])
+
+
+async def test_play_prefers_host_first_and_keeps_bans(
+    monkeypatch: pytest.MonkeyPatch, console
+):
+    commands: list[list[str]] = []
+    exit_codes = {"https://b.com/2": 1, "https://a.com/1": 0}
+
+    def fake_open(command: list[str]) -> FakeProcess:
+        commands.append(list(command))
+        return FakeProcess(exit_codes[command[-1]])
+
+    monkeypatch.setattr(internal_player, "open_silent_process", fake_open)
+    config = make_config(["fake-player"])
+    config.players_config = PlayersConfig(prefers=["b.com"], bans=["c.com"])
+    monkeypatch.setattr(config_module, "config", config, raising=False)
+    episode = make_episode(
+        {
+            "lien:1": "https://a.com/1",
+            "lien:2": "https://b.com/2",
+            "lien:3": "https://c.com/3",
+        }
+    )
+
+    assert await play_menu.play_episode(episode) is True
+    # b.com (preferred) is tried before a.com; banned c.com never is.
+    assert commands == [
+        ["fake-player", "https://b.com/2"],
+        ["fake-player", "https://a.com/1"],
+    ]
+
+
+async def test_play_falls_back_when_preferred_host_fails_to_resolve(
+    player, console, monkeypatch: pytest.MonkeyPatch
+):
+    config = make_config(["fake-player"])
+    config.players_config = PlayersConfig(prefers=["b.com"], bans=[])
+    monkeypatch.setattr(config_module, "config", config, raising=False)
+    episode = make_episode({"lien:1": "https://a.com/1", "lien:2": LinkError("absent")})
+
+    assert await play_menu.play_episode(episode) is True
+    assert player == [["fake-player", "https://a.com/1"]]
