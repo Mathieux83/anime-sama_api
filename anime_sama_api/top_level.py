@@ -672,13 +672,18 @@ class AnimeSama(OwnedClientMixin):
 
         last_page = max((int(page) for page in pages_regex), default=1)
 
+        # Bound later-page fetches: firing every page at once invites
+        # HTTP 429s, and a page that stays rate-limited is skipped.
+        semaphore = asyncio.Semaphore(5)
+
+        async def fetch_bounded(page: int) -> Response | None:
+            async with semaphore:
+                return await self._fetch_later_search_page(query, page)
+
         responses: list[Response | None] = [response]
         responses.extend(
             await asyncio.gather(
-                *(
-                    self._fetch_later_search_page(query, num)
-                    for num in range(2, last_page + 1)
-                )
+                *(fetch_bounded(num) for num in range(2, last_page + 1))
             )
         )
 
