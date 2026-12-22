@@ -4,6 +4,62 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** the CLI no longer reads a `./config.toml` in the
+  current directory; only the system config directory is read. A
+  local file could set `internal_player_command` and get an
+  arbitrary program launched just by running the CLI from a folder
+  someone else prepared. Move any settings kept in `./config.toml`
+  to the system config file.
+- Search fetches later result pages with bounded concurrency
+  (5 at a time) instead of firing every page at once, which
+  invited HTTP 429s; the CLI also refuses an empty anime name
+  instead of requesting the whole catalogue.
+- Dead code removed: the `langs.py` `__main__` live-site probe,
+  the unused `zip_varlen` helper, and the link resolver's
+  `min_interval` throttle (hardcoded to 0, never configurable).
+- Lockfile updated: httpx 0.29.0, platformdirs 4.16.0,
+  yt-dlp 2026.12.12, ruff 0.17.8, mypy 2.5.0, pytest 9.2.0 and
+  pytest-asyncio 1.5.0 (plus transitive updates). `ty` stays at
+  0.0.90 pending a separate decision; `pyproject.toml` floors are
+  unchanged.
+
+### Fixed
+
+- `[players_hostname] prefers` is now honoured when downloading
+  and playing: preferred hostnames rank the resolved URLs of each
+  language instead of being accepted and ignored.
+- CLI selections are bounded: out-of-range picks, empty ranges
+  and reversed ranges re-prompt instead of being accepted, and
+  range selections come back in ascending order.
+- The external player's stdout goes to `DEVNULL` like its stderr
+  on Linux/macOS, instead of an unread pipe that could deadlock
+  the player once its buffer filled.- A homepage that mentions maintenance (banner or news) is
+  accepted when catalogue links are present, instead of being
+  rejected as a maintenance page.
+- Ctrl+C stops downloads promptly: the stop signal now reaches
+  the in-flight yt-dlp download (aborted at the next progress
+  report) and wakes the retry backoff instead of sleeping
+  through it for up to ~512 s.
+- Config value types are validated at load: a wrongly typed
+  value (`download = "false"`, `video = "5"`, an unknown
+  `[players_hostname]` key, an `episode_path` with an unknown
+  placeholder) now fails immediately with a `ConfigError` naming
+  the field, instead of misbehaving or crashing later. Existing
+  user values are still never rewritten.
+- Percent signs in episode names are escaped in the yt-dlp
+  output template, so a name like `100%` no longer corrupts the
+  output path.
+- Episodes resolving to the same output path (for example two
+  episodes with the same name) get their episode index appended
+  (`name (index)`) instead of the later download being silently
+  skipped as already present while counted as a success.
+- The legacy catalogue regex fallback is removed: card parsing
+  is the live markup, and a page without cards now returns no
+  catalogue instead of matching stale markup.
 ## [0.4.2.1] - 2026-12-20
 
 ### Added
