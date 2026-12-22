@@ -505,10 +505,8 @@ def search_card_html(slug, name):
 
 
 SEARCH_PAGE_1 = (
-    "<html><body>"
-    + search_card_html("alpha", "Alpha")
-    + '<a href="/catalogue/?search=test&page=2">2</a>'
-    + "</body></html>"
+    "<html><body>" + search_card_html("alpha", "Alpha") + '<div id="list_pagination">'
+    '<a href="/catalogue/?search=test&page=2">2</a></div>' + "</body></html>"
 )
 SEARCH_PAGE_2 = "<html><body>" + search_card_html("beta", "Beta") + "</body></html>"
 

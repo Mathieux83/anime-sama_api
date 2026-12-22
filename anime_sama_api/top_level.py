@@ -617,13 +617,86 @@ class AnimeSama(OwnedClientMixin):
             logger.warning("search: skipping page %s (%s)", page, exc)
             return None
 
+    class _PaginationLinkParser(HTMLParser):
+        """Collect page numbers from links inside the pagination block only.
+
+        The site wraps pagination links in ``#list_pagination``; a
+        ``page=`` anywhere else (script, card, footer link) is not
+        pagination and must never size the fetch fan-out.
+        """
+
+        _VOID_TAGS = frozenset(
+            {
+                "area",
+                "base",
+                "br",
+                "col",
+                "embed",
+                "hr",
+                "img",
+                "input",
+                "link",
+                "meta",
+                "source",
+                "track",
+                "wbr",
+            }
+        )
+
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.pages: list[int] = []
+            # (tag, opens the pagination block) for each open element.
+            self._stack: list[tuple[str, bool]] = []
+
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            attributes = dict(attrs)
+            marker = " ".join(
+                attributes.get(name) or "" for name in ("id", "class", "aria-label")
+            ).lower()
+            opens_block = "pagination" in marker
+            if tag == "a" and (opens_block or any(flag for _, flag in self._stack)):
+                match = re.search(r"(?:^|[?&])page=(\d+)", attributes.get("href") or "")
+                if match:
+                    self.pages.append(int(match.group(1)))
+            if tag not in self._VOID_TAGS:
+                self._stack.append((tag, opens_block))
+
+        def handle_endtag(self, tag: str) -> None:
+            for index in range(len(self._stack) - 1, -1, -1):
+                if self._stack[index][0] == tag:
+                    del self._stack[index:]
+                    break
+
+    @staticmethod
+    def _last_search_page(html: str) -> int:
+        """Last result page, from pagination-block links only, capped.
+
+        The real catalogue spans well under a hundred pages; the cap
+        keeps a hostile or broken pagination block from turning into
+        an unbounded number of fetch tasks.
+        """
+        max_pages = 500
+        parser = AnimeSama._PaginationLinkParser()
+        parser.feed(html)
+        parser.close()
+        last_page = max(parser.pages, default=1)
+        if last_page > max_pages:
+            logger.warning(
+                "search: pagination claims %s pages, capping at %s",
+                last_page,
+                max_pages,
+            )
+            return max_pages
+        return last_page
+
     async def search(self, query: str) -> list[Catalogue]:
         """Search catalogues matching *query* across every result page."""
         response = await self._fetch_search_page(query)
 
-        pages_regex = re.findall(r"page=(\d+)", response.text)
-
-        last_page = max((int(page) for page in pages_regex), default=1)
+        last_page = self._last_search_page(response.text)
 
         # A page that stays rate-limited is skipped (see
         # _fetch_later_search_page).
@@ -653,9 +726,7 @@ class AnimeSama(OwnedClientMixin):
         """Yield catalogues matching *query*, streaming page by page."""
         response = await self._fetch_search_page(query)
 
-        pages_regex = re.findall(r"page=(\d+)", response.text)
-
-        last_page = max((int(page) for page in pages_regex), default=1)
+        last_page = self._last_search_page(response.text)
 
         for catalogue in self._yield_catalogues_from(response.text):
             yield catalogue
