@@ -23,7 +23,12 @@ def _cli_unavailable(*args: object, **kwargs: object) -> NoReturn:
 
 try:
     from .cli.downloader import download, multi_download
-except ImportError:
+except ModuleNotFoundError as exc:
+    # Only the [cli] extra being absent (rich / yt_dlp) may install
+    # the stubs below; any other import failure is a bug and must
+    # surface as-is instead of being masked as a missing extra.
+    if (exc.name or "").partition(".")[0] not in {"rich", "yt_dlp"}:
+        raise
 
     def main(argv: list[str] | None = None) -> int:
         """Report the missing [cli] extra and return exit code 1."""
