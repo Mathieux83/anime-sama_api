@@ -147,6 +147,77 @@ def test_multi_download_disambiguates_same_name_and_same_index(monkeypatch, tmp_
     assert len(outtmpls) == 2
 
 
+def test_multi_download_reserves_final_paths_against_suffixed_singleton(
+    monkeypatch, tmp_path
+):
+    # Audit batch A, A, "A (1)": suffixing the duplicates by position
+    # used to give the first duplicate "A (1)", the very path of the
+    # third episode, so two downloads shared one file. Final paths
+    # are reserved in a set: the singleton keeps its name and the
+    # duplicates take the first suffixes still free.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1", "https://player.example/video-2", index=2),
+        make_episode("Episode 1 (1)", "https://player.example/video-3", index=3),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 3})
+
+    assert results == [True, True, True]
+    produced = {path.name for path in tmp_path.iterdir()}
+    assert produced == {
+        "Episode 1 (1).mp4",
+        "Episode 1 (2).mp4",
+        "Episode 1 (3).mp4",
+    }
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 3
+
+
+def test_multi_download_without_duplicates_keeps_names_unchanged(monkeypatch, tmp_path):
+    # No duplicate base path: nothing is suffixed, not even a name
+    # that already looks suffixed.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1 (1)", "https://player.example/video-2", index=2),
+        make_episode("Episode 2", "https://player.example/video-3", index=3),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 3})
+
+    assert results == [True, True, True]
+    produced = {path.name for path in tmp_path.iterdir()}
+    assert produced == {"Episode 1.mp4", "Episode 1 (1).mp4", "Episode 2.mp4"}
+
+
+def test_multi_download_large_batch_final_paths_are_unique(monkeypatch, tmp_path):
+    # 50 duplicates of "Episode 1" plus the 50 singletons
+    # "Episode 1 (1)" .. "Episode 1 (50)" whose names occupy every
+    # suffix the duplicates would naturally take: all 100 final
+    # paths must still be distinct.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", f"https://player.example/dup-{i}", index=i)
+        for i in range(1, 51)
+    ] + [
+        make_episode(f"Episode 1 ({i})", f"https://player.example/single-{i}", index=i)
+        for i in range(1, 51)
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 8})
+
+    assert results == [True] * 100
+    produced = {path.name for path in tmp_path.iterdir()}
+    assert len(produced) == 100
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 100
+
+
 def consume_lazy(episode, prefer_players, ban_players):
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
