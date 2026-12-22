@@ -627,27 +627,20 @@ def _system_config_file() -> Path:
     return Path(user_config_dir("anime-sama_api", appauthor=False)) / "config.toml"
 
 
-def _load_user_config(default_config_file: Path) -> dict[str, Any]:
-    """Read the effective user config without writing anything.
+def _load_user_config() -> dict[str, Any]:
+    """Read the user config from the system config directory only.
 
-    Priority: ``./config.toml`` in the current directory, then the
-    system config directory. The system file is parsed even when a
-    local file wins, so a syntactically invalid system file is
-    reported instead of silently ignored. Persisting missing
-    managed keys is ``sync_managed_config``'s job, called by
-    ``_build_config`` only after the effective config validates,
-    so a config that fails to load is never written to.
+    A ``./config.toml`` in the current directory is deliberately not
+    read: it could set ``internal_player_command`` and get an
+    arbitrary program launched just by running the CLI from a folder
+    someone else prepared. Persisting missing managed keys is
+    ``sync_managed_config``'s job, called by ``_build_config`` only
+    after the effective config validates, so a config that fails to
+    load is never written to.
     """
     system_config_file = _system_config_file()
-    system_data: dict[str, Any] | None = None
     if system_config_file.exists():
-        system_data = _load_toml(system_config_file)
-
-    local_config = Path("config.toml")
-    if local_config.exists():
-        return _load_toml(local_config)
-    if system_data is not None:
-        return system_data
+        return _load_toml(system_config_file)
     return {}
 
 
@@ -713,7 +706,7 @@ def load_config() -> Config:
 
 def _build_config() -> Config:
     default_config_file, config_dict = _load_packaged_defaults()
-    config_dict.update(_load_user_config(default_config_file))
+    config_dict.update(_load_user_config())
 
     # Backward compatibility and data cleaning
     config_dict["prefer_languages"] = _normalize_languages(

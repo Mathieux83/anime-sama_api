@@ -252,11 +252,13 @@ def test_cli_entry_points_without_cli_extra_raise_instead_of_exiting(
 def test_main_returns_1_without_traceback_on_bad_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml_text: str
 ):
-    (tmp_path / "config.toml").write_text(toml_text, encoding="utf-8")
+    system_dir = tmp_path / "system-config"
+    system_dir.mkdir()
+    (system_dir / "config.toml").write_text(toml_text, encoding="utf-8")
     monkeypatch.setattr(
         config_module,
         "user_config_dir",
-        lambda *args, **kwargs: str(tmp_path / "system-config"),
+        lambda *args, **kwargs: str(system_dir),
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config_module, "_config", None)

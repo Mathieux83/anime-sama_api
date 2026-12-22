@@ -73,8 +73,10 @@ platform:
 - Windows: `%LOCALAPPDATA%\anime-sama_api\config.toml`
 - macOS: `~/Library/Application Support/anime-sama_api/config.toml`
 
-A `./config.toml` in the current directory takes priority over the
-platform location above.
+Only that platform location is read: a `./config.toml` in the
+current directory is ignored, so running the CLI from a folder
+someone else prepared cannot change your settings (for example the
+player command).
 
 Main settings (see the packaged `config.toml` for the full list and
 comments):

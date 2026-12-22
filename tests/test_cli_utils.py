@@ -90,6 +90,37 @@ def test_select_range(choices):
     output.assert_exhausted()
 
 
+def test_select_one_reprompts_on_zero_and_negative(choices):
+    # 0 and negatives are out of the displayed 1..n range: they must
+    # re-prompt, not silently pick from the end of the list.
+    inputs = input_mock(["0", "-1", "2"])
+    utils.input_func = inputs
+    output = print_mock(
+        print_choices + "[white]Choose a number[/white]: \033[0;34m" * 3
+    )
+    utils.print_func = output  # ty: ignore[invalid-assignment]
+
+    assert select_one(choices) == "def"
+    inputs.assert_exhausted()
+    output.assert_exhausted()
+
+
+def test_select_range_reprompts_out_of_bounds_and_empty_then_sorts(choices):
+    # 0, past-the-end and reversed (empty) ranges re-prompt instead of
+    # wrapping to the last choice or returning an empty selection;
+    # the accepted selection comes back in ascending order.
+    inputs = input_mock(["0", "7", "0-2", "5-7", "5-3", "6, 1"])
+    utils.input_func = inputs
+    output = print_mock(
+        print_choices + "[white]Choose a range[/white] [green][1-6][/]: \033[0;34m" * 6
+    )
+    utils.print_func = output  # ty: ignore[invalid-assignment]
+
+    assert select_range(choices) == ["abc", "xyz"]
+    inputs.assert_exhausted()
+    output.assert_exhausted()
+
+
 def test_select_range_all_choices(choices):
     inputs = input_mock(["*"])
     utils.input_func = inputs

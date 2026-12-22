@@ -40,7 +40,7 @@ def open_silent_process(command: list[str]) -> subprocess.Popen[bytes]:
             return subprocess.Popen(command)
         else:
             return subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
 
     except FileNotFoundError as exc:
