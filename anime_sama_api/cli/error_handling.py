@@ -43,10 +43,6 @@ def reaction_to(msg: str | None) -> Reaction:
     return ""
 
 
-def is_error_handle(msg: str) -> bool:
-    return bool(reaction_to(msg))
-
-
 def ydl_log_filter(record: LogRecord) -> bool:
     if record.filename != "YoutubeDL.py":
         return True
@@ -61,7 +57,7 @@ def ydl_log_filter(record: LogRecord) -> bool:
                 )
             )
         case "ERROR":
-            return not is_error_handle(record.msg)
+            return not reaction_to(record.msg)
         case _:
             return True
 

@@ -1,6 +1,5 @@
 import os
 import subprocess
-from pathlib import Path
 from typing import Protocol
 
 from rich import print
@@ -78,7 +77,3 @@ def play_episode(
         return None
 
     return play_url(best, args)
-
-
-def play_file(path: Path, args: list[str] | None = None) -> subprocess.Popen[bytes]:
-    return open_silent_process(_player_command(str(path), args))
