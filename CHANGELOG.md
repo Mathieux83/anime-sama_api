@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The user `config.toml` is now minimal (audit point 11): it only
+  contains `config_version`, `prefer_languages`, `download_path`,
+  `episode_path`, `download`, `show_players` and
+  `internal_player_command`. Every other setting lives in the
+  packaged defaults and is applied in memory only, instead of being
+  written to (and kept in sync in) your file. On the first launch
+  after updating, an existing configuration file is migrated once
+  to this format: your values for the settings above are preserved,
+  and the original file is saved first as a dated `.bak` backup. A
+  configuration file that is already up to date is never rewritten.
+  If the file is corrupted (for example, invalid TOML), it is saved
+  as a dated `.bak` backup, the default values are used, and a
+  warning is printed. A minimal default file is still created on
+  first launch.
 - **Breaking:** the CLI no longer reads a `./config.toml` in the
   current directory; only the system config directory is read. A
   local file could set `internal_player_command` and get an
@@ -50,7 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `[players_hostname]` key, an `episode_path` with an unknown
   placeholder) now fails immediately with a `ConfigError` naming
   the field, instead of misbehaving or crashing later. Existing
-  user values are still never rewritten.
+  user values are preserved; see the one-time migration above.
 - Percent signs in episode names are escaped in the yt-dlp
   output template, so a name like `100%` no longer corrupts the
   output path.

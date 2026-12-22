@@ -65,9 +65,11 @@ anime-sama --version  # show the installed version
 
 ## Configuration
 
-The configuration file is created automatically on first launch, from
-the defaults packaged with the CLI. Its location depends on your
-platform:
+The configuration file is created automatically on first launch. It
+is deliberately minimal: it only contains `config_version`,
+`prefer_languages`, `download_path`, `episode_path`, `download`,
+`show_players` and `internal_player_command`. Its location depends
+on your platform:
 
 - Linux: `~/.config/anime-sama_api/config.toml`
 - Windows: `%LOCALAPPDATA%\anime-sama_api\config.toml`
@@ -78,23 +80,35 @@ current directory is ignored, so running the CLI from a folder
 someone else prepared cannot change your settings (for example the
 player command).
 
-Main settings (see the packaged `config.toml` for the full list and
-comments):
+Every other setting lives in the defaults packaged with the CLI and
+is applied in memory only; it is not written to your file.
 
+If you already have a configuration file from an older version, the
+first launch after updating migrates it once to this minimal
+format: your values for the settings above are kept, and the
+original file is saved next to it as a dated `.bak` backup before
+anything is rewritten. A file that is already up to date is never
+rewritten. If the file is corrupted (for example, invalid TOML), it
+is saved as a dated `.bak` backup, the CLI falls back to the
+default values, and a warning is printed.
+
+Main settings in the file:
+
+- `config_version`: marks the configuration format version; the CLI
+  uses it to decide whether a one-time migration is needed.
 - `prefer_languages`: languages in preference order (default:
   `["VOSTFR"]`).
-- `download`: `true` downloads the selected episodes, `false` plays
-  them.
 - `download_path`: where downloads are written.
 - `episode_path`: how downloads are organized, using `{series}`,
   `{season}`, `{episode}` and `{release_year_parentheses}`.
+- `download`: `true` downloads the selected episodes, `false` plays
+  them.
+- `show_players`: controls whether players are shown.
 - `internal_player_command`: the external player used in play mode
   (default: `"mpv"`). It accepts a string or a TOML list of strings;
   in string form, program paths containing spaces (for example
   `C:\Program Files\mpv.exe`) and quoted arguments such as
   `--title="a b"` are kept as single tokens.
-- `[players_hostname]`: `prefers` ranks player hostnames first,
-  `bans` excludes hostnames.
 
 ## Python API
 

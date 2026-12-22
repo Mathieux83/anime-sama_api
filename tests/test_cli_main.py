@@ -243,10 +243,8 @@ def test_cli_entry_points_without_cli_extra_raise_instead_of_exiting(
     [
         # Unbalanced quote in internal_player_command (ConfigError).
         "internal_player_command = '\"mpv'\n",
-        # Malformed TOML syntax (ConfigError).
-        "internal_player_command = \n",
-        # Unknown key rejected by Config construction (TypeError).
-        "bogus_key = 1\n",
+        # Kept key with a wrong type (ConfigError, file left intact).
+        'download = "false"\n',
     ],
 )
 def test_main_returns_1_without_traceback_on_bad_config(
