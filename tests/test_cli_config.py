@@ -23,11 +23,13 @@ from anime_sama_api.cli import config as config_module
 def load_player_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml_line: str
 ) -> list[str]:
-    (tmp_path / "config.toml").write_text(toml_line + "\n", encoding="utf-8")
+    system_dir = tmp_path / "system-config"
+    system_dir.mkdir()
+    (system_dir / "config.toml").write_text(toml_line + "\n", encoding="utf-8")
     monkeypatch.setattr(
         config_module,
         "user_config_dir",
-        lambda *args, **kwargs: str(tmp_path / "system-config"),
+        lambda *args, **kwargs: str(system_dir),
     )
     monkeypatch.chdir(tmp_path)
     return config_module.load_config().internal_player_command
@@ -261,31 +263,13 @@ def test_extract_players_config_defaults_when_section_missing():
     assert players.bans == []
 
 
-def test_load_user_config_prefers_local_file_over_system(
+def test_load_user_config_ignores_local_file_in_current_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    default_file = tmp_path / "packaged" / "config.toml"
-    default_file.parent.mkdir()
-    default_file.write_text('url = "default"\n', encoding="utf-8")
+    # A ./config.toml dropped in the working directory must never be
+    # read: it could set internal_player_command and get an arbitrary
+    # program launched just by running the CLI from that folder.
     (tmp_path / "config.toml").write_text('url = "local"\n', encoding="utf-8")
-    monkeypatch.setattr(
-        config_module,
-        "user_config_dir",
-        lambda *args, **kwargs: str(tmp_path / "system-config"),
-    )
-    monkeypatch.chdir(tmp_path)
-
-    user_data = config_module._load_user_config(default_file)
-
-    assert user_data == {"url": "local"}
-
-
-def test_load_user_config_falls_back_to_system_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    default_file = tmp_path / "packaged" / "config.toml"
-    default_file.parent.mkdir()
-    default_file.write_text('url = "default"\n', encoding="utf-8")
     system_dir = tmp_path / "system-config"
     system_dir.mkdir()
     (system_dir / "config.toml").write_text('url = "system"\n', encoding="utf-8")
@@ -296,7 +280,41 @@ def test_load_user_config_falls_back_to_system_file(
     )
     monkeypatch.chdir(tmp_path)
 
-    user_data = config_module._load_user_config(default_file)
+    user_data = config_module._load_user_config()
+
+    assert user_data == {"url": "system"}
+
+
+def test_load_config_ignores_local_player_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "config.toml").write_text(
+        'internal_player_command = "evil-program"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        config_module,
+        "user_config_dir",
+        lambda *args, **kwargs: str(tmp_path / "system-config"),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert config_module.load_config().internal_player_command == ["mpv"]
+
+
+def test_load_user_config_reads_system_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    system_dir = tmp_path / "system-config"
+    system_dir.mkdir()
+    (system_dir / "config.toml").write_text('url = "system"\n', encoding="utf-8")
+    monkeypatch.setattr(
+        config_module,
+        "user_config_dir",
+        lambda *args, **kwargs: str(system_dir),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    user_data = config_module._load_user_config()
 
     assert user_data == {"url": "system"}
 
@@ -304,7 +322,9 @@ def test_load_user_config_falls_back_to_system_file(
 def test_load_config_applies_migrations_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    (tmp_path / "config.toml").write_text(
+    system_dir = tmp_path / "system-config"
+    system_dir.mkdir()
+    (system_dir / "config.toml").write_text(
         'prefer_languages = ["VO", "ZZ"]\n'
         'episode_path = "{serie}/{episode}"\n'
         'download_path = ""\n',
@@ -313,7 +333,7 @@ def test_load_config_applies_migrations_end_to_end(
     monkeypatch.setattr(
         config_module,
         "user_config_dir",
-        lambda *args, **kwargs: str(tmp_path / "system-config"),
+        lambda *args, **kwargs: str(system_dir),
     )
     monkeypatch.setattr(
         config_module, "user_downloads_dir", lambda: str(tmp_path / "Downloads")
@@ -365,8 +385,8 @@ def write_system_config(
 ) -> Path:
     """Put ``toml_text`` in the system config dir and load from there.
 
-    The working directory holds no local ``config.toml``, so the
-    system file is the one read (and the one the sync may write).
+    The system file is the one read (and the one the sync may
+    write); the working directory is an empty folder.
     Written as bytes so the fixture is byte-identical on every
     platform: text mode would translate ``\n`` to ``\r\n`` on
     Windows, corrupting the CRLF fixture into ``\r\r\n`` and
