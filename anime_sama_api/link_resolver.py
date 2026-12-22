@@ -182,7 +182,16 @@ class LinkResolver:
 
     async def _ensure_data(self) -> PageData:
         if self._data is None:
-            await self.load()
+            # Same lock as the token refresh in resolve(): concurrent
+            # first uses share one load() instead of racing duplicate
+            # page requests whose cache.clear() could wipe a cache
+            # the first resolution just filled. The re-check inside
+            # the lock lets waiters reuse the loaded data. Refresh
+            # holds the lock while calling load() directly, never
+            # _ensure_data, so sharing it cannot deadlock.
+            async with self._refresh_lock:
+                if self._data is None:
+                    await self.load()
         if self._data is None:
             # load() either sets data or raises; this guard only
             # satisfies the type checker.
