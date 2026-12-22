@@ -300,6 +300,28 @@ async def test_find_site_url_maintenance_skips_cache_fallback(tmp_path):
     assert not any(request.url.host == "anime-sama.tv" for request in requests)
 
 
+@pytest.mark.asyncio
+async def test_find_site_url_accepts_homepage_mentioning_maintenance(tmp_path):
+    # A valid homepage may mention maintenance (banner/news) while still
+    # serving catalogue links: the catalogue links win.
+    _delays, fake_sleep = make_sleep_recorder()
+    homepage = (
+        "<html><head><title>Anime-Sama</title></head><body>"
+        "<p>Maintenance programmée dimanche</p>"
+        '<a href="/catalogue/">Catalogue</a>'
+        '<a href="/catalogue/one-piece/">One Piece</a>'
+        "</body></html>"
+    )
+    handler, _requests, _state = make_chain_handler(site_page=homepage)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        url = await find_site_url(
+            client, cache_path=tmp_path / "last_site_url.json", sleep=fake_sleep
+        )
+
+    assert url == "https://anime-sama.tv/"
+
+
 def test_find_site_url_defaults_to_pw_provider_without_hardcoded_tv():
     parameters = inspect.signature(find_site_url).parameters
     assert parameters["provider_url"].default == "https://anime-sama.pw/"

@@ -266,11 +266,13 @@ def _is_maintenance_page(text: str) -> bool:
 
 def _is_homepage(text: str, url: str) -> bool:
     low = text.casefold()
+    # Catalogue links mean the homepage is serving, even if it mentions
+    # maintenance (banner/news); maintenance is only checked by callers
+    # when this is not the homepage.
     return (
         "anime-sama" in low
         and "/catalogue/" in low
         and not _is_transfer_page(text, url)
-        and not _is_maintenance_page(text)
     )
 
 
