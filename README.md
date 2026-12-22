@@ -100,7 +100,9 @@ Main settings in the file:
   `["VOSTFR"]`).
 - `download_path`: where downloads are written.
 - `episode_path`: how downloads are organized, using `{series}`,
-  `{season}`, `{episode}` and `{release_year_parentheses}`.
+  `{season}`, `{episode}` and `{release_year_parentheses}`. The
+  template must stay inside `download_path`: `..` segments and
+  absolute paths are rejected with a clear configuration error.
 - `download`: `true` downloads the selected episodes, `false` plays
   them.
 - `show_players`: controls whether players are shown.
@@ -141,6 +143,12 @@ asyncio.run(main())
 `find_site_url()` resolves the current Anime-Sama domain through the
 provider (`https://anime-sama.pw/` by default), so your code does not
 need to hard-code a domain that may move.
+
+`Catalogue` and `Season` page URLs must be absolute http(s) URLs
+with a page path (no query or fragment); an invalid URL raises a
+clear `ValueError` at construction. An unknown language ID coming
+from the site is ignored with a warning instead of crashing
+episode access.
 
 ### Synchronous usage
 

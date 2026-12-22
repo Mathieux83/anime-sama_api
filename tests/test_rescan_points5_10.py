@@ -208,3 +208,39 @@ async def test_language_pages_all_404_still_raises_unavailable():
             await season.get_all_pages()
 
     assert sorted(fetched) == sorted(LANG_IDS)
+
+
+@pytest.mark.asyncio
+async def test_language_pages_cancellation_cancels_and_drains_siblings():
+    started: list[str] = []
+    cleaned: list[str] = []
+    batch_started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        lang_id = lang_of(request)
+        started.append(lang_id)
+        if len(set(started)) == 5:
+            batch_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Async cleanup: it only completes if the sibling fetch
+            # is drained (and not cancelled a second time).
+            await asyncio.sleep(0.05)
+            cleaned.append(lang_id)
+            raise
+        return httpx.Response(200, text=make_html())  # pragma: no cover
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        season = Season("https://example.test/catalogue/test/saison1/", client=client)
+        call = asyncio.create_task(season.get_all_pages())
+        await asyncio.wait_for(batch_started.wait(), timeout=2)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    # The bounded batch started, languages beyond it never did, and
+    # every in-flight fetch finished its cleanup before the
+    # cancellation reached the caller: nothing runs detached.
+    assert sorted(set(started)) == sorted(LANG_IDS[:5])
+    assert sorted(cleaned) == sorted(LANG_IDS[:5])

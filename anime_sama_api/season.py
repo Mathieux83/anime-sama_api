@@ -212,9 +212,15 @@ class Season(OwnedClientMixin):
         tasks = [asyncio.create_task(fetch_bounded(lang_id)) for lang_id in lang_ids]
         try:
             responses = await asyncio.gather(*tasks)
-        except Exception:
+        except BaseException:
+            # Cancellation included: gather already cancelled the
+            # children when the caller cancelled us, so only
+            # cancel the ones not already cancelling -- a second
+            # cancel would interrupt their cleanup -- then drain
+            # them all before propagating.
             for task in tasks:
-                task.cancel()
+                if not task.done() and task.cancelling() == 0:
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
         for lang_id, response in zip(lang_ids, responses):

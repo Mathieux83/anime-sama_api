@@ -35,6 +35,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Dead code removed: the `langs.py` `__main__` live-site probe,
   the unused `zip_varlen` helper, and the link resolver's
   `min_interval` throttle (hardcoded to 0, never configurable).
+- Season language pages are fetched with bounded concurrency
+  (5 at a time) instead of sequentially, in `LangId` order; a
+  fatal failure, or cancelling the call, cancels and drains the
+  sibling fetches instead of leaving them running detached
+  (rescan point 10).
+- Dead code removed: the unused `normalize`, `is_error_handle`
+  and `play_file` helpers, and the stale `TODO.md` and `Tree.md`
+  (rescan point 11).
 - Lockfile updated: httpx 0.29.0, platformdirs 4.16.0,
   yt-dlp 2026.12.12, ruff 0.17.8, mypy 2.5.0, pytest 9.2.0 and
   pytest-asyncio 1.5.0 (plus transitive updates). `ty` stays at
@@ -43,6 +51,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Search reads the result page count from the pagination block
+  only, capped at 500 pages with a warning: a stray `page=`
+  elsewhere in the page (script, card, footer) no longer sizes
+  the fetch fan-out (rescan point 1).
+- Download final paths are reserved before the batch starts, so
+  a suffixed duplicate can no longer collide with another
+  episode's plain name: `name`, `name`, `name (1)` now yields
+  three distinct files instead of a silently skipped download
+  (rescan point 2).
+- CLI selections escape Rich markup in site names, so brackets
+  in a name are shown literally instead of being interpreted as
+  styling (rescan point 3).
+- An unknown language ID is dropped when `Languages` is built,
+  with a warning naming the ID, instead of crashing episode
+  access later with a `KeyError` (rescan point 4).
+- `Catalogue` and `Season` validate their page URL at
+  construction: anything that is not an absolute http(s) URL
+  with a host and a non-empty page path, without query or
+  fragment, raises a clear `ValueError` instead of a bare
+  `IndexError` or the host being used as the page name. A
+  missing trailing slash is added, and names come from the path
+  segments (rescan point 5).
+- Only an exact `vidmoly.to` hostname is rewritten to
+  `vidmoly.net`: the same text in a path, query or longer
+  hostname is left untouched, and userinfo and port are
+  preserved (rescan point 6).
+- The `episode_path` template can no longer escape
+  `download_path`: configuration loading rejects `..` segments
+  and absolute templates (rooted, drive, UNC or `~`) with a
+  clear `ConfigError`, and the downloader raises `ValueError`
+  if a resolved final path would still escape, so callers
+  bypassing the configuration cannot write outside it
+  (rescan point 7).
+- Only a missing `rich` or `yt_dlp` (the `[cli]` extra not
+  installed) installs the missing-extra stubs; any other import
+  failure now surfaces as-is instead of being masked as a
+  missing extra (rescan point 8).
+- Concurrent first resolves share one page load under a lock,
+  instead of racing duplicate page requests whose cache clear
+  could wipe a cache the first resolution just filled
+  (rescan point 9).
+- `AnimeSama` guarantees a trailing slash on `site_url`, so a
+  site URL passed without one no longer builds a malformed
+  search URL such as `https://example.testcatalogue/`
+  (rescan point 12).
 - `[players_hostname] prefers` is now honoured when downloading
   and playing: preferred hostnames rank the resolved URLs of each
   language instead of being accepted and ignored.
