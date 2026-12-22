@@ -379,6 +379,31 @@ def _normalize_episode_path(episode_path: str) -> str:
     return episode_path.replace("{serie}", "{series}")
 
 
+def _validate_episode_path(episode_path: str) -> None:
+    """Reject a template that could write outside ``download_path``.
+
+    The template is joined under ``download_path``, so it must stay
+    relative: no ``..`` segment (either separator, on every platform),
+    no rooted, drive, UNC or ``~`` prefix, and not empty or ``.``
+    (which would name ``download_path`` itself). The downloader
+    re-checks the resolved final path, so this is the clear early
+    error, not the only barrier.
+    """
+    segments = re.split(r"[/\\]", episode_path)
+    if (
+        not any(segment not in ("", ".") for segment in segments)
+        or ".." in segments
+        or episode_path.startswith(("/", "\\"))
+        or re.match(r"[A-Za-z]:", episode_path)
+        or re.match(r"~[^/\\]*(?:[/\\]|$)", episode_path)
+    ):
+        raise ConfigError(
+            f"Invalid episode_path {episode_path!r}: it must be a relative "
+            "path inside download_path, without '..' segments or an "
+            "absolute (rooted, drive, UNC or '~') prefix"
+        )
+
+
 def load_config() -> Config:
     try:
         return _build_config()
@@ -409,6 +434,7 @@ def _build_config() -> Config:
             "placeholders are {series}, {season}, {episode} and "
             "{release_year_parentheses}"
         ) from exc
+    _validate_episode_path(episode_path)
 
     return Config(
         prefer_languages=_normalize_languages(values["prefer_languages"]),

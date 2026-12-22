@@ -139,8 +139,15 @@ class _DownloadStopped(Exception):
 def _episode_full_path(
     episode: Episode, path: Path, episode_path: str, ep_year: int | None
 ) -> Path:
-    """The output path (without extension) for one episode."""
-    return (
+    """The output path (without extension) for one episode.
+
+    Defence in depth behind the config validation: whatever template
+    a caller passes, the resolved final path must stay strictly
+    inside ``path`` (the download_path), symlinks included, or
+    ValueError is raised before yt-dlp sees it. A normal template
+    returns exactly the joined path it returned before, unresolved.
+    """
+    full_path = (
         path
         / episode_path.format(
             series=sanitize_path_segment(episode.series_name),
@@ -149,6 +156,15 @@ def _episode_full_path(
             release_year_parentheses="" if ep_year is None else f" {ep_year}",
         )
     ).expanduser()
+    download_path = path.expanduser().resolve()
+    resolved = full_path.resolve()
+    if resolved == download_path or not resolved.is_relative_to(download_path):
+        raise ValueError(
+            f"Invalid episode_path {episode_path!r}: the episode would be "
+            f"written outside download_path {str(path)!r}; episode_path "
+            "must be a relative path inside download_path"
+        )
+    return full_path
 
 
 def download(
@@ -175,10 +191,11 @@ def download(
     or every attempt fails. ``episode_path`` is a format template
     (``{series}``, ``{season}``, ``{episode}``,
     ``{release_year_parentheses}``) joined under ``path``; the
-    substituted segments are sanitized. When ``stopped`` is given and
-    gets set (Ctrl+C), the download aborts promptly -- in-flight via
-    the progress hook, between retries by waking the backoff wait --
-    and returns False.
+    substituted segments are sanitized and a template whose final
+    path would escape ``path`` raises ValueError. When ``stopped``
+    is given and gets set (Ctrl+C), the download aborts promptly --
+    in-flight via the progress hook, between retries by waking the
+    backoff wait -- and returns False.
     """
     _ensure_progress()
     if prefer_languages is None:
