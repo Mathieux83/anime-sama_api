@@ -202,8 +202,8 @@ def download(
         full_path = _episode_full_path(episode, path, episode_path, ep_year)
         if _suffix is not None:
             # Another episode in the batch resolves to the same path:
-            # append the position in the batch (unique within it,
-            # unlike the episode index, which restarts every season)
+            # append the suffix multi_download reserved for this
+            # episode (its final path is unique within the batch)
             # so each download gets its own file instead of being
             # skipped (overwrites are off).
             full_path = Path(f"{full_path} ({_suffix})")
@@ -323,9 +323,12 @@ def multi_download(
     ``download``). Episodes resolving to the same output path
     (e.g. same name) get a suffix appended, ``name (1)``,
     ``name (2)``, ..., so no download is silently skipped as
-    already present. The suffix is the position in the batch,
-    unique even when name and episode index both repeat (the
-    index restarts every season: S1E1 and S2E1).
+    already present. Final paths are reserved in a set before
+    downloading: an episode whose path is unique in the batch
+    keeps it (even ``name (1)``), and each duplicate takes the
+    first suffix, starting from its position in the batch, whose
+    final path is still free -- so ``name``, ``name``,
+    ``name (1)`` yields three distinct files.
     """
     if not episodes:
         return []
@@ -339,11 +342,30 @@ def multi_download(
     years += [None] * max(0, len(episodes) - len(years))
     # Detect output-path collisions before downloading in parallel.
     # Case-folded: the target filesystem may be case-insensitive.
-    keys = [
-        str(_episode_full_path(episode, path, episode_path, year)).casefold()
+    base_paths = [
+        _episode_full_path(episode, path, episode_path, year)
         for episode, year in zip(episodes, years)
     ]
+    keys = [str(base_path).casefold() for base_path in base_paths]
     counts = Counter(keys)
+    # Reserve every final path in a set until it is unique: paths
+    # unique in the batch are reserved as-is first, then each
+    # duplicate bumps its suffix (from its batch position) past
+    # any final path already reserved -- its own suffixed name
+    # may be another episode's plain name (A, A, "A (1)").
+    reserved = {key for key in keys if counts[key] == 1}
+    suffixes: list[int | None] = []
+    for position, (base_path, key) in enumerate(zip(base_paths, keys), start=1):
+        if counts[key] == 1:
+            suffixes.append(None)
+            continue
+        suffix = position
+        candidate = f"{base_path} ({suffix})".casefold()
+        while candidate in reserved:
+            suffix += 1
+            candidate = f"{base_path} ({suffix})".casefold()
+        reserved.add(candidate)
+        suffixes.append(suffix)
     batch = total_progress.add_task("Episodes processed", total=len(episodes))
     with (
         Live(progress, console=console),
@@ -366,11 +388,9 @@ def multi_download(
                 ep_year=year,
                 _total_task_id=batch,
                 stopped=stopped,
-                _suffix=position if counts[key] > 1 else None,
+                _suffix=suffix,
             )
-            for position, (episode, year, key) in enumerate(
-                zip(episodes, years, keys), start=1
-            )
+            for episode, year, suffix in zip(episodes, years, suffixes)
         ]
         return [future.result() for future in futures]
 
