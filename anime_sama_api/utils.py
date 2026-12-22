@@ -3,21 +3,10 @@ import operator
 import re
 from collections.abc import Callable, Generator, Iterable
 from html import unescape
-from itertools import zip_longest
-from typing import Any, TypeVar, cast, get_args
+from typing import Any, TypeVar, get_args
 
 T = TypeVar("T")
-NO_VALUE = object()
 
-
-def zip_varlen(*iterables: Iterable[T]) -> list[list[T]]:
-    return cast(
-        list[list[T]],
-        [
-            [entry for entry in row if entry is not NO_VALUE]
-            for row in zip_longest(*iterables, fillvalue=NO_VALUE)
-        ],
-    )
 
 
 def split_and_strip(string: str, delimiters: Iterable[str] | str) -> list[str]:
