@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
@@ -399,6 +400,8 @@ async def iter_resolved_players(
     prefer_languages: list[Lang],
     ban_players: Iterable[str] = (),
     resolve: Callable[[Players, str], Awaitable[str]] | None = None,
+    *,
+    prefer_players: Iterable[str] = (),
 ) -> AsyncGenerator[str]:
     """Yield *episode*'s resolved player URLs in preference order.
 
@@ -406,9 +409,18 @@ async def iter_resolved_players(
     *resolve* (``resolve_reference`` by default). Failed resolutions
     are skipped with a warning, ``RateLimitedError`` propagates,
     and URLs whose hostname is in ``ban_players`` are dropped.
+
+    Without ``prefer_players`` URLs stream lazily, one resolution at
+    a time. With it, every candidate of a language is resolved
+    before any of its URLs is yielded, so the resolved URLs can be
+    ranked by preferred hostname (``_sort_and_filter``) within that
+    language: language order still wins over hostname preference,
+    non-preferred hosts keep their resolution order, and the next
+    language is only resolved once the previous one is exhausted.
     """
     resolver = resolve or resolve_reference
     bans = set(ban_players)
+    prefers = list(prefer_players)
     candidates = list(candidates_for(episode, prefer_languages))
 
     async def resolve_candidate(
@@ -421,12 +433,29 @@ async def iter_resolved_players(
         language, _players, reference = candidate
         return f"{episode.name} / {language}: {reference!r}"
 
-    async for url in _iter_resolved_urls(
-        candidates, resolve_candidate, describe=describe
+    if not prefers:
+        async for url in _iter_resolved_urls(
+            candidates, resolve_candidate, describe=describe
+        ):
+            if urlsplit(url).hostname in bans:
+                continue
+            yield url
+        return
+
+    seen: set[str] = set()
+    for _language, group in itertools.groupby(
+        candidates, key=lambda candidate: candidate[0]
     ):
-        if urlsplit(url).hostname in bans:
-            continue
-        yield url
+        resolved = [
+            url
+            async for url in _iter_resolved_urls(
+                list(group), resolve_candidate, describe=describe
+            )
+        ]
+        for url in _sort_and_filter(resolved, prefers, list(bans)):
+            if url not in seen:
+                seen.add(url)
+                yield url
 
 
 def ordered_languages(

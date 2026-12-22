@@ -340,11 +340,14 @@ class LazyEpisode:
         ban_players: list[str] | None = None,
     ) -> Generator[str]:
         # Signature-compatible with Episode.consume_player (keyword
-        # included); deferred resolution does not order candidates
-        # by player, so the preference is accepted and ignored.
-        del prefer_players
+        # included); preferred hostnames rank the resolved URLs of
+        # each language (see iter_resolved_players).
         stream = iter_resolved_players(
-            self._episode, prefer_languages, ban_players or (), self._resolve
+            self._episode,
+            prefer_languages,
+            ban_players or (),
+            self._resolve,
+            prefer_players=prefer_players or (),
         )
         self.streams.append(stream)
 

@@ -1,13 +1,22 @@
 import asyncio
 import threading
+from typing import cast
 
 import pytest
 
 import anime_sama_api.cli.downloader as downloader_module
 from anime_sama_api.cli.downloader import LazyEpisode, download, multi_download
-from anime_sama_api.episode import Episode, Languages, Players, resolve_reference
+from anime_sama_api.episode import (
+    DeferredPlayers,
+    Episode,
+    Languages,
+    Players,
+    iter_resolved_players,
+    resolve_reference,
+)
+from anime_sama_api.link_resolver import LinkError, LinkResolver
 from anime_sama_api.top_level import AnimeSama
-from tests.helpers import FAKE_PAYLOAD, make_fake_youtube_dl, run_sync
+from tests.helpers import FAKE_PAYLOAD, FakeResolver, make_fake_youtube_dl, run_sync
 
 PLAYER_URL = "https://player.example/video-1"
 
@@ -71,17 +80,15 @@ def test_multi_download_reports_result_per_episode(monkeypatch, tmp_path):
     assert attempted_urls == [PLAYER_URL, failing_url]
 
 
-def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
-    # LazyEpisode must stay signature-compatible with
-    # Episode.consume_player, keyword argument included.
+def consume_lazy(episode, prefer_players, ban_players):
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     try:
-        lazy = LazyEpisode(make_episode(), loop, resolve_reference, threading.Event())
-        urls = list(
+        lazy = LazyEpisode(episode, loop, resolve_reference, threading.Event())
+        return list(
             lazy.consume_player(
-                ["VOSTFR"], prefer_players=["player.example"], ban_players=[]
+                ["VOSTFR"], prefer_players=prefer_players, ban_players=ban_players
             )
         )
     finally:
@@ -89,7 +96,89 @@ def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
         thread.join(timeout=5)
         loop.close()
 
+
+def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
+    # LazyEpisode must stay signature-compatible with
+    # Episode.consume_player, keyword argument included.
+    urls = consume_lazy(make_episode(), ["player.example"], [])
+
     assert urls == [PLAYER_URL]
+
+
+def test_lazy_episode_prefers_host_first_and_keeps_bans_and_stable_order():
+    # Players swaps its first two URLs, so candidates arrive a, b, c, d.
+    episode = Episode(
+        Languages(
+            vostfr=Players(
+                [
+                    "https://b.com/2",
+                    "https://a.com/1",
+                    "https://c.com/3",
+                    "https://d.com/4",
+                ]
+            )
+        ),
+        _name="Episode 1",
+    )
+
+    urls = consume_lazy(episode, ["b.com"], ["c.com"])
+
+    assert urls == ["https://b.com/2", "https://a.com/1", "https://d.com/4"]
+
+
+def test_lazy_episode_language_beats_preferred_host_and_failure_falls_back():
+    resolver = cast(
+        LinkResolver,
+        FakeResolver(
+            {
+                "lien:1": "https://a.com/1",
+                "lien:2": LinkError("absent"),
+                "lien:3": "https://b.com/3",
+            }
+        ),
+    )
+    episode = Episode(
+        Languages(
+            {
+                "vostfr": DeferredPlayers(["lien:1", "lien:2"], resolver),
+                "vf": DeferredPlayers(["lien:3"], resolver),
+            }
+        ),
+        _name="Episode 1",
+    )
+
+    # The preferred b.com only exists in VF (or fails in VOSTFR):
+    # VOSTFR still wins, then VF follows as fallback.
+    assert consume_lazy(episode, ["b.com"], []) == [
+        "https://a.com/1",
+        "https://b.com/3",
+    ]
+
+
+async def test_preferred_host_resolves_whole_language_before_first_url():
+    fake = FakeResolver(
+        {
+            "lien:1": "https://a.com/1",
+            "lien:2": "https://b.com/2",
+            "lien:3": "https://b.com/3",
+        }
+    )
+    resolver = cast(LinkResolver, fake)
+    episode = Episode(
+        Languages(
+            {
+                "vostfr": DeferredPlayers(["lien:1", "lien:2"], resolver),
+                "vf": DeferredPlayers(["lien:3"], resolver),
+            }
+        ),
+        _name="Episode 1",
+    )
+
+    stream = iter_resolved_players(episode, ["VOSTFR"], prefer_players=["b.com"])
+    assert await anext(stream) == "https://b.com/2"
+    # Both VOSTFR references resolved before choosing; VF untouched.
+    assert fake.calls == ["lien:1", "lien:2"]
+    await stream.aclose()
 
 
 @pytest.mark.live
