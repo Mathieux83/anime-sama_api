@@ -37,7 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   range selections come back in ascending order.
 - The external player's stdout goes to `DEVNULL` like its stderr
   on Linux/macOS, instead of an unread pipe that could deadlock
-  the player once its buffer filled.- A homepage that mentions maintenance (banner or news) is
+  the player once its buffer filled.
+- A homepage that mentions maintenance (banner or news) is
   accepted when catalogue links are present, instead of being
   rejected as a maintenance page.
 - Ctrl+C stops downloads promptly: the stop signal now reaches
@@ -54,12 +55,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   output template, so a name like `100%` no longer corrupts the
   output path.
 - Episodes resolving to the same output path (for example two
-  episodes with the same name) get their episode index appended
-  (`name (index)`) instead of the later download being silently
-  skipped as already present while counted as a success.
+  episodes with the same name) get their position in the batch
+  appended (`name (1)`, `name (2)`, ...) instead of the later
+  download being silently skipped as already present while
+  counted as a success.
 - The legacy catalogue regex fallback is removed: card parsing
   is the live markup, and a page without cards now returns no
   catalogue instead of matching stale markup.
+
 ## [0.4.2.1] - 2026-12-20
 
 ### Added

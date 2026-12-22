@@ -29,6 +29,10 @@ from .utils import filter_literal
 
 logger = logging.getLogger(__name__)
 
+# Later search pages are fetched with bounded concurrency:
+# firing every page at once invites HTTP 429s.
+_SEARCH_PAGE_CONCURRENCY = 5
+
 
 class _CatalogueCardParser(HTMLParser):
     def __init__(self) -> None:
@@ -621,9 +625,9 @@ class AnimeSama(OwnedClientMixin):
 
         last_page = max((int(page) for page in pages_regex), default=1)
 
-        # Bound later-page fetches: firing every page at once invites
-        # HTTP 429s, and a page that stays rate-limited is skipped.
-        semaphore = asyncio.Semaphore(5)
+        # A page that stays rate-limited is skipped (see
+        # _fetch_later_search_page).
+        semaphore = asyncio.Semaphore(_SEARCH_PAGE_CONCURRENCY)
 
         async def fetch_bounded(page: int) -> Response | None:
             async with semaphore:

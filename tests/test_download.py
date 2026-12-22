@@ -106,14 +106,35 @@ def test_multi_download_reports_result_per_episode(monkeypatch, tmp_path):
 def test_multi_download_disambiguates_episodes_with_same_name(monkeypatch, tmp_path):
     # Two episodes sharing a name must not share one output file:
     # with overwrites disabled, the second would be skipped yet
-    # counted as a success. Duplicates get their episode index
-    # appended; non-duplicate names stay unchanged (covered by
+    # counted as a success. Duplicates get their position in the
+    # batch appended; non-duplicate names stay unchanged (covered by
     # test_multi_download_reports_result_per_episode above).
     fake = make_fake_youtube_dl()
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
     episodes = [
         make_episode("Episode 1", PLAYER_URL, index=1),
         make_episode("Episode 1", "https://player.example/video-2", index=2),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 2})
+
+    assert results == [True, True]
+    assert (tmp_path / "Episode 1 (1).mp4").read_bytes() == FAKE_PAYLOAD
+    assert (tmp_path / "Episode 1 (2).mp4").read_bytes() == FAKE_PAYLOAD
+    assert not (tmp_path / "Episode 1.mp4").exists()
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 2
+
+
+def test_multi_download_disambiguates_same_name_and_same_index(monkeypatch, tmp_path):
+    # S1E1 and S2E1 can share the name AND the episode index (the
+    # index restarts every season): suffixing the index would still
+    # collide, so the suffix is the position in the batch.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1", "https://player.example/video-2", index=1),
     ]
 
     results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 2})

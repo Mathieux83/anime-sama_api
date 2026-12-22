@@ -4,6 +4,7 @@ import random
 import threading
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -164,7 +165,7 @@ def download(
     *,
     _total_task_id: TaskID | None = None,
     stopped: threading.Event | None = None,
-    _disambiguate: bool = False,
+    _suffix: int | None = None,
 ) -> bool:
     """Download one episode with yt-dlp; return True on success.
 
@@ -199,11 +200,13 @@ def download(
     task = next(t for t in download_progress.tasks if t.id == me)
     try:
         full_path = _episode_full_path(episode, path, episode_path, ep_year)
-        if _disambiguate:
+        if _suffix is not None:
             # Another episode in the batch resolves to the same path:
-            # append the episode index so each download gets its own
-            # file instead of being skipped (overwrites are off).
-            full_path = Path(f"{full_path} ({episode.index})")
+            # append the position in the batch (unique within it,
+            # unlike the episode index, which restarts every season)
+            # so each download gets its own file instead of being
+            # skipped (overwrites are off).
+            full_path = Path(f"{full_path} ({_suffix})")
 
         def hook(data: object) -> None:
             if stopped is not None and stopped.is_set():
@@ -318,9 +321,11 @@ def multi_download(
     the input order. An empty input returns an empty list. Setting
     ``stopped`` aborts every in-flight download promptly (see
     ``download``). Episodes resolving to the same output path
-    (e.g. same name) get their episode index appended,
-    ``name (index)``, so no download is silently skipped as
-    already present.
+    (e.g. same name) get a suffix appended, ``name (1)``,
+    ``name (2)``, ..., so no download is silently skipped as
+    already present. The suffix is the position in the batch,
+    unique even when name and episode index both repeat (the
+    index restarts every season: S1E1 and S2E1).
     """
     if not episodes:
         return []
@@ -338,9 +343,7 @@ def multi_download(
         str(_episode_full_path(episode, path, episode_path, year)).casefold()
         for episode, year in zip(episodes, years)
     ]
-    counts: dict[str, int] = {}
-    for key in keys:
-        counts[key] = counts.get(key, 0) + 1
+    counts = Counter(keys)
     batch = total_progress.add_task("Episodes processed", total=len(episodes))
     with (
         Live(progress, console=console),
@@ -363,9 +366,11 @@ def multi_download(
                 ep_year=year,
                 _total_task_id=batch,
                 stopped=stopped,
-                _disambiguate=counts[key] > 1,
+                _suffix=position if counts[key] > 1 else None,
             )
-            for episode, year, key in zip(episodes, years, keys)
+            for position, (episode, year, key) in enumerate(
+                zip(episodes, years, keys), start=1
+            )
         ]
         return [future.result() for future in futures]
 

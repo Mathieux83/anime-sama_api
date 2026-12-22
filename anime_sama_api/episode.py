@@ -443,6 +443,10 @@ async def iter_resolved_players(
         return
 
     seen: set[str] = set()
+    # groupby only merges *consecutive* equal keys: this relies on
+    # candidates_for yielding every candidate of one language
+    # contiguously (its outer loop is over languages), so each
+    # language forms exactly one group, in preference order.
     for _language, group in itertools.groupby(
         candidates, key=lambda candidate: candidate[0]
     ):
