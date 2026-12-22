@@ -496,7 +496,7 @@ class AnimeSama(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.site_url = site_url
+        self.site_url = site_url if site_url.endswith("/") else site_url + "/"
         self._init_client(client)
         self._sleep = sleep
 
