@@ -840,3 +840,94 @@ def test_toml_value_serializes_non_bmp_and_specials_as_valid_toml():
     for value in values:
         parsed = tomllib.loads(f"key = {config_module._toml_value(value)}\n")
         assert parsed["key"] == value
+
+
+# --- Value types are validated at load time (audit point 8) ---
+# A wrongly typed value (``download = "false"``, ``video = "5"``)
+# used to load fine and then misbehave or crash far from the config
+# file; ``load_config`` must reject it immediately, naming the field.
+
+
+def load_config_from_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml_text: str
+) -> config_module.Config:
+    (tmp_path / "config.toml").write_text(toml_text, encoding="utf-8")
+    monkeypatch.setattr(
+        config_module,
+        "user_config_dir",
+        lambda *args, **kwargs: str(tmp_path / "system-config"),
+    )
+    monkeypatch.chdir(tmp_path)
+    return config_module.load_config()
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "field"),
+    [
+        ('download = "false"\n', "download"),
+        ("download = 1\n", "download"),
+        ('show_players = "false"\n', "show_players"),
+        ('max_retry_time = "1024"\n', "max_retry_time"),
+        ("max_retry_time = true\n", "max_retry_time"),
+        ("format = 5\n", "format"),
+        ('format_sort = ["res"]\n', "format_sort"),
+        ("url = 5\n", "url"),
+        ("provider_url = true\n", "provider_url"),
+        ('prefer_languages = "VOSTFR"\n', "prefer_languages"),
+        ("prefer_languages = [5]\n", "prefer_languages"),
+        ("download_path = 5\n", "download_path"),
+        ("episode_path = 5\n", "episode_path"),
+        ('episode_path = "{ep}"\n', "episode_path"),
+        ('episode_path = "{series"\n', "episode_path"),
+        ('episode_path = "{0}"\n', "episode_path"),
+        ("concurrent_downloads = 5\n", "concurrent_downloads"),
+        ('[concurrent_downloads]\nvideo = "5"\n', r"concurrent_downloads\.video"),
+        (
+            "[concurrent_downloads]\nfragment = true\n",
+            r"concurrent_downloads\.fragment",
+        ),
+        ('players_hostname = "sibnet.ru"\n', "players_hostname"),
+        (
+            '[players_hostname]\nprefers = "sibnet.ru"\n',
+            r"players_hostname\.prefers",
+        ),
+        ("[players_hostname]\nbans = [5]\n", r"players_hostname\.bans"),
+        (
+            '[players_hostname]\nprefer = ["sibnet.ru"]\n',
+            r"players_hostname\.prefer\b",
+        ),
+    ],
+)
+def test_wrong_value_types_are_rejected_at_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml_text: str,
+    field: str,
+):
+    with pytest.raises(config_module.ConfigError, match=field):
+        load_config_from_toml(tmp_path, monkeypatch, toml_text)
+
+
+def test_download_string_false_error_names_expected_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with pytest.raises(config_module.ConfigError, match="download.*boolean"):
+        load_config_from_toml(tmp_path, monkeypatch, 'download = "false"\n')
+
+
+def test_episode_path_error_lists_available_placeholders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with pytest.raises(config_module.ConfigError, match=r"episode_path.*\{series\}"):
+        load_config_from_toml(tmp_path, monkeypatch, 'episode_path = "{ep}"\n')
+
+
+def test_episode_path_with_all_placeholders_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    episode_path = "{series}/{season}/{episode}{release_year_parentheses}"
+    config = load_config_from_toml(
+        tmp_path, monkeypatch, f'episode_path = "{episode_path}"\n'
+    )
+
+    assert config.episode_path == episode_path
