@@ -64,7 +64,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         resolver = LinkResolver(
             cast(httpx.AsyncClient, client), "https://example.test/saison1/vostfr/"
         )
-        resolver.data, resolver.min_interval = parse_page(HTML), 0
+        resolver.data = parse_page(HTML)
         return resolver, client
 
     def test_parse(self):
