@@ -582,6 +582,36 @@ async def test_search_iter_skips_page_2_on_404():
 
 
 @pytest.mark.asyncio
+async def test_search_returns_empty_when_page_has_no_catalogue_card():
+    _delays, fake_sleep = make_sleep_recorder()
+    # Legacy-shaped markup without any as-carte card: the removed regex
+    # fallback would have matched this, card parsing must yield nothing.
+    legacy_page = (
+        "<html><body>\n"
+        '<a href="https://example.test/catalogue/legacy/">\n'
+        '<img src="https://example.test/legacy.jpg">\n'
+        '<h2 class="title">Legacy\n</h2>\n'
+        '<p class="alt">Legacy Alt\n</p>\n'
+        '<div class="genre-tags"><span>Action</span></div>\n'
+        '<p class="types">Anime\n</p>\n'
+        '<div class="lang-flags"><span title="vf"></span></div>\n'
+        "</a></body></html>"
+    )
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, text=legacy_page)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        results = await anime_sama.search("legacy")
+
+    assert results == []
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_new_episodes_raises_on_persistent_homepage_500():
     _delays, fake_sleep = make_sleep_recorder()
     requests = []

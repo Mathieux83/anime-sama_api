@@ -513,77 +513,26 @@ class AnimeSama(OwnedClientMixin):
     def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
         parser = _CatalogueCardParser()
         parser.feed(html)
-        if parser.cards:
-            for card in parser.cards:
-                url = urljoin(self.site_url, card["url"])
-
-                def not_in_literal(value: Any, url=url) -> None:
-                    logger.warning(
-                        "Error while parsing '%s'. Please report this with URL: %s",
-                        value,
-                        url,
-                    )
-
-                card_types = cast(
-                    set[Type],
-                    set(filter_literal(card["types"], Type, not_in_literal)),
-                )
-                yield Catalogue(
-                    url=url,
-                    name=card["name"],
-                    types=card_types,
-                    languages=set(card["languages"]),
-                    image_url=card["image_url"],
-                    client=self.client,
-                    sleep=self._sleep,
-                )
-            return
-
-        text_without_script = re.sub(r"<script[\W\w]+?</script>", "", html)
-        for match in re.finditer(
-            rf"href=\"({self.site_url}catalogue/.+)\"[\W\w]+?src=\"(.+?)\"[\W\w]+?<h2.+?>(.*)\n?<[\W\w]+?<p.+?>(.*)\n?<[\W\w]+?<div class=\"genre-tags\">([\W\w]*?)</div[\W\w]+?<p.+?>(.*)\n?<[\W\w]+?<div class=\"lang-flags\">([\W\w]*?)</div",
-            text_without_script,
-        ):
-            (
-                url,
-                image_url,
-                name,
-                alternative_names_str,
-                genres_str,
-                types_str,
-                flags_str,
-            ) = (unescape(item) for item in match.groups())
-
-            alternative_names = (
-                alternative_names_str.split(", ") if alternative_names_str else []
-            )
-
-            genres = re.findall(r">(.+?)<", genres_str)
-            types = types_str.split(", ") if types_str else []
-            flags = re.findall(r"title=\"(.+?)\"", flags_str)
+        for card in parser.cards:
+            url = urljoin(self.site_url, card["url"])
 
             def not_in_literal(value: Any, url=url) -> None:
                 logger.warning(
-                    f"Error while parsing '{value}'. \nPlease report this to the developer with URL: {url}"
+                    "Error while parsing '%s'. Please report this with URL: %s",
+                    value,
+                    url,
                 )
 
-            types_checked = cast(
-                set[Type], set(filter_literal(types, Type, not_in_literal))
+            card_types = cast(
+                set[Type],
+                set(filter_literal(card["types"], Type, not_in_literal)),
             )
-            languages = {
-                flagid2lang[flag.lower()]
-                for flag in flags
-                if flag.lower() in flagid2lang
-            }
-
             yield Catalogue(
                 url=url,
-                name=name,
-                alternative_names=alternative_names,
-                genres=genres,
-                types=types_checked,
-                languages=languages,
-                image_url=image_url,
+                name=card["name"],
+                types=card_types,
+                languages=set(card["languages"]),
+                image_url=card["image_url"],
                 client=self.client,
                 sleep=self._sleep,
             )
