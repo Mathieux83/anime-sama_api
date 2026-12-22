@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import get_args
+from urllib.parse import urlsplit
 
 from httpx import AsyncClient, Response
 
@@ -31,6 +32,51 @@ from .utils import remove_some_js_comments, split_and_strip
 
 logger = logging.getLogger(__name__)
 
+# Same bound as the AnimeSama.search page fetches: parallel enough to
+# hide latency, low enough to avoid inviting HTTP 429s.
+_LANGUAGE_PAGE_CONCURRENCY = 5
+
+
+def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
+    # Validate a catalogue/season page URL.
+    #
+    # Construction used to index/split the raw string, so "" or a short
+    # relative path crashed with a bare IndexError and a host-only URL
+    # silently used the host as the page name. A page URL must be
+    # absolute http(s) with a host and a non-empty path, without query
+    # or fragment (page identity must not carry tracking parameters);
+    # anything else raises a clear ValueError before any client is
+    # created. Returns (url with trailing slash, site_url, segments).
+    error = ValueError(
+        f"Invalid {owner} URL {url!r}: expected an absolute http(s) URL "
+        "with a host and a non-empty page path, without query or "
+        "fragment, e.g. 'https://example.test/catalogue/<series>/'."
+    )
+    if (
+        not isinstance(url, str)
+        or not url
+        or "\\" in url
+        or any(char.isspace() or not char.isprintable() for char in url)
+    ):
+        raise error
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        _port = parts.port
+    except ValueError:
+        raise error from None
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if (
+        parts.scheme not in ("http", "https")
+        or not host
+        or not segments
+        or parts.query
+        or parts.fragment
+    ):
+        raise error
+    normalized = url if url.endswith("/") else url + "/"
+    return normalized, f"{parts.scheme}://{parts.netloc}/", segments
+
 
 class EpisodeDataUnavailableError(RuntimeError):
     """Raised when a season's episode data cannot be retrieved or parsed."""
@@ -47,7 +93,8 @@ class Season(OwnedClientMixin):
     """One season of a catalogue, identified by its page URL.
 
     ``episodes()`` fetches every language page and merges them into
-    episodes with deferred player references.
+    episodes with deferred player references. Construction raises
+    ``ValueError`` when *url* is not an absolute http(s) page URL.
     """
 
     def __init__(
@@ -59,10 +106,9 @@ class Season(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.url = url
-        self.site_url = "/".join(url.split("/")[:3]) + "/"
-        self.name = name or url.split("/")[-2]
-        self.series_name = series_name or url.split("/")[-3]
+        self.url, self.site_url, segments = _validated_page_url(url, "Season")
+        self.name = name or segments[-1]
+        self.series_name = series_name or (segments[-2] if len(segments) > 1 else "")
         self._init_client(client)
         self._sleep = sleep
         self._api_rows: dict[LangId, list[DeferredPlayers]] = {}
@@ -138,8 +184,40 @@ class Season(OwnedClientMixin):
         """
         pages: list[SeasonLangPage] = []
         self._api_rows = {}
-        for lang_id in get_args(LangId):
-            response = await self._fetch_language_page(lang_id)
+        # Fetch the language pages with bounded concurrency, like
+        # search: at most _LANGUAGE_PAGE_CONCURRENCY in flight.
+        # gather keeps LangId order in its results whatever the
+        # completion order, and the processing below stays sequential
+        # in that order. 404s come back as None (tolerated); a
+        # persistent 429 (or any other fetch failure) is fatal:
+        # sibling fetches are cancelled and drained instead of running
+        # detached, then the failure propagates.
+        semaphore = asyncio.Semaphore(_LANGUAGE_PAGE_CONCURRENCY)
+        failed = False
+
+        async def fetch_bounded(lang_id: LangId) -> Response | None:
+            nonlocal failed
+            async with semaphore:
+                # A fatal failure frees its slot before gather
+                # propagates it; never start a new fetch after one.
+                if failed:
+                    return None
+                try:
+                    return await self._fetch_language_page(lang_id)
+                except BaseException:
+                    failed = True
+                    raise
+
+        lang_ids = get_args(LangId)
+        tasks = [asyncio.create_task(fetch_bounded(lang_id)) for lang_id in lang_ids]
+        try:
+            responses = await asyncio.gather(*tasks)
+        except Exception:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for lang_id, response in zip(lang_ids, responses):
             if response is None:
                 continue
             page_url = self.url.rstrip("/") + "/" + lang_id + "/"
