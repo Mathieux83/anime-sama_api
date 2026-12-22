@@ -6,6 +6,7 @@ from ctypes import wintypes
 from typing import Any, Protocol, TypeVar
 
 from rich import print as print_func
+from rich.markup import escape
 
 input_func: Callable[..., str] = input
 T = TypeVar("T")
@@ -47,14 +48,15 @@ def print_selection(choices: list[Any], print_choices: bool = True) -> None:
     if len(choices) == 0:
         raise EmptySelectionError("No result.")
     if len(choices) == 1:
-        print_func(f"-> [blue]{choices[0]}")
+        print_func(f"-> [blue]{escape(str(choices[0]))}")
         return
     if not print_choices:
         return
     for index, choice in enumerate(choices, start=1):
         line_colors = "yellow" if index % 2 == 0 else "white"
         print_func(
-            f"[green][{index:{len(str(len(choices)))}}]", f"[{line_colors}]{choice}"
+            f"[green][{index:{len(str(len(choices)))}}]",
+            f"[{line_colors}]{escape(str(choice))}",
         )
 
 
