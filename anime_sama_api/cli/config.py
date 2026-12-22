@@ -708,6 +708,66 @@ def _build_config() -> Config:
     default_config_file, config_dict = _load_packaged_defaults()
     config_dict.update(_load_user_config())
 
+    # Validate value types before any normalization: a wrongly typed
+    # value (``download = "false"`` is truthy, ``video = "5"``) must
+    # fail here with the field named, not misbehave or crash later.
+    # ``bool`` is an ``int`` subclass, so integers reject it explicitly.
+    def invalid(name: str, expected: str, value: Any) -> ConfigError:
+        return ConfigError(
+            f"Invalid {name}: expected {expected}, got {type(value).__name__}"
+        )
+
+    def check_string(name: str) -> None:
+        if not isinstance(config_dict.get(name), str):
+            raise invalid(name, "a string", config_dict.get(name))
+
+    def check_boolean(name: str) -> None:
+        if not isinstance(config_dict.get(name), bool):
+            raise invalid(name, "a boolean", config_dict.get(name))
+
+    def check_integer(name: str, value: Any) -> None:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise invalid(name, "an integer", value)
+
+    def check_string_list(name: str, value: Any) -> None:
+        if not isinstance(value, list):
+            raise invalid(name, "a list of strings", value)
+        for item in value:
+            if not isinstance(item, str):
+                raise ConfigError(
+                    f"Invalid {name}: expected a list of strings, "
+                    f"got a list containing {type(item).__name__}"
+                )
+
+    check_string_list("prefer_languages", config_dict.get("prefer_languages", []))
+    download_path = config_dict.get("download_path")
+    if download_path is not None and not isinstance(download_path, str):
+        raise invalid("download_path", "a string", download_path)
+    for name in ("episode_path", "format", "format_sort", "url", "provider_url"):
+        check_string(name)
+    for name in ("download", "show_players"):
+        check_boolean(name)
+    check_integer("max_retry_time", config_dict.get("max_retry_time"))
+
+    concurrent_downloads = config_dict.get("concurrent_downloads")
+    if not isinstance(concurrent_downloads, dict):
+        raise invalid(
+            "concurrent_downloads", "a table of integers", concurrent_downloads
+        )
+    for key, value in concurrent_downloads.items():
+        check_integer(f"concurrent_downloads.{key}", value)
+
+    players_hostname = config_dict.get("players_hostname", {})
+    if not isinstance(players_hostname, dict):
+        raise invalid("players_hostname", "a table", players_hostname)
+    for key, value in players_hostname.items():
+        if key not in MANAGED_PLAYERS_KEYS:
+            raise ConfigError(
+                f"Invalid players_hostname.{key}: unknown key, "
+                f"expected only {', '.join(MANAGED_PLAYERS_KEYS)}"
+            )
+        check_string_list(f"players_hostname.{key}", value)
+
     # Backward compatibility and data cleaning
     config_dict["prefer_languages"] = _normalize_languages(
         config_dict.get("prefer_languages", [])
@@ -719,13 +779,23 @@ def _build_config() -> Config:
         config_dict.get("internal_player_command")
     )
     config_dict["players_config"] = _extract_players_config(config_dict)
-    config_dict["episode_path"] = _normalize_episode_path(config_dict["episode_path"])
-    max_retry_time = config_dict.get("max_retry_time")
-    if not isinstance(max_retry_time, int) or isinstance(max_retry_time, bool):
-        raise ConfigError(
-            "Invalid max_retry_time: expected an integer, got "
-            f"{type(max_retry_time).__name__}"
+    episode_path = _normalize_episode_path(config_dict["episode_path"])
+    # Try the template once with the values the downloader passes, so
+    # an unknown placeholder ({ep}) fails at load, not mid-download.
+    try:
+        episode_path.format(
+            series="series",
+            season="season",
+            episode="episode",
+            release_year_parentheses=" (2000)",
         )
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"Invalid episode_path {episode_path!r}: {exc}; available "
+            "placeholders are {series}, {season}, {episode} and "
+            "{release_year_parentheses}"
+        ) from exc
+    config_dict["episode_path"] = episode_path
 
     config = Config(**config_dict)
 
