@@ -49,7 +49,9 @@ async def test_search_fetches_later_pages_with_at_most_five_in_flight():
                 200,
                 text="<html><body>"
                 + _card_html("alpha", "Alpha")
+                + '<div id="list_pagination">'
                 + links
+                + "</div>"
                 + "</body></html>",
             )
         in_flight += 1
