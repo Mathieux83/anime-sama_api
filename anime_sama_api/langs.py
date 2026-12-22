@@ -45,4 +45,3 @@ flagid2lang: dict[FlagId, Lang] = {
 for language, language_ids in lang2ids.items():
     for lang_id in language_ids:
         flags[lang_id] = flags[language]
-

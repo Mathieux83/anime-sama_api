@@ -8,7 +8,6 @@ from typing import Any, TypeVar, get_args
 T = TypeVar("T")
 
 
-
 def split_and_strip(string: str, delimiters: Iterable[str] | str) -> list[str]:
     if isinstance(delimiters, str):
         return [part.strip() for part in string.split(delimiters)]
