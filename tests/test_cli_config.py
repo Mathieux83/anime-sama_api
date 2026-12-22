@@ -871,13 +871,8 @@ def test_toml_value_serializes_non_bmp_and_specials_as_valid_toml():
 def load_config_from_toml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml_text: str
 ) -> config_module.Config:
-    (tmp_path / "config.toml").write_text(toml_text, encoding="utf-8")
-    monkeypatch.setattr(
-        config_module,
-        "user_config_dir",
-        lambda *args, **kwargs: str(tmp_path / "system-config"),
-    )
-    monkeypatch.chdir(tmp_path)
+    # Point 1: only the system config is read, ./config.toml is ignored.
+    write_system_config(tmp_path, monkeypatch, toml_text)
     return config_module.load_config()
 
 
