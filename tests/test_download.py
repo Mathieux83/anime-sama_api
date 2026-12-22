@@ -28,12 +28,13 @@ from tests.helpers import FAKE_PAYLOAD, FakeResolver, make_fake_youtube_dl, run_
 PLAYER_URL = "https://player.example/video-1"
 
 
-def make_episode(name="Episode 1", url=PLAYER_URL):
+def make_episode(name="Episode 1", url=PLAYER_URL, index=1):
     return Episode(
         Languages(vostfr=Players([url])),
         series_name="Fake Series",
         season_name="Saison 1",
         _name=name,
+        index=index,
     )
 
 
@@ -100,6 +101,29 @@ def test_multi_download_reports_result_per_episode(monkeypatch, tmp_path):
     assert not (tmp_path / "Episode 3.mp4").exists()
     attempted_urls = [url for instance in fake.instances for url in instance.urls]
     assert attempted_urls == [PLAYER_URL, failing_url]
+
+
+def test_multi_download_disambiguates_episodes_with_same_name(monkeypatch, tmp_path):
+    # Two episodes sharing a name must not share one output file:
+    # with overwrites disabled, the second would be skipped yet
+    # counted as a success. Duplicates get their episode index
+    # appended; non-duplicate names stay unchanged (covered by
+    # test_multi_download_reports_result_per_episode above).
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1", "https://player.example/video-2", index=2),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 2})
+
+    assert results == [True, True]
+    assert (tmp_path / "Episode 1 (1).mp4").read_bytes() == FAKE_PAYLOAD
+    assert (tmp_path / "Episode 1 (2).mp4").read_bytes() == FAKE_PAYLOAD
+    assert not (tmp_path / "Episode 1.mp4").exists()
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 2
 
 
 def consume_lazy(episode, prefer_players, ban_players):

@@ -135,6 +135,21 @@ class _DownloadStopped(Exception):
     """
 
 
+def _episode_full_path(
+    episode: Episode, path: Path, episode_path: str, ep_year: int | None
+) -> Path:
+    """The output path (without extension) for one episode."""
+    return (
+        path
+        / episode_path.format(
+            series=sanitize_path_segment(episode.series_name),
+            season=sanitize_path_segment(episode.season_name),
+            episode=sanitize_path_segment(episode.name),
+            release_year_parentheses="" if ep_year is None else f" {ep_year}",
+        )
+    ).expanduser()
+
+
 def download(
     episode: Episode,
     path: Path,
@@ -149,6 +164,7 @@ def download(
     *,
     _total_task_id: TaskID | None = None,
     stopped: threading.Event | None = None,
+    _disambiguate: bool = False,
 ) -> bool:
     """Download one episode with yt-dlp; return True on success.
 
@@ -182,15 +198,12 @@ def download(
     )
     task = next(t for t in download_progress.tasks if t.id == me)
     try:
-        full_path = (
-            path
-            / episode_path.format(
-                series=sanitize_path_segment(episode.series_name),
-                season=sanitize_path_segment(episode.season_name),
-                episode=sanitize_path_segment(episode.name),
-                release_year_parentheses="" if ep_year is None else f" {ep_year}",
-            )
-        ).expanduser()
+        full_path = _episode_full_path(episode, path, episode_path, ep_year)
+        if _disambiguate:
+            # Another episode in the batch resolves to the same path:
+            # append the episode index so each download gets its own
+            # file instead of being skipped (overwrites are off).
+            full_path = Path(f"{full_path} ({episode.index})")
 
         def hook(data: object) -> None:
             if stopped is not None and stopped.is_set():
@@ -304,7 +317,10 @@ def multi_download(
     sets the ``video``/``fragment`` worker counts); results keep
     the input order. An empty input returns an empty list. Setting
     ``stopped`` aborts every in-flight download promptly (see
-    ``download``).
+    ``download``). Episodes resolving to the same output path
+    (e.g. same name) get their episode index appended,
+    ``name (index)``, so no download is silently skipped as
+    already present.
     """
     if not episodes:
         return []
@@ -316,6 +332,15 @@ def multi_download(
     _ensure_progress()
     years = list(eps_years or [])
     years += [None] * max(0, len(episodes) - len(years))
+    # Detect output-path collisions before downloading in parallel.
+    # Case-folded: the target filesystem may be case-insensitive.
+    keys = [
+        str(_episode_full_path(episode, path, episode_path, year)).casefold()
+        for episode, year in zip(episodes, years)
+    ]
+    counts: dict[str, int] = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
     batch = total_progress.add_task("Episodes processed", total=len(episodes))
     with (
         Live(progress, console=console),
@@ -338,8 +363,9 @@ def multi_download(
                 ep_year=year,
                 _total_task_id=batch,
                 stopped=stopped,
+                _disambiguate=counts[key] > 1,
             )
-            for episode, year in zip(episodes, years)
+            for episode, year, key in zip(episodes, years, keys)
         ]
         return [future.result() for future in futures]
 
