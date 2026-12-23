@@ -180,6 +180,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   contract: the redirected language's own page is still used for
   that language (its players resolve against its final URL); only
   the season URL adoption is refused.
+- JS page views no longer amplify memory ~35x (tour 4 vague 2
+  point 8): the comment-free/masked views were built from two
+  `list(source)` copies of 1-char strings, nested inside two more
+  page-sized lists for whole pages -- a 1 MiB page peaked at
+  35.1 MiB, extrapolating to ~335 MiB at the 10 MiB body cap.
+  Blanking is now recorded as merged spans in flat `array("I")`
+  pairs and each view rebuilt in 64 KiB chunks: the same page
+  peaks at 3.0 MiB, and 1 MiB of tiny strings (one span per
+  statement) at 5.0 MiB. Offsets, lengths, newline positions and
+  fake-marker masking (`epsN`/`epsJeton`/`panneauAnime` in strings,
+  comments, templates or page text) are unchanged.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the
