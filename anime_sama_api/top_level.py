@@ -9,7 +9,13 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, get_args
-from urllib.parse import urljoin, urlparse, urlunsplit
+from urllib.parse import (
+    ParseResult,
+    SplitResult,
+    urljoin,
+    urlparse,
+    urlunsplit,
+)
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from httpx import AsyncClient, Response
@@ -659,6 +665,40 @@ class EpisodeRelease:
         )
 
 
+def _origin_key(
+    parts: ParseResult | SplitResult,
+) -> tuple[str, str | None, int | None] | None:
+    """Origin identity: scheme, hostname and effective port.
+
+    An explicit default port (``:443``/``:80``) is the same origin
+    as no port; an invalid port yields ``None``, which matches no
+    site origin, so the card is skipped instead of crashing.
+    """
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, parts.hostname, port)
+
+
+def _resolve_card_url(site_url: str, raw_url: str) -> str:
+    """Resolve a card URL, keeping any *site_url* path prefix.
+
+    A root-relative card URL (``/catalogue/...``) is re-prefixed
+    with the site path prefix unless it already carries it;
+    absolute and other relative URLs resolve as ``urljoin`` does.
+    """
+    prefix = urlparse(site_url).path.rstrip("/")
+    if prefix and raw_url.startswith("/") and not raw_url.startswith("//"):
+        path = urlparse(raw_url).path
+        if path != prefix and not path.startswith(prefix + "/"):
+            raw_url = prefix + raw_url
+    return urljoin(site_url, raw_url)
+
+
 def _resolved_image_url(site_url: str, raw_image_url: str) -> str | None:
     """Resolve a card image against *site_url*, or None when invalid.
 
@@ -669,7 +709,7 @@ def _resolved_image_url(site_url: str, raw_image_url: str) -> str | None:
     if not raw_image_url:
         return ""
     try:
-        image_url = urljoin(site_url, raw_image_url)
+        image_url = _resolve_card_url(site_url, raw_image_url)
     except ValueError:
         return None
     return image_url if parse_http_url(image_url) is not None else None
@@ -726,17 +766,17 @@ class AnimeSama(OwnedClientMixin):
         parser = _CatalogueCardParser()
         parser.feed(html)
         site = urlparse(self.site_url)
-        site_origin = (site.scheme.lower(), site.netloc.lower())
+        site_origin = _origin_key(site)
         for card in parser.cards:
             try:
-                url = urljoin(self.site_url, card["url"])
+                url = _resolve_card_url(self.site_url, card["url"])
                 parsed = urlparse(url)
             except ValueError:
                 logger.warning(
                     "search: skipping invalid card %r", _safe_url(card["url"])
                 )
                 continue
-            if (parsed.scheme.lower(), parsed.netloc.lower()) != site_origin:
+            if _origin_key(parsed) != site_origin:
                 logger.warning("search: skipping cross-origin card %r", _safe_url(url))
                 continue
 
@@ -773,7 +813,7 @@ class AnimeSama(OwnedClientMixin):
         parser = _CatalogueCardParser()
         parser.feed(html)
         site = urlparse(self.site_url)
-        site_origin = (site.scheme.lower(), site.netloc.lower())
+        site_origin = _origin_key(site)
 
         for card in parser.cards:
             page_href = card["page_url"]
@@ -797,7 +837,7 @@ class AnimeSama(OwnedClientMixin):
                 continue
 
             try:
-                page_url = urljoin(self.site_url, page_href)
+                page_url = _resolve_card_url(self.site_url, page_href)
             except ValueError:
                 logger.warning(
                     "new_episodes: skipping invalid homepage card %r",
@@ -805,14 +845,7 @@ class AnimeSama(OwnedClientMixin):
                 )
                 continue
             page_parts = parse_http_url(page_url)
-            if (
-                page_parts is None
-                or (
-                    page_parts.scheme,
-                    page_parts.netloc.lower(),
-                )
-                != site_origin
-            ):
+            if page_parts is None or _origin_key(page_parts) != site_origin:
                 logger.warning(
                     "new_episodes: skipping invalid or cross-origin page URL %r",
                     _safe_url(page_url),
