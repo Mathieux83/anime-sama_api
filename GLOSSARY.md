@@ -5,9 +5,10 @@ Terms used in this project's code, tests, and changelog.
 ## Provider
 
 The stable entry point used to locate Anime-Sama:
-`https://anime-sama.pw/` by default (the `provider_url` config key).
-The provider page links to the current site, so clients resolve the
-site URL through it instead of hard-coding a domain that may move.
+`https://anime-sama.pw/` by default (the default `provider_url`,
+not a user configuration key). The provider page links to the
+current site, so clients resolve the site URL through it instead
+of hard-coding a domain that may move.
 See `find_site_url` in `anime_sama_api/top_level.py`.
 
 ## Transfer page
@@ -39,6 +40,23 @@ Catalogue, search, homepage, season, and link-resolver requests all
 go through it, so retries (transport errors, 5xx, 408/429 with
 `Retry-After`), timeouts, and error reporting behave identically
 everywhere.
+
+## Package-internal interface
+
+A non-underscore name defined in a sibling module (`site_http`,
+`utils`, `link_resolver`, `season`, ...) is shared inside the
+package: other `anime_sama_api` modules may import it
+(`safe_url`, `page_js_views`, `validated_page_url`, ...). It is
+not public API -- the public surface is only what
+`anime_sama_api/__init__.py` exports in `__all__` -- and it may
+change without notice. An underscore name is private to its own
+module: no sibling module imports it (tests may still reach one
+for white-box checks). The shared helpers stay in the module that
+owns their concept instead of a dedicated `urls`/`page_js` module:
+`page_js_views` depends on the JS scanner `parse_page` also uses
+in `link_resolver`, and `site_http`/`utils` already are the
+shared-helper modules, so moving them would churn hundreds of
+lines for no behaviour change (audit tour 4, point 16).
 
 ## Deferred players
 

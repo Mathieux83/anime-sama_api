@@ -80,17 +80,24 @@ current directory is ignored, so running the CLI from a folder
 someone else prepared cannot change your settings (for example the
 player command).
 
-Every other setting lives in the defaults packaged with the CLI and
-is applied in memory only; it is not written to your file.
+Every other setting is a built-in constant in the code, applied
+in memory only; there is no packaged defaults file to edit.
 
 If you already have a configuration file from an older version, the
 first launch after updating migrates it once to this minimal
-format: your values for the settings above are kept, and the
-original file is saved next to it as a dated `.bak` backup before
-anything is rewritten. A file that is already up to date is never
-rewritten. If the file is corrupted (for example, invalid TOML), it
-is saved as a dated `.bak` backup, the CLI falls back to the
-default values, and a warning is printed.
+format: your values for the settings above are kept, any other
+keys are dropped, and the original file is saved next to it as a
+dated `.bak` backup before anything is rewritten. A file that is
+already up to date is never rewritten. If the file is corrupted
+(for example, invalid TOML), it is saved as a dated `.bak` backup,
+replaced by a clean minimal default, and a warning is printed.
+
+A configuration that cannot be used (for example, an invalid value
+for one of the settings below) raises `ConfigError`, a `ValueError`
+subclass importable from the package root:
+`from anime_sama_api import ConfigError`. The CLI itself reports it
+and exits with code 1; the root export is for programmatic use, and
+importing it does not require the `[cli]` extra.
 
 Main settings in the file:
 
@@ -140,15 +147,46 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`Catalogue.page()` caches the catalogue page HTML: once it is
+fetched, plain `page()` and `seasons()` calls issue no new request.
+`seasons()` itself caches nothing: it reparses the cached page on
+every call and returns a new list of new `Season` objects each time,
+so a returned season's own episode cache does not carry over to the
+next `seasons()` call. `Season.episodes()` likewise caches its
+language pages, not the `Episode` objects it returns. Pass
+`refresh=True` (for example
+`await catalogues[0].seasons(refresh=True)`) to drop the cached page
+(or remembered definitive failure) and refetch it;
+`seasons(refresh=True)` then rebuilds the seasons from the fresh
+page. A failed refresh never serves the stale page: a definitive
+failure (4xx except 408/429) is remembered and re-raised by plain
+calls without a new request until the next refresh, while a failure
+that is not definitive is not remembered, so the next plain call
+retries.
+
 `find_site_url()` resolves the current Anime-Sama domain through the
 provider (`https://anime-sama.pw/` by default), so your code does not
 need to hard-code a domain that may move.
+
+`AnimeSama.new_episodes()` returns `EpisodeRelease` items, and
+player resolution can raise `LinkError` (its subclass
+`RateLimitedError` on a persistent HTTP 429). All three are
+importable from the package root:
+`from anime_sama_api import EpisodeRelease, LinkError, RateLimitedError`.
 
 `Catalogue` and `Season` page URLs must be absolute http(s) URLs
 with a page path (no query or fragment); an invalid URL raises a
 clear `ValueError` at construction. An unknown language ID coming
 from the site is ignored with a warning instead of crashing
 episode access.
+
+Catalogues returned by `AnimeSama.search()` share the parent's HTTP
+client: closing the parent (`aclose()` or leaving its `async with`
+block) closes that client, and a later fetch through such a catalogue
+raises `SiteRequestError` instead of httpx's raw `RuntimeError`. Keep
+the parent open while using its catalogues (an already cached
+catalogue page is still served without a request). A client you
+inject yourself is never closed by the library.
 
 ### Synchronous usage
 
@@ -169,6 +207,14 @@ through a fresh HTTP client, so a transport or headers injected into
 the episode's client are not carried over. In asynchronous code,
 prefer `aconsume_player()`, which resolves lazily on the episode's
 own client without blocking the event loop.
+
+Both `consume_player()` and `aconsume_player()` accept
+`ban_players=[...]` (hostnames to drop) and
+`prefer_players=[...]` (hostnames to rank first within each
+language). On `aconsume_player()` `prefer_players` is keyword-only,
+so the positional `ban_players` argument keeps its meaning; setting
+it resolves every candidate of a language before yielding that
+language's URLs.
 
 ## For developers
 

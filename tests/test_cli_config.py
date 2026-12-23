@@ -27,7 +27,9 @@ import logging
 import os
 import re
 import tomllib
+from datetime import datetime, tzinfo
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -189,6 +191,18 @@ def old_version_value(current: object) -> object:
     return "0" if current != "0" else "ancienne"
 
 
+def freeze_backup_clock(monkeypatch: pytest.MonkeyPatch) -> str:
+    # Pin the backup timestamp so same-second backup names are known
+    # in advance; return the stamp used in the .bak names.
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls(2026, 12, 23, 3, 41, 29, tzinfo=tz)
+
+    monkeypatch.setattr(config_module, "datetime", FrozenDateTime)
+    return FrozenDateTime.now().strftime("%Y%m%d-%H%M%S")
+
+
 # --- internal_player_command parsing (kept from the previous suite) ---
 # These files carry no config_version, so loading also migrates
 # them; what is asserted here is the effective command.
@@ -333,8 +347,9 @@ def test_normalize_languages_maps_vo_and_drops_unknown(caplog):
     assert "XX" in caplog.text
 
 
-def test_normalize_languages_empty_stays_empty():
-    assert config_module._normalize_languages([]) == []
+def test_normalize_languages_empty_is_a_clear_error():
+    with pytest.raises(config_module.ConfigError, match="prefer_languages"):
+        config_module._normalize_languages([])
 
 
 def test_normalize_player_command_none_gives_empty():
@@ -547,6 +562,95 @@ def test_old_config_version_is_migrated_to_current(
     assert data["download_path"] == r"O:\Streaming\Animes"
     assert config.download is False
     assert_memory_defaults(config)
+
+
+def test_newer_config_version_is_read_but_never_downgraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    template = probe_current_template(tmp_path, monkeypatch)
+    current_version = template["config_version"]
+    if not isinstance(current_version, int) or isinstance(current_version, bool):
+        pytest.skip("newer-version handling only applies to int versions")
+    newer_version = current_version + 1
+    newer_text = render_toml(
+        {
+            **template,
+            "config_version": newer_version,
+            "download": False,
+            "download_path": r"O:\Streaming\Animes",
+            # A key only the newer version knows: rewriting the file
+            # at the older version would silently drop it.
+            "future_setting": "keep-me",
+        }
+    )
+    system_file = write_system_config(tmp_path, monkeypatch, newer_text)
+    os.utime(system_file, (OLD_MTIME, OLD_MTIME))
+
+    with caplog.at_level(logging.WARNING):
+        config = config_module.load_config()
+
+    # Known settings are read, but the file is left strictly
+    # untouched: no downgrade rewrite, no backup.
+    assert config.download is False
+    assert str(config.download_path) == r"O:\Streaming\Animes"
+    assert_memory_defaults(config)
+    assert system_file.read_bytes() == newer_text.encode("utf-8")
+    assert system_file.stat().st_mtime_ns == OLD_MTIME * 1_000_000_000
+    assert_no_backup(system_file)
+    assert f"config_version {newer_version}" in caplog.text
+    assert "newer" in caplog.text
+
+
+def test_backup_counter_skips_backups_from_the_same_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stamp = freeze_backup_clock(monkeypatch)
+    # No config_version: loading migrates, which backs the file up.
+    old_text = "download = false\n"
+    system_file = write_system_config(tmp_path, monkeypatch, old_text)
+    first = system_file.with_name(f"config.toml.bak-{stamp}")
+    second = system_file.with_name(f"config.toml.bak-{stamp}-1")
+    first.write_bytes(b"first backup")
+    second.write_bytes(b"second backup")
+
+    config = config_module.load_config()
+
+    # The counter moves past both same-second backups instead of
+    # overwriting either of them.
+    third = system_file.with_name(f"config.toml.bak-{stamp}-2")
+    assert third.read_bytes() == old_text.encode("utf-8")
+    assert first.read_bytes() == b"first backup"
+    assert second.read_bytes() == b"second backup"
+    assert sorted(p.name for p in system_file.parent.iterdir()) == sorted(
+        [system_file.name, first.name, second.name, third.name]
+    )
+    assert config.download is False
+    assert_minimal_user_file(system_file)
+
+
+def test_backup_counter_does_not_follow_a_dangling_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stamp = freeze_backup_clock(monkeypatch)
+    old_text = "download = false\n"
+    system_file = write_system_config(tmp_path, monkeypatch, old_text)
+    outside = tmp_path / "outside-target.toml"
+    planted = system_file.with_name(f"config.toml.bak-{stamp}")
+    try:
+        planted.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlink creation is not permitted here")
+
+    config = config_module.load_config()
+
+    # Path.exists() is False for a dangling symlink, so a
+    # check-then-write backup would follow it and write outside the
+    # config directory. The counter must move on to -1 instead.
+    assert not outside.exists()
+    backup = system_file.with_name(f"config.toml.bak-{stamp}-1")
+    assert backup.read_bytes() == old_text.encode("utf-8")
+    assert planted.is_symlink()
+    assert config.download is False
 
 
 @pytest.mark.parametrize(
@@ -833,10 +937,28 @@ def test_multiline_player_command_survives_migration(
         pytest.param(
             {"prefer_languages": [5]}, "prefer_languages", id="languages-int-item"
         ),
+        pytest.param(
+            {"prefer_languages": []}, "prefer_languages", id="languages-empty"
+        ),
+        pytest.param(
+            {"prefer_languages": ["XX"]},
+            "prefer_languages",
+            id="languages-none-valid",
+        ),
         pytest.param({"download_path": 5}, "download_path", id="download-path-int"),
         pytest.param({"episode_path": 5}, "episode_path", id="episode-path-int"),
         pytest.param(
             {"episode_path": "{ep}"}, "episode_path", id="episode-path-bad-slot"
+        ),
+        pytest.param(
+            {"episode_path": "{series:>100000000}"},
+            "episode_path",
+            id="episode-path-format-spec",
+        ),
+        pytest.param(
+            {"episode_path": "{series!r}"},
+            "episode_path",
+            id="episode-path-conversion",
         ),
         pytest.param(
             {"internal_player_command": 123},
@@ -930,3 +1052,18 @@ def test_episode_path_with_all_placeholders_loads(
     config = config_module.load_config()
 
     assert config.episode_path == episode_path
+
+
+def test_unknown_key_in_current_config_warns_and_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    # A typo (prefer_language) must not silently fall back to the
+    # default: the unknown key is named in a warning and ignored.
+    toml_text = current_config_text(tmp_path, monkeypatch, prefer_language=["VF"])
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        config = config_module.load_config()
+    assert "prefer_language" in caplog.text
+    assert config.prefer_languages == ["VOSTFR"]
+    assert system_file.read_bytes() == toml_text.encode("utf-8")

@@ -33,6 +33,7 @@ classifiers = [
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28.1",
+    "idna>=3.10",
     "platformdirs>=4.13.5",
     "tzdata>=2024.1; sys_platform == \"win32\"",
 ]
@@ -74,3 +75,7 @@ target-version = "py311"
 
 [tool.hatch.build.targets.wheel]
 packages = ["anime_sama_api"]
+
+[tool.coverage.report]
+# 85 leaves margin for the ubuntu/Python 3.13 coverage job.
+fail_under = 85

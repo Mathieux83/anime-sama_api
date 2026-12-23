@@ -204,6 +204,26 @@ async def test_language_page_403_raises_site_request_error():
 
 
 @pytest.mark.asyncio
+async def test_language_page_410_is_skipped_like_404():
+    # 410 Gone = language definitively absent, like 404: it must not
+    # kill the season when another language page is usable (403 stays
+    # fatal, see the test above).
+    def handler(request):
+        language = request.url.path.rstrip("/").rsplit("/", 1)[-1]
+        if language == "vostfr":
+            return httpx.Response(200, text=VOSTFR_HTML)
+        if language == "vf":
+            return httpx.Response(410, text="gone")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        episodes = await Season(SEASON_URL, client=client).episodes()
+
+    assert [e.name for e in episodes] == ["Episode 1", "Episode 2"]
+    assert [set(e.languages) for e in episodes] == [{"vostfr"}, {"vostfr"}]
+
+
+@pytest.mark.asyncio
 async def test_language_page_residual_redirect_raises_site_request_error():
     _delays, fake_sleep = make_sleep_recorder()
     handler, _requests, state = make_vostfr_handler(
@@ -373,16 +393,12 @@ async def test_episode_format_error_url_tolerates_missing_trailing_slash():
 
 @pytest.mark.asyncio
 async def test_episodes_without_pages_raise_clear_error():
-    class EmptySeason(Season):
-        async def get_all_pages(self):
-            return []
-
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(404))
     ) as client:
         with pytest.raises(
-            EpisodeDataUnavailableError, match="Could not retrieve episode data"
+            EpisodeDataUnavailableError, match="No page with usable bdd data"
         ):
-            await EmptySeason(
+            await Season(
                 "https://example.test/catalogue/test/saison1/", client=client
             ).episodes()

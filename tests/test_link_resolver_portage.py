@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import cast
 
@@ -54,9 +55,31 @@ class Client:
     def __init__(self, responses):
         self.responses, self.calls = iter(responses), []
 
-    async def get(self, url, **kwargs):
+    def stream(self, method, url, **kwargs):
         self.calls.append((url, kwargs))
-        return next(self.responses)
+        fake = next(self.responses)
+        request = httpx.Request(method, fake.url)
+        if isinstance(fake.payload, Exception):
+            response = httpx.Response(
+                fake.status_code, text="not json", headers=fake.headers, request=request
+            )
+        elif fake.payload is not None:
+            response = httpx.Response(
+                fake.status_code,
+                json=fake.payload,
+                headers=fake.headers,
+                request=request,
+            )
+        else:
+            response = httpx.Response(
+                fake.status_code, text=fake.text, headers=fake.headers, request=request
+            )
+
+        @asynccontextmanager
+        async def context():
+            yield response
+
+        return context()
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
@@ -306,6 +329,29 @@ async def test_resolve_recovers_after_api_500_via_resolver_retry():
 
     assert len(requests) == 2
     assert delays == [1]
+
+
+@pytest.mark.asyncio
+async def test_resolve_definitive_404_is_single_attempt_without_token_in_error():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(404, text="not found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        with pytest.raises(SiteRequestError, match="404") as excinfo:
+            await resolver.resolve("lien:12")
+
+    # The epsJeton travels as ?j=...: it must never reach the message.
+    assert "fresh-token" not in str(excinfo.value)
+    assert "j=" not in str(excinfo.value)
+    assert "/api/lien.php" in str(excinfo.value)
+    # A definitive failure cannot heal: no resolver retry, no sleep.
+    assert len(requests) == 1
+    assert delays == []
 
 
 @pytest.mark.asyncio

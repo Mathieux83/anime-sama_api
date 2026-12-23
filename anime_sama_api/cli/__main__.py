@@ -9,17 +9,16 @@ from httpx import HTTPError
 from rich import get_console
 from rich.logging import RichHandler
 
-from anime_sama_api.cli.downloader import download_episodes
-from anime_sama_api.cli.utils import EmptySelectionError, install_clean_prompts
-from anime_sama_api.link_resolver import LinkError, RateLimitedError
-from anime_sama_api.season import EpisodeDataUnavailableError
-from anime_sama_api.site_http import make_internal_client, package_version
-from anime_sama_api.top_level import AnimeSama, find_site_url
-
+from ..link_resolver import LinkError, RateLimitedError
+from ..season import EpisodeDataUnavailableError
+from ..site_http import make_internal_client, package_version
+from ..top_level import AnimeSama, find_site_url
 from . import config as config_module
 from . import play_menu
 from . import utils as cli_utils
+from .downloader import download_episodes
 from .internal_player import PlayerLaunchError
+from .utils import EmptySelectionError, install_clean_prompts
 
 console = get_console()
 
@@ -105,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
         URLError,
         PlayerLaunchError,
         config_module.ConfigError,
+        OSError,
+        ValueError,
     ) as exc:
         console.print("Error: " + str(exc), style="red", markup=False)
         return 1

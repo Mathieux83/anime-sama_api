@@ -15,11 +15,12 @@ jobs:
   run-tests:
     name: Python ${{ matrix.python-version }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version:
           - "3.11"
           - "3.12"
@@ -43,7 +44,7 @@ jobs:
         run: uv python install
 
       - name: Install the project
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Run tests
         run: uv run pytest tests
@@ -54,6 +55,7 @@ jobs:
   quality:
     name: Quality (ruff, mypy, ty, coverage)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -71,7 +73,7 @@ jobs:
         run: uv python install
 
       - name: Install the project
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Lint (ruff check)
         run: uv run ruff check .
@@ -86,7 +88,45 @@ jobs:
         run: uv run ty check
 
       - name: Run tests with coverage floor
-        run: uv run pytest tests --cov=anime_sama_api --cov-report=term-missing --cov-fail-under=70
+        run: uv run pytest tests --cov=anime_sama_api --cov-report=term-missing
+
+      - name: Minimize uv cache
+        run: uv cache prune --ci
+
+  lowest-direct:
+    name: Lowest direct dependencies (Python 3.11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.13.3"
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python
+        run: uv python install
+
+      # Direct dependencies at their declared floors (transitive ones
+      # stay highest-compatible): proves the pyproject lower bounds
+      # are honest. --no-sync below keeps uv run from re-syncing the
+      # environment back to the locked (highest) versions. --locked
+      # cannot combine with --resolution (uv then ignores the lockfile
+      # and errors), so uv lock --check first asserts the committed
+      # lock still matches pyproject before the lowest-direct sync.
+      - name: Install the project (lowest direct)
+        run: |
+          uv lock --check
+          uv sync --all-extras --dev --resolution lowest-direct
+
+      - name: Run tests
+        run: uv run --no-sync pytest tests
 
       - name: Minimize uv cache
         run: uv cache prune --ci

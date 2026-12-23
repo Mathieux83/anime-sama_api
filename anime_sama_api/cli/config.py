@@ -14,22 +14,29 @@
 # at. The exported ``config`` singleton is lazy (see bottom).
 import json
 import logging
-import os
 import re
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from string import Formatter
 from typing import TYPE_CHECKING, Any
 
 # import platformdirs for config_dir and download_dir
 from platformdirs import user_config_dir, user_downloads_dir
 
-from anime_sama_api.langs import Lang, lang2ids
+from ..langs import Lang, lang2ids
+from ..utils import atomic_write_bytes, decoded_traversal
 
 logger = logging.getLogger(__name__)
 
 CONFIG_VERSION = 1
+
+# Read cap (audit tour 4 point 14): a real config is a few
+# hundred bytes; past 1 MiB the file is unreadable (backed up
+# streamed, reset to default, warning) instead of being read
+# whole into memory.
+_MAX_CONFIG_BYTES = 1024 * 1024
 
 # The only keys written to the user file, with their defaults.
 _USER_DEFAULTS: dict[str, Any] = {
@@ -171,8 +178,11 @@ def _toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    # JSON string escaping is valid TOML basic-string escaping.
-    return json.dumps(value, ensure_ascii=False)
+    # JSON string escaping is valid TOML basic-string escaping,
+    # except DEL (U+007F): JSON leaves it literal, TOML forbids it
+    # unescaped, and a migrated file holding one would read back as
+    # unreadable and get backed up and reset, losing the settings.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007F")
 
 
 def _render_user_config(values: dict[str, Any]) -> str:
@@ -209,20 +219,31 @@ def _render_user_config(values: dict[str, Any]) -> str:
 def _backup_config_file(path: Path) -> Path:
     """Copy ``path`` to a dated ``.bak`` sibling; return the backup."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.name}.bak-{stamp}")
-    counter = 1
-    while backup.exists():
-        backup = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+    counter = 0
+    while True:
+        suffix = f"-{counter}" if counter else ""
+        backup = path.with_name(f"{path.name}.bak-{stamp}{suffix}")
         counter += 1
-    backup.write_bytes(path.read_bytes())
-    return backup
+        # Never write through a symlink: a dangling one reports
+        # exists() False and exclusive creation follows it on Windows.
+        if backup.is_symlink():
+            continue
+        try:
+            # "xb": a same-second backup is never overwritten.
+            # Streamed in chunks: backing up an oversize file
+            # must not read it whole either (point 14).
+            with path.open("rb") as source, backup.open("xb") as handle:
+                while chunk := source.read(64 * 1024):
+                    handle.write(chunk)
+        except FileExistsError:
+            continue
+        return backup
 
 
 def _write_user_config(path: Path, values: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(_render_user_config(values).encode("utf-8"))
-    os.replace(tmp, path)
+    data = _render_user_config(values).encode("utf-8")
+    atomic_write_bytes(path, data)
 
 
 def _validate_user_values(values: dict[str, Any]) -> None:
@@ -262,6 +283,13 @@ def _validate_user_values(values: dict[str, Any]) -> None:
 def _extract_user_values(parsed: dict[str, Any]) -> dict[str, Any]:
     """The six kept keys from a parsed file, defaults for missing."""
     values = _default_user_values()
+    unknown = sorted(set(parsed) - values.keys() - {"config_version"})
+    if unknown:
+        logger.warning(
+            "Unknown config key(s) %s: ignoring them; known keys are %s.",
+            ", ".join(unknown),
+            ", ".join(sorted(values)),
+        )
     for key in values:
         if key in parsed:
             values[key] = parsed[key]
@@ -292,8 +320,16 @@ def _load_user_config() -> dict[str, Any]:
         return values
 
     try:
-        parsed = tomllib.loads(system_file.read_bytes().decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        with system_file.open("rb") as handle:
+            raw = handle.read(_MAX_CONFIG_BYTES + 1)
+        if len(raw) > _MAX_CONFIG_BYTES:
+            raise ValueError(f"larger than {_MAX_CONFIG_BYTES} bytes")
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers UnicodeDecodeError and
+        # tomllib.TOMLDecodeError, plus the oversize raise above.
+        # RecursionError: tomllib recurses on deeply nested arrays;
+        # that is an unreadable file, not a crash through the CLI.
         backup = _backup_config_file(system_file)
         values = _default_user_values()
         _write_user_config(system_file, values)
@@ -348,6 +384,11 @@ def _normalize_languages(raw_languages: Any) -> list[Lang]:
             languages.append(lang)
         else:
             logger.warning("'%s' is not a valid language, ignoring it.", lang)
+    if not languages:
+        raise ConfigError(
+            "Invalid prefer_languages: no valid language in "
+            f"{list(raw_languages)!r}; list at least one known language"
+        )
     return languages
 
 
@@ -389,18 +430,38 @@ def _validate_episode_path(episode_path: str) -> None:
     re-checks the resolved final path, so this is the clear early
     error, not the only barrier.
     """
+    try:
+        fields = list(Formatter().parse(episode_path))
+    except ValueError as exc:
+        raise ConfigError(f"Invalid episode_path {episode_path!r}: {exc}") from exc
+    # Attribute/index access ({series.__class__}, {series[0]}) resolves
+    # against the substituted string in str.format, so a plain field
+    # name is the only accepted form, like conversion/format spec.
+    if any(
+        spec or conversion or (field and ("." in field or "[" in field))
+        for _, field, spec, conversion in fields
+    ):
+        raise ConfigError(
+            f"Invalid episode_path {episode_path!r}: placeholders must be "
+            "plain names, without attribute or index access, conversion "
+            "('!r') or format spec (':...')"
+        )
     segments = re.split(r"[/\\]", episode_path)
     if (
         not any(segment not in ("", ".") for segment in segments)
-        or ".." in segments
+        or any(
+            segment != "." and decoded_traversal(segment) is not None
+            for segment in segments
+        )
         or episode_path.startswith(("/", "\\"))
         or re.match(r"[A-Za-z]:", episode_path)
         or re.match(r"~[^/\\]*(?:[/\\]|$)", episode_path)
     ):
         raise ConfigError(
             f"Invalid episode_path {episode_path!r}: it must be a relative "
-            "path inside download_path, without '..' segments or an "
-            "absolute (rooted, drive, UNC or '~') prefix"
+            "path inside download_path, without '..' or percent-encoded "
+            "traversal segments or an absolute (rooted, drive, UNC or "
+            "'~') prefix"
         )
 
 
@@ -419,6 +480,7 @@ def _build_config() -> Config:
     values = _load_user_config()
 
     episode_path = _normalize_episode_path(values["episode_path"])
+    _validate_episode_path(episode_path)
     # Try the template once with the values the downloader passes, so
     # an unknown placeholder ({ep}) fails at load, not mid-download.
     try:
@@ -434,7 +496,6 @@ def _build_config() -> Config:
             "placeholders are {series}, {season}, {episode} and "
             "{release_year_parentheses}"
         ) from exc
-    _validate_episode_path(episode_path)
 
     return Config(
         prefer_languages=_normalize_languages(values["prefer_languages"]),

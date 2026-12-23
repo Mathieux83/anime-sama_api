@@ -1,11 +1,11 @@
 """Shared test doubles and small utilities.
 
-A sleep recorder, a fake YoutubeDL, a sync runner for coroutines, the
-live-test deselection rule used by tests/conftest.py, and the doubles
-shared by the CLI/play/sync tests: a resolver driven by a
-reference -> URL-or-exception mapping (mirroring the
-``LinkResolver.resolve`` contract, ``isolated()`` included), a player
-process, a recording console, and episode/config builders.
+A sleep recorder, MockTransport client/catalogue/season builders, a
+fake YoutubeDL, a sync runner, the live-test deselection rule used
+by tests/conftest.py, and the doubles shared by the CLI/play/sync
+tests: a resolver driven by a reference -> URL-or-exception mapping
+(mirroring ``LinkResolver.resolve``, ``isolated()`` included), a
+player process, a recording console, and episode/config builders.
 """
 
 import asyncio
@@ -16,12 +16,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Self, TypeVar, cast
 
+import httpx
 from yt_dlp.utils import DownloadError
 
+from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.cli.config import PlayersConfig
 from anime_sama_api.episode import DeferredPlayers, Episode, Languages
 from anime_sama_api.langs import Lang, LangId
 from anime_sama_api.link_resolver import LinkResolver
+from anime_sama_api.season import Season, SeasonLangPage
 
 FAKE_PAYLOAD = b"fake-video-bytes"
 
@@ -222,7 +225,12 @@ def make_fake_youtube_dl(
             for url in self.urls:
                 if url in failing:
                     raise DownloadError(f"Unsupported URL: {url}")
-            target = Path(self.params["outtmpl"].replace("%(ext)s", "mp4"))
+            # Like real yt-dlp: %(ext)s becomes the container and
+            # %% unescapes to a literal %.
+            target = Path(
+                self.params["outtmpl"].removesuffix(".%(ext)s").replace("%%", "%")
+                + ".mp4"
+            )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
             for hook in self.params.get("progress_hooks", []):
@@ -236,3 +244,47 @@ def make_fake_youtube_dl(
             return 0
 
     return FakeYoutubeDL
+
+
+def recording_client(handler):
+    """MockTransport client recording every requested URL, in order."""
+    requested: list[str] = []
+
+    def recording(request):
+        requested.append(str(request.url))
+        return handler(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
+    return client, requested
+
+
+def _catalogue(page: str) -> tuple[Catalogue, httpx.AsyncClient]:
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=page))
+    client = httpx.AsyncClient(transport=transport)
+    catalogue = Catalogue("https://example.test/catalogue/one/", client=client)
+    return catalogue, client
+
+
+async def _seasons(page: str):
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, text=page))
+    async with httpx.AsyncClient(transport=transport) as client:
+        catalogue = Catalogue(
+            "https://example.test/catalogue/alpha/", name="Alpha", client=client
+        )
+        return await catalogue.seasons()
+
+
+async def _names(html: str):
+    transport = httpx.MockTransport(lambda r: httpx.Response(404))
+    async with httpx.AsyncClient(transport=transport) as client:
+        season = Season(
+            "https://example.test/catalogue/alpha/saison1/",
+            name="saison1",
+            series_name="Alpha",
+            client=client,
+        )
+        return season._get_episodes_names(
+            SeasonLangPage(lang_id="vostfr", html=html),
+            number_of_episodes=2,
+            number_of_episodes_max=2,
+        )

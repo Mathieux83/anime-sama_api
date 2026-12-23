@@ -119,11 +119,15 @@ ANSI_ESCAPE = re.compile("\\x1b\\[[0-?]*[ -/]*[@-~]")
 
 def enable_terminal_colors() -> bool:
     """Enable ANSI sequences on Windows when possible."""
-    if not sys.stdout.isatty():
+    stdout = getattr(sys, "stdout", None)
+    if stdout is None or not stdout.isatty():
         return False
     if sys.platform != "win32":
         return True
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except OSError:
+        return False
     kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
     kernel32.GetStdHandle.restype = wintypes.HANDLE
     kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]

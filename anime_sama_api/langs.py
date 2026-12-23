@@ -4,7 +4,7 @@ from typing import Literal
 Lang = Literal["VASTFR", "VCN", "VF", "VJSTFR", "VKR", "VQC", "VOSTFR"]
 # Language IDs used in Anime-Sama URLs and page paths (e.g. "vostfr").
 LangId = Literal["va", "vcn", "vf", "vf1", "vf2", "vj", "vkr", "vqc", "vostfr"]
-FlagId = Literal["cn", "qc", "en", "pal", "kr", "fr", "jp"]
+FlagId = Literal["cn", "qc", "en", "kr", "fr", "jp"]
 
 # Each display language mapped to the site language IDs that serve it.
 lang2ids: dict[Lang, list[LangId]] = {
