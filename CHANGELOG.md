@@ -122,6 +122,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `ban_players` entries are now normalized (stripped and
+  lowercased) on the async streaming path too (tour 4 vague 2
+  point 6): `aconsume_player()` without `prefer_players`
+  compared the raw entries against the lowercased URL hostname,
+  so a ban like ` B.TEST ` was silently ignored there while
+  the sync path and the async path with `prefer_players`
+  honored it. Bans are normalized once in
+  `iter_resolved_players`, matching `_sort_and_filter`.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
