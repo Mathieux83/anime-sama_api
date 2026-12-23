@@ -108,6 +108,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Episode/player counts in a season page are capped (tour 3
+  vague 2 point 8): `parse_page` refuses more than 10 000 distinct
+  episodes or more than 64 player references per episode with a
+  clear `LinkError`, counted on the masked view before the array
+  list is built where possible, instead of extrapolating a trapped
+  page inside the body cap to hundreds of MB of rows and a
+  quadratic season merge. Exactly at each cap stays accepted.
+  Assumed contract: the episode cap counts distinct `epsN` keys,
+  so redeclaring an existing episode at the cap keeps the
+  last-wins behaviour.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of
