@@ -15,6 +15,7 @@ jobs:
   run-tests:
     name: Python ${{ matrix.python-version }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false
@@ -43,7 +44,7 @@ jobs:
         run: uv python install
 
       - name: Install the project
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Run tests
         run: uv run pytest tests
@@ -54,6 +55,7 @@ jobs:
   quality:
     name: Quality (ruff, mypy, ty, coverage)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -71,7 +73,7 @@ jobs:
         run: uv python install
 
       - name: Install the project
-        run: uv sync --all-extras --dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Lint (ruff check)
         run: uv run ruff check .
@@ -94,6 +96,7 @@ jobs:
   lowest-direct:
     name: Lowest direct dependencies (Python 3.11)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -113,9 +116,14 @@ jobs:
       # Direct dependencies at their declared floors (transitive ones
       # stay highest-compatible): proves the pyproject lower bounds
       # are honest. --no-sync below keeps uv run from re-syncing the
-      # environment back to the locked (highest) versions.
+      # environment back to the locked (highest) versions. --locked
+      # cannot combine with --resolution (uv then ignores the lockfile
+      # and errors), so uv lock --check first asserts the committed
+      # lock still matches pyproject before the lowest-direct sync.
       - name: Install the project (lowest direct)
-        run: uv sync --all-extras --dev --resolution lowest-direct
+        run: |
+          uv lock --check
+          uv sync --all-extras --dev --resolution lowest-direct
 
       - name: Run tests
         run: uv run --no-sync pytest tests

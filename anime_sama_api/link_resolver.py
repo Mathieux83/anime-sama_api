@@ -21,6 +21,21 @@ from .site_http import (
 )
 from .utils import parse_http_url
 
+# Real lien IDs are short numbers; the bound (ASCII digits only)
+# keeps a hostile page from pushing a giant identifier into the API
+# URL. Server fields copied into error messages (erreur, Retry-After)
+# are truncated for the same reason: logs stay readable.
+_MAX_LIEN_IDENTIFIER_DIGITS = 20
+_MAX_COPIED_FIELD_CHARS = 200
+
+
+def _bounded_field(value: object) -> str:
+    """Return *value* as text, truncated to the copied-field cap."""
+    text = str(value)
+    if len(text) <= _MAX_COPIED_FIELD_CHARS:
+        return text
+    return text[:_MAX_COPIED_FIELD_CHARS] + "… [truncated]"
+
 
 class LinkError(RuntimeError):
     pass
@@ -69,6 +84,174 @@ class PageData:
     final_order: bool
 
 
+_REGEX_KEYWORDS = {
+    "await",
+    "case",
+    "delete",
+    "do",
+    "else",
+    "instanceof",
+    "in",
+    "new",
+    "return",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+}
+
+
+def _js_views(source: str) -> tuple[str, str]:
+    """Return (comment-free, masked) views of JS *source*, same length.
+
+    A small tokenizer walks code, strings, template literals, regex
+    literals and comments. Comments are blanked in both views
+    (newlines kept, so ASI breaks and offsets survive); string,
+    template and regex contents are blanked in the masked view only,
+    delimiters kept. ``parse_page`` locates declarations on the masked
+    view -- a fake ``var epsN``/``epsJeton`` inside a string, comment
+    or regex is invisible there -- and reads the values from the
+    comment-free view at the same offsets. An unterminated block
+    comment is invalid JS.
+    """
+    clean = list(source)
+    masked = list(source)
+    size = len(source)
+    i = 0
+    regex_allowed = True
+    # Stack: "template" inside a template literal, or the brace depth
+    # of a ${...} interpolation (code mode) as an int.
+    stack: list[str | int] = []
+
+    def blank(start: int, end: int, *, both: bool = False) -> None:
+        for j in range(start, end):
+            if source[j] != "\n":
+                masked[j] = " "
+                if both:
+                    clean[j] = " "
+
+    while i < size:
+        char = source[i]
+        if stack and stack[-1] == "template":
+            if char == "\\":
+                blank(i, min(i + 2, size))
+                i += 2
+            elif char == "`":
+                stack.pop()
+                regex_allowed = False
+                i += 1
+            elif source.startswith("${", i):
+                stack.append(1)
+                regex_allowed = True
+                i += 2
+            else:
+                blank(i, i + 1)
+                i += 1
+            continue
+        if char.isspace():
+            i += 1
+            continue
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            end = size if end == -1 else end
+            blank(i, end, both=True)
+            i = end
+            continue
+        if source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            if end == -1:
+                raise LinkError("Unterminated comment in bdd script")
+            blank(i, end + 2, both=True)
+            i = end + 2
+            continue
+        if char in "\"'":
+            j = i + 1
+            while j < size:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] in (char, "\n"):
+                    break
+                j += 1
+            blank(i + 1, min(j, size))
+            i = j + 1 if j < size and source[j] == char else j
+            regex_allowed = False
+            continue
+        if char == "`":
+            stack.append("template")
+            i += 1
+            continue
+        if char == "/":
+            if regex_allowed:
+                j = i + 1
+                class_start = -1
+                closed = False
+                while j < size and source[j] != "\n":
+                    if source[j] == "\\":
+                        j += 2
+                        continue
+                    if source[j] == "[" and class_start == -1:
+                        class_start = j
+                    elif (
+                        source[j] == "]"
+                        and class_start != -1
+                        and j > class_start + 1
+                        and not (
+                            source[class_start + 1] == "^" and j == class_start + 2
+                        )
+                    ):
+                        class_start = -1
+                    elif source[j] == "/" and class_start == -1:
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    blank(i + 1, j)
+                    j += 1
+                    while j < size and source[j].isalpha():
+                        j += 1
+                    i = j
+                    regex_allowed = False
+                    continue
+            i += 2 if source.startswith("/=", i) else 1
+            regex_allowed = True
+            continue
+        if char.isalpha() or char in "_$":
+            j = i + 1
+            while j < size and (source[j].isalnum() or source[j] in "_$"):
+                j += 1
+            regex_allowed = source[i:j] in _REGEX_KEYWORDS
+            i = j
+            continue
+        if char.isdigit() or (char == "." and i + 1 < size and source[i + 1].isdigit()):
+            j = i + 1
+            while j < size and (source[j].isalnum() or source[j] in "._"):
+                j += 1
+            i = j
+            regex_allowed = False
+            continue
+        if source.startswith(("++", "--"), i):
+            i += 2
+            regex_allowed = False
+            continue
+        top = stack[-1] if stack else None
+        if char in "{}" and isinstance(top, int):
+            if char == "{":
+                stack[-1] = top + 1
+            elif top == 1:
+                stack.pop()
+                i += 1
+                continue
+            else:
+                stack[-1] = top - 1
+            i += 1
+            regex_allowed = True
+            continue
+        i += 1
+        regex_allowed = char not in ")]"
+    return "".join(clean), "".join(masked)
+
+
 def _strip_js_comments(source: str) -> str:
     """Blank out ``//`` and ``/* */`` comments, strings left intact.
 
@@ -77,46 +260,16 @@ def _strip_js_comments(source: str) -> str:
     no longer parsed as a declaration, while ``//`` inside a quoted
     URL is preserved. An unterminated block comment is invalid JS.
     """
-    out = list(source)
-    i = 0
-    quote: str | None = None
-    while i < len(source):
-        char = source[i]
-        if quote is not None:
-            if char == "\\":
-                i += 2
-                continue
-            if char == quote:
-                quote = None
-            i += 1
-            continue
-        if char in "\"'`":
-            quote = char
-            i += 1
-            continue
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            end = len(source) if end == -1 else end
-            out[i:end] = " " * (end - i)
-            i = end
-            continue
-        if source.startswith("/*", i):
-            end = source.find("*/", i + 2)
-            if end == -1:
-                raise LinkError("Unterminated comment in bdd script")
-            end += 2
-            out[i:end] = ["\n" if c == "\n" else " " for c in source[i:end]]
-            i = end
-            continue
-        i += 1
-    return "".join(out)
+    return _js_views(source)[0]
 
 
 def parse_page(html: str) -> PageData:
-    source = _strip_js_comments(extract_bdd_script(html))
+    # Locate declarations on the masked view (string/comment/regex
+    # contents blanked); read values from source at the same offsets.
+    source, masked = _js_views(extract_bdd_script(html))
     token_match = re.search(
         r"(?:\b(?:var|let|const)\s+|,\s*)epsJeton\s*=\s*([\"'])(.*?)\1",
-        source,
+        masked,
         re.DOTALL,
     )
     players: dict[int, list[str]] = {}
@@ -124,7 +277,7 @@ def parse_page(html: str) -> PageData:
     # A declarator may also follow a comma: var eps1 = [...], eps2 = [...];
     declaration = re.compile(r"(?:\b(?:var|let|const)\s+|,\s*)eps(\d+)\s*=\s*")
     pos = 0
-    while (match := declaration.search(source, pos)) is not None:
+    while (match := declaration.search(masked, pos)) is not None:
         digits = match[1].lstrip("0")
         if len(digits) > 9:
             raise LinkError("Invalid episode array")
@@ -154,8 +307,12 @@ def parse_page(html: str) -> PageData:
         raise LinkError("epsJeton missing")
     # PageData.token is always a str: pages whose references are all
     # direct URLs legitimately carry no epsJeton.
-    token: str = token_match[2] if token_match is not None else ""
-    final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", source))
+    token: str = (
+        source[token_match.start(2) : token_match.end(2)]
+        if token_match is not None
+        else ""
+    )
+    final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", masked))
     return PageData(token, players, final)
 
 
@@ -269,7 +426,7 @@ class LinkResolver:
             retry_after = response.headers.get("Retry-After")
 
             detail = (
-                f"Retry-After received: {retry_after}."
+                f"Retry-After received: {_bounded_field(retry_after)}."
                 if retry_after
                 else "No Retry-After delay was provided by the server."
             )
@@ -300,7 +457,11 @@ class LinkResolver:
         if not reference.startswith("lien:"):
             return validate_url(reference)
         identifier = reference[5:]
-        if not identifier.isdecimal():
+        if (
+            len(identifier) > _MAX_LIEN_IDENTIFIER_DIGITS
+            or not identifier.isascii()
+            or not identifier.isdecimal()
+        ):
             raise LinkError("Invalid lien ID")
         refreshed = False
         for attempt in range(3):
@@ -325,7 +486,7 @@ class LinkResolver:
                 if error in ("absent", "expire"):
                     raise LinkError("Terminal API error: " + str(error))
                 if attempt == 2:
-                    raise LinkError("API error: " + str(error))
+                    raise LinkError("API error: " + _bounded_field(error))
             except LinkError:
                 raise
             except SiteRequestError as exc:

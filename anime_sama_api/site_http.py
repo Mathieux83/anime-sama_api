@@ -18,6 +18,10 @@ import httpx
 _BACKOFF_DELAYS = (0.5, 1.0, 2.0)
 _RETRYABLE_STATUSES = (408, 429)
 _RETRY_AFTER_MAX_DELAY = 30.0
+# Site pages and API payloads are HTML/JSON far below this; the cap
+# only stops a hostile or broken response (decompression included)
+# from being loaded whole into memory by every fetch in the seam.
+_MAX_RESPONSE_BODY_BYTES = 10 * 1024 * 1024
 
 
 class SiteRequestError(httpx.HTTPError):
@@ -273,6 +277,42 @@ def _error_detail(error: httpx.HTTPError) -> str:
     return detail
 
 
+async def _read_capped(response: httpx.Response, url: str) -> httpx.Response:
+    """Read *response*'s body up to the cap; return a detached response.
+
+    Streaming stops as soon as the decoded body exceeds
+    ``_MAX_RESPONSE_BODY_BYTES``: a :class:`SiteRequestError` naming
+    the cap is raised instead of returning a truncated page callers
+    would parse as if it were whole. The detached response carries
+    status, headers (minus the now-stale length/encoding), request
+    and extensions, so ``text``/``json``/``url`` behave as before.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > _MAX_RESPONSE_BODY_BYTES:
+            error = SiteRequestError(
+                f"Request to {_safe_url(url)} returned a response body "
+                f"larger than {_MAX_RESPONSE_BODY_BYTES} bytes; "
+                "refusing to load it.",
+                request=_request_or_none(response),
+            )
+            error.status_code = response.status_code
+            raise error
+        chunks.append(chunk)
+    headers = httpx.Headers(response.headers)
+    headers.pop("content-length", None)
+    headers.pop("content-encoding", None)
+    return httpx.Response(
+        response.status_code,
+        headers=headers,
+        content=b"".join(chunks),
+        request=_request_or_none(response),
+        extensions=response.extensions,
+    )
+
+
 async def get_with_retries(
     client: httpx.AsyncClient,
     url: str,
@@ -304,6 +344,10 @@ async def get_with_retries(
     retries are exhausted on a 5xx or a transport error. A redirect
     loop and any non-transport ``httpx.HTTPError`` fail immediately,
     without retries: they do not heal between attempts.
+    Bodies are streamed and capped at 10 MiB decoded
+    (``_MAX_RESPONSE_BODY_BYTES``): a larger body raises
+    :class:`SiteRequestError` without retry, and the body of a
+    response that will be retried is never read at all.
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}.")
@@ -315,16 +359,35 @@ async def get_with_retries(
         httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects
     )
     last_error: httpx.TransportError | None = None
-    last_response: httpx.Response | None = None
+    last_status: int | None = None
+    last_request: httpx.Request | None = None
     for attempt in range(attempts):
+        delay: float | None = None
         try:
-            response = await client.get(
+            async with client.stream(
+                "GET",
                 url,
                 params=params,
                 headers=headers,
                 timeout=effective_timeout,
                 follow_redirects=effective_follow_redirects,
-            )
+            ) as response:
+                if response.status_code in _RETRYABLE_STATUSES and (
+                    attempt < attempts - 1
+                ):
+                    delay = _retry_delay(
+                        response, attempt, now() if now is not None else None
+                    )
+                elif response.status_code < 500:
+                    return await _read_capped(response, url)
+                else:
+                    last_status = response.status_code
+                    last_request = _request_or_none(response)
+                    last_error = None
+                    if attempt < attempts - 1:
+                        delay = _backoff_delay(attempt)
+        except SiteRequestError:
+            raise
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)
             last_url = (
@@ -338,34 +401,22 @@ async def get_with_retries(
             ) from exc
         except httpx.TransportError as exc:
             last_error = exc
-            last_response = None
+            last_status = None
             if attempt < attempts - 1:
-                await sleep(_backoff_delay(attempt))
+                delay = _backoff_delay(attempt)
         except httpx.HTTPError as exc:
             raise SiteRequestError(
                 f"Request to {_safe_url(url)} failed ({_error_detail(exc)}); "
                 "please try again later.",
                 request=_request_or_none(exc),
             ) from exc
-        else:
-            if response.status_code in _RETRYABLE_STATUSES:
-                if attempt == attempts - 1:
-                    return response
-                await sleep(
-                    _retry_delay(response, attempt, now() if now is not None else None)
-                )
-            elif response.status_code < 500:
-                return response
-            else:
-                last_response = response
-                last_error = None
-                if attempt < attempts - 1:
-                    await sleep(_backoff_delay(attempt))
-    if last_response is not None:
+        if delay is not None:
+            await sleep(delay)
+    if last_status is not None:
         raise SiteRequestError(
-            f"Request to {_safe_url(url)} failed with status {last_response.status_code} "
+            f"Request to {_safe_url(url)} failed with status {last_status} "
             f"after {attempts} attempts; please try again later.",
-            request=_request_or_none(last_response),
+            request=last_request,
         )
     raise SiteRequestError(
         f"Request to {_safe_url(url)} failed after {attempts} attempts "

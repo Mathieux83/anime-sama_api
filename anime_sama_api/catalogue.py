@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Literal, get_args
 
 from httpx import AsyncClient
@@ -31,6 +31,15 @@ State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
 logger = logging.getLogger(__name__)
 
 
+def _raise_for_unknown_languages(languages: Iterable[str]) -> None:
+    unknown = sorted(set(languages) - set(get_args(Lang)))
+    if unknown:
+        raise ValueError(
+            f"Unknown catalogue language(s) {unknown!r}: "
+            f"expected one of {sorted(get_args(Lang))}."
+        )
+
+
 class Catalogue(OwnedClientMixin):
     """One Anime-Sama catalogue entry (a series, film, or scan).
 
@@ -43,7 +52,11 @@ class Catalogue(OwnedClientMixin):
     remembered. Failures raise ``SiteRequestError``. Construction
     raises ``ValueError`` when *url* is not an absolute http(s)
     page URL with a host and a non-empty path, without userinfo,
-    whitespace, dot segments, query or fragment.
+    whitespace, dot segments, query or fragment, or when
+    *languages* contains a value that is not a ``Lang``. The
+    collection arguments are copied, so later mutation of the
+    caller's lists/sets does not change the catalogue (and the
+    reverse).
     """
 
     def __init__(
@@ -59,14 +72,12 @@ class Catalogue(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        if alternative_names is None:
-            alternative_names = []
-        if genres is None:
-            genres = []
-        if types is None:
-            types = set()
-        if languages is None:
-            languages = set()
+        # Defensive copies: never alias the caller's collections.
+        alternative_names = list(alternative_names or [])
+        genres = list(genres or [])
+        types = set(types or ())
+        languages = set(languages or ())
+        _raise_for_unknown_languages(languages)
 
         self.url, self.site_url, segments = _validated_page_url(url, "Catalogue")
         self._init_client(client)
@@ -282,6 +293,9 @@ class Catalogue(OwnedClientMixin):
     @property
     def fancy_name(self) -> str:
         """Name with alternative names and flags, plain text (no markup)."""
+        # ``languages`` stays a public mutable set: an unknown value
+        # added after construction is a clear error, not a KeyError.
+        _raise_for_unknown_languages(self.languages)
         names = [""] + list(self.alternative_names) if self.alternative_names else []
         return f"{self.name}{' - '.join(names)} {' '.join(flags[lang] for lang in self.languages if lang != 'VOSTFR')}".rstrip()
 

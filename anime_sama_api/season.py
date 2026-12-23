@@ -164,12 +164,13 @@ class Season(OwnedClientMixin):
             remove_some_js_comments(mapping["vostfr"].html),
             re.DOTALL | re.IGNORECASE,
         )
-        if matches and matches[0] in flagid2lang:
-            for target in lang2ids[flagid2lang[matches[0]]]:
-                if target not in mapping:
-                    pages.append(replace(mapping["vostfr"], lang_id=target))
-                    rows[target] = rows["vostfr"]
-                    break
+        flag = matches[0].lower() if matches else ""
+        if flag in flagid2lang:
+            targets = lang2ids[flagid2lang[flag]]  # type: ignore[index]
+            if not any(target in mapping for target in targets):
+                target = targets[0]
+                pages.append(replace(mapping["vostfr"], lang_id=target))
+                rows[target] = list(rows["vostfr"])
 
     async def get_all_pages(self, *, refresh: bool = False) -> list[SeasonLangPage]:
         """Fetch every language page that carries usable episode data.
@@ -183,10 +184,11 @@ class Season(OwnedClientMixin):
         ``EpisodeDataUnavailableError`` when no language page is
         usable, ``RateLimitedError`` on a persistent 429, and
         ``SiteRequestError`` on other request failures.
-        Languages answering 410 are skipped like 404s.
+        Languages answering 410 are skipped like 404s. The returned
+        pages are copies: mutating them does not corrupt the cache.
         """
         pages, _rows = await self._load_pages(refresh=refresh)
-        return list(pages)
+        return [replace(page) for page in pages]
 
     async def _load_pages(self, *, refresh: bool) -> _LoadedPages:
         async with self._load_lock:
@@ -551,11 +553,15 @@ class Season(OwnedClientMixin):
         """Return the season's episodes, merged across languages.
 
         Language pages are cached (see ``get_all_pages``); pass
-        ``refresh=True`` to explicitly invalidate and refetch.
+        ``refresh=True`` to explicitly invalidate and refetch. A
+        language whose episode names cannot be parsed is skipped
+        with a warning while another language contributes episodes.
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``
-        / ``SiteRequestError`` from page fetches.
+        / ``SiteRequestError`` from page fetches. Each call returns
+        fresh episodes with copied player lists: mutating them does
+        not corrupt the cached rows for the next call.
         """
         pages, rows = await self._load_pages(refresh=refresh)
         players_list = [rows[page.lang_id] for page in pages]
@@ -566,12 +572,41 @@ class Season(OwnedClientMixin):
         number_of_episodes_max = max(
             len(episodes_page) for episodes_page in players_list
         )
-        episodes_names = [
-            self._get_episodes_names(page, len(episodes_page), number_of_episodes_max)
-            for page, episodes_page in zip(pages, players_list)
-        ]
+        # A language whose episode names are unreadable (missing or
+        # malformed resetListe block) is isolated like a page without
+        # bdd data: skipped with a warning while another language can
+        # contribute episodes; its error only propagates when none can.
+        usable: list[tuple[SeasonLangPage, list[str], list[DeferredPlayers]]] = []
+        failures: list[tuple[SeasonLangPage, EpisodeDataUnavailableError]] = []
+        for page, episodes_page in zip(pages, players_list):
+            try:
+                names = self._get_episodes_names(
+                    page, len(episodes_page), number_of_episodes_max
+                )
+            except EpisodeDataUnavailableError as exc:
+                failures.append((page, exc))
+            else:
+                usable.append((page, names, episodes_page))
+        if failures:
+            if not any(names and players for _, names, players in usable):
+                raise failures[0][1]
+            for page, failure in failures:
+                page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+                logger.warning("Language page skipped (%s): %s", page_url, failure)
+            # The dropped language must not pad the kept names either:
+            # re-parse them against the survivors' widest player list.
+            survivors_max = max(len(players) for _, _, players in usable)
+            if survivors_max != number_of_episodes_max:
+                usable = [
+                    (
+                        page,
+                        self._get_episodes_names(page, len(players), survivors_max),
+                        players,
+                    )
+                    for page, _names, players in usable
+                ]
         episodes: list[tuple[str, Languages]] = reduce(
-            self._extend_episodes, zip(pages, episodes_names, players_list), []
+            self._extend_episodes, usable, []
         )
         return [
             Episode(languages, self.series_name, self.name, name, index)
