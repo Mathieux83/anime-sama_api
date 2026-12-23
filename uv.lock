@@ -13,6 +13,7 @@ version = "0.4.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
+    { name = "idna" },
     { name = "platformdirs" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
@@ -38,6 +39,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "idna", specifier = ">=3.10" },
     { name = "platformdirs", specifier = ">=4.13.5" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=15.0.0" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },

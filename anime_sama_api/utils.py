@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, get_args
 from urllib.parse import SplitResult, unquote, urlsplit
 
+import idna
+
 
 def clean_html(value: str) -> str:
     """Strip tags and entities from an HTML fragment, collapsing space.
@@ -167,17 +169,21 @@ def canonical_host(hostname: str | None) -> str | None:
     The one host spelling every origin/host comparison and the
     public-URL validation share: lowercased, a single trailing DNS
     root dot dropped (``example.test.`` is ``example.test``; two
-    dots are an empty label and invalid), Unicode labels
-    IDNA-encoded with the stdlib codec (as ``host_key`` already
-    did, so ``münchen.de`` is ``xn--mnchen-3ya.de``) and then held
-    to LDH labels (no ``_``, no leading/trailing hyphen, no empty
-    label, percent-encoding never decoded). An IP-like host (last
-    label numeric or ``0x``-hex) is accepted only as a canonical
-    dotted-quad IPv4: alternative forms (``127.1``,
-    ``2130706433``, ``0x7f000001``, ``0177.0.0.1``) are rejected,
-    never rewritten. A bracketed IPv6 host (``hostname`` strips
-    the brackets) canonicalises compressed via ``ipaddress``;
-    zone IDs are not public hosts and are rejected.
+    dots are an empty label and invalid), Unicode labels processed
+    with UTS46 non-transitional mapping via the ``idna`` package
+    (the one httpx itself uses, so ``ß.de`` is ``xn--zca.de`` --
+    never ``ss.de`` -- ``ﬁ.de`` is ``fi.de`` and ``münchen.de`` is
+    ``xn--mnchen-3ya.de``; an A-label is accepted only as the
+    canonical UTS46 encoding of its U-label) and then held to LDH
+    labels (no ``_``, no leading/trailing hyphen, no empty label,
+    percent-encoding never decoded). An IP-like host (last label
+    numeric or ``0x``-hex, checked on the encoded form so UTS46
+    mapping cannot disguise one) is accepted only as a canonical
+    dotted-quad IPv4: alternative forms (``127.1``, ``2130706433``,
+    ``0x7f000001``, ``0177.0.0.1``) are rejected, never rewritten.
+    A bracketed IPv6 host (``hostname`` strips the brackets)
+    canonicalises compressed via ``ipaddress``; zone IDs are not
+    public hosts and are rejected.
     """
     if not hostname:
         return None
@@ -189,29 +195,13 @@ def canonical_host(hostname: str | None) -> str | None:
             return str(ipaddress.IPv6Address(host))
         except ValueError:
             return None
-    host = host.removesuffix(".")
+    # One trailing root dot, ASCII or a UTS46 label separator.
+    if host[-1] in ".\u3002\uff0e\uff61":
+        host = host[:-1]
     if not host or "%" in host:
         return None
-    labels = host.split(".")
-    if any(not label for label in labels):
-        return None
-    last = labels[-1]
-    if last.isascii() and (
-        last.isdigit()
-        or (last.startswith("0x") and all(c in "0123456789abcdef" for c in last[2:]))
-    ):
-        if len(labels) != 4 or any(
-            not label.isascii()
-            or not label.isdigit()
-            or (len(label) > 1 and label[0] == "0")
-            or len(label) > 3
-            or int(label) > 255
-            for label in labels
-        ):
-            return None
-        return host
     try:
-        ascii_host = host.encode("idna").decode("ascii")
+        ascii_host = idna.encode(host, uts46=True).decode("ascii")
     except UnicodeError:
         return None
     labels = ascii_host.split(".")
@@ -219,14 +209,21 @@ def canonical_host(hostname: str | None) -> str | None:
         _HOST_LABEL_RE.fullmatch(label) is None for label in labels
     ):
         return None
-    for label in labels:
-        if label.startswith("xn--"):
-            try:
-                round_trip = label.encode("ascii").decode("idna")
-                if round_trip.encode("idna").decode("ascii") != label:
-                    return None
-            except UnicodeError:
-                return None
+    last = labels[-1]
+    ip_like = last.isdigit() or (
+        last.startswith("0x") and all(c in "0123456789abcdef" for c in last[2:])
+    )
+    if ip_like and (
+        len(labels) != 4
+        or any(
+            not label.isdigit()
+            or len(label) > 3
+            or (len(label) > 1 and label[0] == "0")
+            or int(label) > 255
+            for label in labels
+        )
+    ):
+        return None
     return ascii_host
 
 
