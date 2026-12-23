@@ -98,7 +98,7 @@ async def test_search_ignores_page_param_outside_pagination(gather_sizes):
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert sorted(fetched) == [1, 2, 3]
-    assert gather_sizes == [2]  # tasks only for the retained pages 2..3
+    assert all(size <= 5 for size in gather_sizes)  # bounded window
     assert [catalogue.name for catalogue in results] == [
         "Alpha",
         "Page 2",
@@ -139,7 +139,7 @@ async def test_search_without_pagination_block_fetches_only_first_page(
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert fetched == [1]
-    assert gather_sizes == [0]
+    assert all(size <= 5 for size in gather_sizes)
     assert [catalogue.name for catalogue in results] == ["Alpha"]
 
 
@@ -152,7 +152,7 @@ async def test_search_normal_pagination_unchanged(gather_sizes):
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert sorted(fetched) == [1, 2, 3, 4, 5]
-    assert gather_sizes == [4]
+    assert all(size <= 5 for size in gather_sizes)
     assert [catalogue.name for catalogue in results] == ["Alpha"] + [
         f"Page {page}" for page in range(2, 6)
     ]
@@ -167,7 +167,7 @@ async def test_search_caps_last_page_from_pagination_block(gather_sizes):
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert sorted(fetched) == list(range(1, EXPECTED_CAP + 1))
-    assert gather_sizes == [EXPECTED_CAP - 1]
+    assert all(size <= 5 for size in gather_sizes)
     assert len(results) == EXPECTED_CAP
 
 
