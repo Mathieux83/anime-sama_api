@@ -1,4 +1,9 @@
-"""Inline episode references and Anime-Sama link API. No JavaScript execution."""
+"""Resolve Anime-Sama ``lien:`` references through the link API.
+
+JS/HTML extraction lives in ``js_views`` and page parsing in
+``page_data``; their public names stay importable from here.
+No JavaScript execution.
+"""
 
 from __future__ import annotations
 
@@ -10,14 +15,11 @@ from urllib.parse import urljoin
 
 import httpx
 
-# JS/HTML extraction lives in js_views and page parsing in
-# page_data (refactor steps 2-3); the public names below stay
-# importable from link_resolver unchanged. LinkError is defined
-# in js_views (the extraction raises it) and re-exported here
-# as the same class object. Private helpers are not re-exported:
-# underscore names belong to their own module (js_views /
-# page_data), except _js_views, which white-box tests import
-# from link_resolver.
+# LinkError is defined in js_views (the extraction raises it)
+# and re-exported here as the same class object. Private
+# helpers are not re-exported: underscore names belong to
+# their own module, except _js_views, which white-box tests
+# import from link_resolver.
 from . import js_views as _js_views_module
 from .js_views import LinkError
 from .page_data import PageData, parse_page
@@ -57,7 +59,7 @@ def bounded_field(value: object) -> str:
 
 
 class RateLimitedError(LinkError):
-    pass
+    """Raised when the link API answers 429 (rate limited)."""
 
 
 def validate_url(value: object) -> str:
@@ -96,6 +98,14 @@ def _clean_page_url(url: object) -> str:
 
 
 class LinkResolver:
+    """Resolve ``lien:`` references for one season page.
+
+    Loads the page once (token and declared players), then
+    answers each reference through the link API with caching,
+    single-flight deduplication and one token refresh when
+    the API reports the token expired.
+    """
+
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -142,6 +152,12 @@ class LinkResolver:
         return clone
 
     async def load(self) -> str:
+        """Fetch and parse the season page; return its HTML.
+
+        The cleaned final URL is adopted on success. On
+        failure nothing is committed: page_url, data and
+        cache keep describing the previous page.
+        """
         # Hop-by-hop redirects: an https->http downgrade to a host
         # already reached over https is refused before any cleartext
         # request (see get_without_downgrade), so the lien.php token
@@ -236,6 +252,13 @@ class LinkResolver:
         return payload
 
     async def resolve(self, reference: str) -> str:
+        """Return the player URL for *reference*.
+
+        An empty reference stays empty and a direct URL is
+        only validated; a ``lien:<id>`` reference goes
+        through the link API (cached, single-flight, one
+        token refresh on expire).
+        """
         if not reference:
             return ""
         if not reference.startswith("lien:"):
