@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import cast, get_args
 
+from .js_views import LinkError, extract_bdd_script, js_views, page_js_views
 from .langs import LangId
 from .site_http import host_key
 
@@ -245,19 +246,6 @@ def _host_infos(source: str, masked: str) -> dict[str, tuple[str | None, bool]]:
 
 
 def parse_page(html: str) -> PageData:
-    # Transitional (refactor step 2): the JS-view helpers and
-    # LinkError still live in link_resolver until step 3 extracts
-    # them, and link_resolver re-exports this module, so a
-    # top-level import would be circular (and entry-point
-    # fragile). Importing at call time also keeps
-    # link_resolver.<helper> monkeypatching effective.
-    from .link_resolver import (
-        LinkError,
-        extract_bdd_script,
-        js_views,
-        page_js_views,
-    )
-
     # Locate declarations on the masked view (string/comment/regex
     # contents blanked); read values from source at the same offsets.
     source, masked = js_views(extract_bdd_script(html))
