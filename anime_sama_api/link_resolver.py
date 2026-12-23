@@ -351,11 +351,67 @@ def _js_views(
 # ``<script\b[^>]*>(.*?)(?:</script\s*>|\Z)`` rescans ``[^>]*`` to
 # end of file for every unterminated ``<script `` opening -- O(n^2)
 # on a trapped page. The scanner in ``_page_js_views`` finds the
-# same spans with disjoint searches: opening candidate, first ``>``
-# (none left means no later opening can match either), then first
-# closing tag or end of file.
+# same spans with disjoint searches: opening candidate, quote-aware
+# opening-tag end (a ``>`` inside a quoted attribute value is
+# attribute text, not the tag end -- tour 4 vague 2 point 10; no
+# tag end left means no later opening can match either), then
+# first closing tag or end of file.
 _SCRIPT_OPEN_RE = re.compile(r"<script\b", re.IGNORECASE)
 _SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
+_TAG_SPACE_RE = re.compile(r"[ \t\n\f\r]*")
+_ATTR_NAME_RE = re.compile(r"[^\s/>=]+")
+_UNQUOTED_VALUE_RE = re.compile(r"[^\s>]+")
+
+
+def _skip_tag_space(html: str, pos: int) -> int:
+    match = _TAG_SPACE_RE.match(html, pos)
+    return match.end() if match is not None else pos
+
+
+def _script_tag_end(html: str, pos: int) -> int:
+    """Index of the ``>`` ending an opening script tag, or -1.
+
+    *pos* is just past ``<script``. Attributes are walked one by
+    one so only a quote starting an attribute value (right after
+    ``=``, spaces allowed) opens a quoted span: a ``>`` inside it
+    -- or a whole fake ``panneauAnime``/``resetListe`` call --
+    stays attribute text, while an apostrophe in an unquoted value
+    (``data-x=don't``) opens nothing. Every step consumes input,
+    so the scan stays linear; EOF or an unterminated quoted value
+    means the tag never ends.
+    """
+    size = len(html)
+    while pos < size:
+        pos = _skip_tag_space(html, pos)
+        if pos >= size:
+            break
+        char = html[pos]
+        if char == ">":
+            return pos
+        if char == "/":
+            pos += 1
+            continue
+        name = _ATTR_NAME_RE.match(html, pos)
+        if name is None:  # a stray "=": consume it, keep moving
+            pos += 1
+            continue
+        pos = _skip_tag_space(html, name.end())
+        if pos >= size or html[pos] != "=":
+            continue
+        pos = _skip_tag_space(html, pos + 1)
+        if pos >= size:
+            break
+        char = html[pos]
+        if char in "\"'":
+            end = html.find(char, pos + 1)
+            if end == -1:
+                return -1
+            pos = end + 1
+        elif char != ">":
+            value = _UNQUOTED_VALUE_RE.match(html, pos)
+            pos = value.end() if value is not None else pos + 1
+        # char == ">": the loop top returns it.
+    return -1
 
 
 def _page_js_views(html: str) -> tuple[str, str]:
@@ -376,7 +432,7 @@ def _page_js_views(html: str) -> tuple[str, str]:
     pos = 0
     gap_start = 0
     while (opening := _SCRIPT_OPEN_RE.search(html, pos)) is not None:
-        tag_end = html.find(">", opening.end())
+        tag_end = _script_tag_end(html, opening.end())
         if tag_end == -1:
             break
         start = tag_end + 1

@@ -144,6 +144,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unmatched names took ~2.25 s despite the 10 000-name cap. It now
   indexes the remaining positions per name, preserving order and
   duplicate consumption exactly.
+- Fake markers in quoted `<script>` attributes no longer create
+  phantom seasons or episode names (tour 4 vague 2 point 10): the
+  whole-page script scanner ended the opening tag at the first
+  `>`, even inside a quoted attribute value, so
+  `data-x='>panneauAnime("Fake", ...)'` was read as JavaScript and
+  the real markers after the tag were swallowed by the dangling
+  quote. The opening-tag scan is now quote-aware for single- and
+  double-quoted attribute values (an apostrophe in an unquoted
+  value opens nothing), preserving real `panneauAnime` /
+  `resetListe` markers.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
