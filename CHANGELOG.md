@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `EpisodeRelease`, `LinkError` and `RateLimitedError` are now
+  exported from the package root (`from anime_sama_api import ...`),
+  like the other public names: `new_episodes()` returns the first
+  and player resolution raises the other two (tour 2 vague 3
+  point 17).
+- `Episode.aconsume_player()` now accepts `prefer_players=[...]`,
+  at parity with the synchronous `consume_player()`: preferred
+  hostnames rank first within each language. It is keyword-only so
+  the existing positional `ban_players` argument keeps its meaning
+  (tour 2 vague 3 point 17).
+
 ### Changed
 
 - The user `config.toml` is now minimal (audit point 11): only

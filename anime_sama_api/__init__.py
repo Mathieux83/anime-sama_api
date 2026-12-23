@@ -4,9 +4,10 @@ from typing import NoReturn, cast
 from .catalogue import Catalogue
 from .episode import Episode, Languages, Players
 from .langs import Lang, LangId, flags, id2lang, lang2ids
+from .link_resolver import LinkError, RateLimitedError
 from .season import EpisodeDataUnavailableError, Season
 from .site_http import SiteRequestError
-from .top_level import AnimeSama, find_site_url
+from .top_level import AnimeSama, EpisodeRelease, find_site_url
 
 
 class CliExtraMissingError(ImportError):
@@ -58,10 +59,13 @@ __all__ = [
     "CliExtraMissingError",
     "Episode",
     "EpisodeDataUnavailableError",
+    "EpisodeRelease",
     "Lang",
     "LangId",
     "Languages",
+    "LinkError",
     "Players",
+    "RateLimitedError",
     "Season",
     "SiteRequestError",
     "download",
