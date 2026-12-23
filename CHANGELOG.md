@@ -122,6 +122,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancelling playback (Ctrl+C) no longer orphans the external
+  player (tour 4 vague 2 point 11): the player is terminated,
+  killed after a 5 s grace delay if it ignores termination, and
+  waited for before the cancellation propagates; a second Ctrl+C
+  during cleanup does not abandon it.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
