@@ -108,6 +108,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Transport error details no longer leak URL userinfo (tour 3
+  vague 2 point 9): the detail now goes through the full URL
+  redaction (userinfo, query and fragment stripped) instead of
+  a query-only regex that kept `https://user:pass@host/...`
+  passwords. Assumed contract: path segments stay visible, so
+  a token carried in a signed URL path is not hidden — it
+  cannot be told apart from the diagnostic player path that
+  error messages exist to show.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of

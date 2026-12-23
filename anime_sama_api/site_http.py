@@ -153,8 +153,11 @@ def _safe_url(url: object) -> str:
     """URL safe for error messages and logs.
 
     Userinfo, query and fragment are stripped: each may carry a
-    secret (password, lien.php?j= token). The netloc is rebuilt
-    from hostname/port only, via urlunsplit. A URL that cannot
+    secret (password, lien.php?j= token). Path segments are
+    kept, so a token carried in a signed URL path stays visible:
+    it cannot be told apart from the diagnostic player path.
+    The netloc is rebuilt from hostname/port only, via
+    urlunsplit. A URL that cannot
     be parsed at all (malformed IPv6 Location, bad port) becomes
     a placeholder instead of raising while reporting an error.
     """
@@ -180,7 +183,8 @@ def _redact_urls(text: str) -> str:
 
     For free-form messages (yt-dlp ``DownloadError.msg``) that embed a
     player URL anywhere in the sentence: userinfo, query and fragment
-    are stripped, the rest of the message is preserved. Trailing
+    are stripped, the rest of the message is preserved; path
+    segments are kept (see ``_safe_url``). Trailing
     sentence punctuation is kept outside the redacted URL.
     """
 
@@ -269,7 +273,7 @@ def _retry_delay(
 
 
 def _error_detail(error: httpx.HTTPError) -> str:
-    detail = re.sub(r"\?[^\s'\"]*", "", str(error)).strip()  # drop any query (token)
+    detail = _redact_urls(str(error)).strip()
     if not detail:
         # Some transport errors stringify to ""; the class name still
         # tells the user what happened (e.g. a ReadTimeout).
