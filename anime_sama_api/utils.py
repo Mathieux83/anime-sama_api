@@ -39,6 +39,36 @@ def is_literal(
 # Compatibility alias: the pre-rename name keeps working.
 is_Literal = is_literal
 
+_MAX_PERCENT_DECODE_ROUNDS = 5
+
+
+def _decoded_traversal(segment: str) -> str | None:
+    """Return the decoded form of *segment* when it is or hides a traversal.
+
+    Percent-escapes are decoded repeatedly, at most
+    ``_MAX_PERCENT_DECODE_ROUNDS`` times: a single decode misses
+    ``%2e%2e%2fetc`` (``../etc``, not equal to ``..``) and double
+    encoding (``%252e%252e%252fetc``). A segment that still changes
+    past the bound fails closed -- its partially decoded form is
+    returned. Otherwise the decoded form is returned when it is
+    ``.``/``..`` or contains a ``/`` or backslash separator (encoded
+    in the raw segment, whose caller split on the raw separators),
+    and ``None`` for a legitimate segment: ``100%25`` decodes to
+    ``100%`` and ``50%2e5`` to ``50.5``, neither of which is refused.
+    """
+    decoded = segment
+    for _ in range(_MAX_PERCENT_DECODE_ROUNDS):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    else:
+        if unquote(decoded) != decoded:
+            return decoded
+    if decoded in (".", "..") or "/" in decoded or "\\" in decoded:
+        return decoded
+    return None
+
 
 def parse_http_url(url: object) -> SplitResult | None:
     """Parse *url* as a public absolute http(s) URL, or return None.
@@ -49,7 +79,8 @@ def parse_http_url(url: object) -> SplitResult | None:
     backslashes, with an http(s) scheme and a host, without userinfo
     (``user@host``, even empty), without a bare (unbracketed) IPv6
     host, with a valid port when present, and without ``.``/``..``
-    path segments (percent-encoded forms included). Callers turn
+    path segments or encoded separators (percent-encoded forms
+    included, however many layers deep). Callers turn
     ``None`` into their documented error (``ValueError`` for
     construction, ``LinkError`` for player URLs) and add their own
     constraints (page path, query/fragment).
@@ -73,7 +104,9 @@ def parse_http_url(url: object) -> SplitResult | None:
         or not host
         or "@" in parts.netloc
         or (not hostport.startswith("[") and hostport.count(":") > 1)
-        or any(unquote(segment) in (".", "..") for segment in parts.path.split("/"))
+        or any(
+            _decoded_traversal(segment) is not None for segment in parts.path.split("/")
+        )
     ):
         return None
     return parts

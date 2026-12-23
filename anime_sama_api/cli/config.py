@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from platformdirs import user_config_dir, user_downloads_dir
 
 from ..langs import Lang, lang2ids
+from ..utils import _decoded_traversal
 
 logger = logging.getLogger(__name__)
 
@@ -421,15 +422,19 @@ def _validate_episode_path(episode_path: str) -> None:
     segments = re.split(r"[/\\]", episode_path)
     if (
         not any(segment not in ("", ".") for segment in segments)
-        or ".." in segments
+        or any(
+            segment != "." and _decoded_traversal(segment) is not None
+            for segment in segments
+        )
         or episode_path.startswith(("/", "\\"))
         or re.match(r"[A-Za-z]:", episode_path)
         or re.match(r"~[^/\\]*(?:[/\\]|$)", episode_path)
     ):
         raise ConfigError(
             f"Invalid episode_path {episode_path!r}: it must be a relative "
-            "path inside download_path, without '..' segments or an "
-            "absolute (rooted, drive, UNC or '~') prefix"
+            "path inside download_path, without '..' or percent-encoded "
+            "traversal segments or an absolute (rooted, drive, UNC or "
+            "'~') prefix"
         )
 
 
