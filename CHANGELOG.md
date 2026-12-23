@@ -130,6 +130,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fake `panneauAnime`/`resetListe` calls in inert or foreign
+  content no longer count as JavaScript (revue 5 point 4):
+  scripts inside `<template>` (nested templates included) or
+  `<noscript>` were read as executable, a self-closing
+  `<svg><script/></svg>` or `<math><script/></math>` swallowed
+  the real script after it, and double-escaped script data
+  (`<!--<script>...</script>` followed by the real call on the
+  next line) lost that call. A non-self-closing SVG script
+  still counts; a MathML script does not.
 - Card origins and public URLs now share one canonical host
   (tour 5 vague 3 point 9): a same-origin card spelled with the
   DNS root dot (`example.test.`) was skipped as cross-origin
