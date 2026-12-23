@@ -41,6 +41,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   resolve-everything behaviour, and a lying declaration can only
   degrade the ranking: resolved URLs still pass the usual
   validation and ban check.
+- `prefer_players`/`ban_players` now also match player names and
+  alias hosts from the page's `lecteursInfos` declaration, in
+  addition to exact hostnames: `prefer_players=["vidmoly"]`
+  ranks ansembed.net first, `ban_players=["VOE"]` drops every VOE
+  alias domain, and naming one alias host (e.g. `voe.sx`) matches
+  the whole name. Name matching is case-insensitive and ignores
+  surrounding/repeated whitespace. Hosts the page marks dead
+  (`mort`) are dropped before any `lien.php` request.
 
 - Season loading no longer probes all nine language ids: one page
   is fetched first (the language named by the season URL,

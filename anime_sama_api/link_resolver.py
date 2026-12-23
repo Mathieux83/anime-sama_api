@@ -118,6 +118,14 @@ class PageData:
     link_meta: dict[str, tuple[str, int | None]] = field(
         default_factory=dict, repr=False, compare=False
     )
+    # Host aliases declared by ``lecteursInfos`` (host -> (name,
+    # dead)), internal only: several hosts share one player name
+    # (ansembed.net is Vidmoly, ~8 domains are VOE) and a dead
+    # host is dropped before resolution. Empty when absent or
+    # unreadable.
+    host_infos: dict[str, tuple[str | None, bool]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 _REGEX_KEYWORDS = {
@@ -1171,6 +1179,41 @@ def _eps_meta(
     return meta
 
 
+# lecteursInfos cap: 42 hosts on the measured DBZ page, alias
+# domains included, so 512 sits far above the real structure.
+_MAX_HOST_INFOS = 512
+_MAX_HOST_NAME_CHARS = 64
+
+
+def _host_infos(source: str, masked: str) -> dict[str, tuple[str | None, bool]]:
+    """Validated ``lecteursInfos`` entries: host -> (name, dead).
+
+    Same bounds as ``_eps_meta``: the comma cap (six per entry at
+    most: nom/pub/hd/mort plus separators) refuses a hostile
+    object before decoding, and more than the entry cap is
+    unreadable metadata. Invalid hosts and non-object entries are
+    ignored; a name is kept only as bounded text, ``mort`` only
+    as the JSON boolean true. ``pub``/``hd`` are not read.
+    """
+    declared = _declared_object(source, masked, "lecteursInfos", 6 * _MAX_HOST_INFOS)
+    if declared is None or len(declared) > _MAX_HOST_INFOS:
+        return {}
+    infos: dict[str, tuple[str | None, bool]] = {}
+    for raw_host, entry in declared.items():
+        host = _valid_declared_host(raw_host)
+        if host is None or not isinstance(entry, dict):
+            continue
+        name = entry.get("nom")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name) > _MAX_HOST_NAME_CHARS
+        ):
+            name = None
+        infos[host] = (name.strip() if name else None, entry.get("mort") is True)
+    return infos
+
+
 def parse_page(html: str) -> PageData:
     # Locate declarations on the masked view (string/comment/regex
     # contents blanked); read values from source at the same offsets.
@@ -1260,6 +1303,7 @@ def parse_page(html: str) -> PageData:
         final,
         _declared_languages(source, masked),
         _eps_meta(source, masked, players),
+        _host_infos(source, masked),
     )
 
 

@@ -233,3 +233,115 @@ def test_sync_consume_orders_before_resolving_and_stays_lazy():
     assert resolver.calls == ["lien:13"]
     assert list(stream) == [URLS["12"]]
     assert resolver.calls == ["lien:13", "lien:12"]
+
+
+INFOS = json.dumps(
+    {
+        "ansembed.net": {"nom": "Vidmoly", "pub": 1, "hd": True},
+        "vidmoly.biz": {"nom": "Vidmoly", "pub": 1, "hd": True},
+        "voe.sx": {"nom": "VOE", "pub": 2, "hd": False},
+        "derricknationtop.com": {"nom": "VOE", "pub": 2, "hd": False},
+        "uqload.vc": {"nom": "Uqload", "pub": 1, "hd": True},
+        "sendvid.com": {"nom": "Sendvid", "pub": 0, "hd": False, "mort": True},
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_prefer_by_host_name_matches_alias_host():
+    # "vidmoly" is the lecteursInfos name of ansembed.net.
+    client, resolved = make_client(
+        make_html(PLAYERS, eps_meta=EPS_META, infos=INFOS), URLS
+    )
+    async with client:
+        episode = await first_episode(client)
+        stream = episode.aconsume_player(["VOSTFR"], prefer_players=[" Vidmoly "])
+        assert await anext(stream) == URLS["12"]
+        assert resolved == ["12"]
+        assert [url async for url in stream] == [URLS["11"], URLS["13"]]
+
+
+@pytest.mark.asyncio
+async def test_prefer_by_canonical_host_matches_alias_host():
+    # vidmoly.biz and ansembed.net share the name Vidmoly.
+    client, resolved = make_client(
+        make_html(PLAYERS, eps_meta=EPS_META, infos=INFOS), URLS
+    )
+    async with client:
+        episode = await first_episode(client)
+        urls = [
+            url
+            async for url in episode.aconsume_player(
+                ["VOSTFR"], prefer_players=["vidmoly.biz"]
+            )
+        ]
+    assert urls[0] == URLS["12"]
+    assert resolved[0] == "12"
+
+
+@pytest.mark.asyncio
+async def test_ban_by_host_name_drops_alias_domains_without_resolution():
+    client, resolved = make_client(
+        make_html(PLAYERS, eps_meta=EPS_META, infos=INFOS), URLS
+    )
+    async with client:
+        episode = await first_episode(client)
+        urls = [
+            url
+            async for url in episode.aconsume_player(["VOSTFR"], ban_players=["voe"])
+        ]
+    assert urls == [URLS["11"], URLS["12"]]
+    assert resolved == ["11", "12"]
+
+
+@pytest.mark.asyncio
+async def test_ban_by_one_alias_host_drops_the_whole_name():
+    client, resolved = make_client(
+        make_html(PLAYERS, eps_meta=EPS_META, infos=INFOS), URLS
+    )
+    async with client:
+        episode = await first_episode(client)
+        urls = [
+            url
+            async for url in episode.aconsume_player(["VOSTFR"], ban_players=["voe.sx"])
+        ]
+    assert urls == [URLS["11"], URLS["12"]]
+    assert "13" not in resolved
+
+
+@pytest.mark.asyncio
+async def test_dead_host_is_dropped_without_resolution():
+    players = [["lien:14"], ["lien:11"]]
+    meta = json.dumps({"14": ["sendvid.com"], "11": ["uqload.vc"]})
+    urls = dict(URLS, **{"14": "https://sendvid.com/embed-14"})
+    client, resolved = make_client(make_html(players, eps_meta=meta, infos=INFOS), urls)
+    async with client:
+        episode = await first_episode(client)
+        got = [url async for url in episode.aconsume_player(["VOSTFR"])]
+    assert got == [URLS["11"]]
+    assert resolved == ["11"]
+
+
+def test_parse_page_reads_lecteurs_infos_bounded():
+    prefix = 'var decoy = "var lecteursInfos = {\\"uqload.vc\\":{\\"mort\\":true}};";'
+    infos = json.dumps(
+        {
+            "ansembed.net": {"nom": "Vidmoly", "pub": 1, "hd": True},
+            "sendvid.com": {"nom": "Sendvid", "mort": True},
+            "bad host!": {"nom": "Nope", "mort": True},
+            "uqload.vc": {"nom": 42, "mort": "yes"},
+            "voe.sx": "VOE",
+        }
+    )
+    data = parse_page(make_html(PLAYERS, eps_meta=EPS_META, infos=infos, prefix=prefix))
+    assert data.host_infos == {
+        "ansembed.net": ("Vidmoly", False),
+        "sendvid.com": ("Sendvid", True),
+        "uqload.vc": (None, False),
+    }
+    huge = {f"host{i}.example": {"nom": "X"} for i in range(5000)}
+    data = parse_page(make_html(PLAYERS, infos=json.dumps(huge)))
+    assert data.host_infos == {}
+    for bad in ('"text"', "[1,2]", "{"):
+        data = parse_page(make_html(PLAYERS, infos=bad))
+        assert data.host_infos == {}

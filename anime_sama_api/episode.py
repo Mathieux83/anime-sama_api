@@ -117,7 +117,11 @@ def _configured_host_key(host: str) -> str:
 
 
 def _sort_and_filter(
-    urls: Iterable[str], prefer_players: list[str], ban_players: list[str]
+    urls: Iterable[str],
+    prefer_players: list[str],
+    ban_players: list[str],
+    *,
+    host_infos: dict[str, tuple[str | None, bool]] | None = None,
 ) -> list[str]:
     """Drop banned hostnames, then rank preferred hostnames first.
 
@@ -131,20 +135,15 @@ def _sort_and_filter(
     unnormalized spelling past ban/prefer either.
     """
 
-    prefer = [_configured_host_key(host) for host in prefer_players]
-    ban = {_configured_host_key(host) for host in ban_players}
-
     def ban_filter(player: str) -> bool:
-        return host_key(player) in ban
+        return _url_banned(player, ban_players, host_infos)
 
     def key(player: str) -> int:
-        player_hostname = host_key(player)
-        if player_hostname is None:
+        host = host_key(player)
+        if host is None:
             return 0
-        try:
-            return prefer.index(player_hostname) - len(prefer)
-        except ValueError:
-            return 0
+        rank = _entry_rank(prefer_players, host, host_infos)
+        return rank - len(prefer_players) if rank < len(prefer_players) else 0
 
     valid = [
         _rewrite_vidmoly_host(player) for player in urls if _is_valid_player_url(player)
@@ -152,43 +151,121 @@ def _sort_and_filter(
     return sorted([player for player in valid if not ban_filter(player)], key=key)
 
 
-# Internal per-reference metadata from the page's ``epsMeta``
-# declaration: reference -> (declared host, deleted state or None).
-# It only ever filters/ranks candidates before resolution; the
-# resolved URL still passes validate_url and the ban check, so a
-# lying declaration cannot smuggle a URL past either.
-_RefMeta = tuple[str, int | None]
+# Internal per-reference metadata from the page's ``epsMeta`` /
+# ``lecteursInfos`` declarations: (declared host, deleted state or
+# None, player name or None, dead host). It only ever filters and
+# ranks candidates before resolution; the resolved URL still passes
+# validate_url and the ban check, so a lying declaration cannot
+# smuggle a URL past either.
+_RefMeta = tuple[str, int | None, str | None, bool]
+_HostInfos = dict[str, tuple[str | None, bool]]
+
+
+def _name_key(name: str) -> str:
+    """Normalised player name: case-folded, whitespace collapsed.
+
+    ``prefer_players=[" vidmoly "]`` and ``ban_players=["VOE"]``
+    therefore match the declared names ``Vidmoly``/``VOE``.
+    """
+    return " ".join(name.split()).casefold()
+
+
+def _entry_matches(entry: str, host: str, host_infos: _HostInfos | None) -> bool:
+    """True when a configured prefer/ban entry names *host*.
+
+    Additive matching: the exact hostname keeps working (vidmoly
+    legacy spellings included), the declared player name matches
+    every alias host carrying it, and naming one alias host
+    matches the whole name (``voe.sx`` bans every VOE domain,
+    ``vidmoly.biz`` prefers ansembed.net).
+    """
+    if _configured_host_key(entry) == _configured_host_key(host):
+        return True
+    if not host_infos:
+        return False
+    name = host_infos.get(_configured_host_key(host), (None, False))[0]
+    if name is None:
+        return False
+    if _name_key(entry) == _name_key(name):
+        return True
+    entry_name = host_infos.get(_configured_host_key(entry), (None, False))[0]
+    return entry_name is not None and _name_key(entry_name) == _name_key(name)
+
+
+def _entry_rank(entries: list[str], host: str, host_infos: _HostInfos | None) -> int:
+    """Index of the first entry matching *host*, else len(entries)."""
+    for index, entry in enumerate(entries):
+        if _entry_matches(entry, host, host_infos):
+            return index
+    return len(entries)
+
+
+def _url_banned(
+    url: str, ban_players: list[str], host_infos: _HostInfos | None
+) -> bool:
+    host = host_key(url)
+    return host is not None and _entry_rank(ban_players, host, host_infos) < len(
+        ban_players
+    )
+
+
+def _host_infos_of(players: Players) -> _HostInfos | None:
+    if isinstance(players, DeferredPlayers):
+        return players._host_infos
+    return None
 
 
 def _ref_meta(players: Players, reference: str) -> _RefMeta | None:
-    """Declared (host, state) for *reference*, or None when unknown.
+    """Declared metadata for *reference*, or None when unknown.
 
     A direct URL reference knows its own host; a deferred ``lien:``
-    reference knows only what ``epsMeta`` declared for it.
+    reference knows only what ``epsMeta`` declared for it. The
+    player name and dead flag come from ``lecteursInfos``.
     """
+    host: str | None = None
+    state: int | None = None
     if isinstance(players, DeferredPlayers) and players._meta is not None:
-        meta = players._meta.get(reference)
-        if meta is not None:
-            return meta
-    if reference.startswith("lien:"):
-        return None
-    host = host_key(reference)
-    return (host, None) if host is not None else None
+        declared = players._meta.get(reference)
+        if declared is not None:
+            host, state = declared
+    if host is None:
+        if reference.startswith("lien:"):
+            return None
+        host = host_key(reference)
+        if host is None:
+            return None
+    name, dead = (None, False)
+    infos = _host_infos_of(players)
+    if infos:
+        name, dead = infos.get(_configured_host_key(host), (None, False))
+    return (host, state, name, dead)
 
 
-def _meta_rank(meta: _RefMeta | None, prefer_keys: list[str]) -> int:
+def _meta_rank(
+    meta: _RefMeta | None,
+    prefer_players: list[str],
+    host_infos: _HostInfos | None,
+) -> int:
     if meta is None:
-        return len(prefer_keys)
-    host = _configured_host_key(meta[0])
-    return prefer_keys.index(host) if host in prefer_keys else len(prefer_keys)
+        return len(prefer_players)
+    return _entry_rank(prefer_players, meta[0], host_infos)
 
 
-def _meta_dropped(meta: _RefMeta | None, ban_keys: set[str]) -> bool:
-    """True when declared metadata drops the candidate pre-resolution:
-    a deleted state (1/2) or a banned declared host."""
+def _meta_dropped(
+    meta: _RefMeta | None,
+    ban_players: list[str],
+    host_infos: _HostInfos | None,
+) -> bool:
+    """True when declared metadata drops the candidate before
+    resolution: a deleted state (1/2), a dead host, or a banned
+    host/name."""
     if meta is None:
         return False
-    return meta[1] is not None or _configured_host_key(meta[0]) in ban_keys
+    return (
+        meta[1] is not None
+        or meta[3]
+        or _entry_rank(ban_players, meta[0], host_infos) < len(ban_players)
+    )
 
 
 class Languages(dict[LangId, Players]):
@@ -311,8 +388,11 @@ class Languages(dict[LangId, Players]):
             for players in groups
         ):
             return None
-        ban_keys = {_configured_host_key(host) for host in ban_players}
-        prefer_keys = [_configured_host_key(host) for host in prefer_players]
+        host_infos: _HostInfos = {}
+        for players in groups:
+            infos = _host_infos_of(players)
+            if infos:
+                host_infos.update(infos)
         candidates: list[tuple[Players, str, _RefMeta | None]] = []
         seen_refs: set[tuple[int, str]] = set()
         for players in groups:
@@ -322,12 +402,14 @@ class Languages(dict[LangId, Players]):
                     continue
                 seen_refs.add(key)
                 meta = _ref_meta(players, reference)
-                if not _meta_dropped(meta, ban_keys):
+                if not _meta_dropped(meta, ban_players, _host_infos_of(players)):
                     candidates.append((players, reference, meta))
-        if prefer_keys and any(meta is None for _, _, meta in candidates):
+        if prefer_players and any(meta is None for _, _, meta in candidates):
             return None
-        if prefer_keys:
-            candidates.sort(key=lambda item: _meta_rank(item[2], prefer_keys))
+        if prefer_players:
+            candidates.sort(
+                key=lambda item: _meta_rank(item[2], prefer_players, host_infos)
+            )
 
         def stream() -> Generator[str]:
             for players, reference, _meta in candidates:
@@ -338,7 +420,7 @@ class Languages(dict[LangId, Players]):
                 else:
                     resolved = []
                 for url in resolved:
-                    if host_key(url) in ban_keys or url in seen_urls:
+                    if _url_banned(url, ban_players, host_infos) or url in seen_urls:
                         continue
                     seen_urls.add(url)
                     yield url
@@ -477,7 +559,8 @@ class DeferredPlayers(Players):
         self,
         references: Iterable[str],
         resolver: LinkResolver,
-        meta: dict[str, _RefMeta] | None = None,
+        meta: dict[str, tuple[str, int | None]] | None = None,
+        host_infos: _HostInfos | None = None,
     ) -> None:
         # Bypass Players.__init__: deferred references are not player URLs,
         # so the swap must not apply to them; the vidmoly rewriting
@@ -487,6 +570,7 @@ class DeferredPlayers(Players):
         list.__init__(self, references)
         self._resolver = resolver
         self._meta = dict(meta) if meta is not None else None
+        self._host_infos = dict(host_infos) if host_infos is not None else None
 
     @property
     def resolver(self) -> LinkResolver:
@@ -513,30 +597,34 @@ class DeferredPlayers(Players):
         Duplicate URLs are dropped, preserving resolution order, before
         ``_sort_and_filter`` runs on the resolved URLs.
         """
-        ban_keys = {_configured_host_key(host) for host in ban_players}
-        prefer_keys = [_configured_host_key(host) for host in prefer_players]
         references = [
             reference
             for reference in self
-            if not _meta_dropped(_ref_meta(self, reference), ban_keys)
+            if not _meta_dropped(
+                _ref_meta(self, reference), ban_players, self._host_infos
+            )
         ]
-        if prefer_keys and all(
+        if prefer_players and all(
             _ref_meta(self, reference) is not None for reference in references
         ):
             references.sort(
                 key=lambda reference: _meta_rank(
-                    _ref_meta(self, reference), prefer_keys
+                    _ref_meta(self, reference), prefer_players, self._host_infos
                 )
             )
         resolved = _resolve_references_sync(self, references)
-        return _sort_and_filter(resolved, prefer_players, ban_players)
+        return _sort_and_filter(
+            resolved, prefer_players, ban_players, host_infos=self._host_infos
+        )
 
 
 def _copy_players(players: Players) -> Players:
     # Order-preserving copy: Players(...) would re-swap the first two
     # URLs and DeferredPlayers must keep its resolver (shared cache).
     if isinstance(players, DeferredPlayers):
-        return DeferredPlayers(list(players), players.resolver, players._meta)
+        return DeferredPlayers(
+            list(players), players.resolver, players._meta, players._host_infos
+        )
     clone = Players()
     list.extend(clone, players)
     return clone
@@ -706,15 +794,24 @@ async def iter_resolved_players(
     language is only resolved once the previous one is exhausted.
     """
     resolver = resolve or resolve_reference
-    bans = {_configured_host_key(host) for host in ban_players}
+    bans = list(ban_players)
     prefers = list(prefer_players)
     # Declared-deleted and declared-banned candidates drop out
     # before any resolution; undeclared ones resolve as before.
     candidates = [
         candidate
         for candidate in candidates_for(episode, prefer_languages)
-        if not _meta_dropped(_ref_meta(candidate[1], candidate[2]), bans)
+        if not _meta_dropped(
+            _ref_meta(candidate[1], candidate[2]),
+            bans,
+            _host_infos_of(candidate[1]),
+        )
     ]
+    host_infos: _HostInfos = {}
+    for _language, players, _reference in candidates:
+        infos = _host_infos_of(players)
+        if infos:
+            host_infos.update(infos)
 
     async def resolve_candidate(
         candidate: tuple[Lang, Players, str],
@@ -726,7 +823,6 @@ async def iter_resolved_players(
         language, _players, reference = candidate
         return f"{episode.name} / {language}: {safe_url(reference)!r}"
 
-    prefer_keys = [_configured_host_key(host) for host in prefers]
     if not prefers or all(
         _ref_meta(players, reference) is not None
         for _language, players, reference in candidates
@@ -741,13 +837,15 @@ async def iter_resolved_players(
                 candidates,
                 key=lambda candidate: (
                     ordered_languages(prefer_languages).index(candidate[0]),
-                    _meta_rank(_ref_meta(candidate[1], candidate[2]), prefer_keys),
+                    _meta_rank(
+                        _ref_meta(candidate[1], candidate[2]), prefers, host_infos
+                    ),
                 ),
             )
         async for url in _iter_resolved_urls(
             candidates, resolve_candidate, describe=describe
         ):
-            if host_key(url) in bans:
+            if _url_banned(url, bans, host_infos):
                 continue
             yield url
         return
@@ -766,7 +864,7 @@ async def iter_resolved_players(
                 list(group), resolve_candidate, describe=describe
             )
         ]
-        for url in _sort_and_filter(resolved, prefers, list(bans)):
+        for url in _sort_and_filter(resolved, prefers, bans, host_infos=host_infos):
             if url not in seen:
                 seen.add(url)
                 yield url

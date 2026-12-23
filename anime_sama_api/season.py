@@ -365,10 +365,10 @@ class Season(OwnedClientMixin):
                     for ref in kept
                     if ref.startswith("lien:") and ref[5:] in data.link_meta
                 }
-                if data.link_meta
+                if data.link_meta or data.host_infos
                 else None
             )
-            rows.append(DeferredPlayers(kept, resolver, meta))
+            rows.append(DeferredPlayers(kept, resolver, meta, data.host_infos or None))
         return rows
 
     def _map_vostfr_flag_to_missing_language(
