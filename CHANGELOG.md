@@ -108,6 +108,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Display/example polish (tour 3 vague 3 point 14): `fancy_name`
+  no longer ends with a space when only VOSTFR is present
+  (episode and new-episode release), catalogue flags follow the
+  `Lang` declaration order instead of set order, the RSS example
+  emits a single trailing slash on the channel link and derives
+  the enclosure type from the image extension (omitted when
+  unknown, with no fabricated `length`), and the coverage
+  comment in `pyproject.toml` drops its dated percentage (the
+  85 floor is unchanged).
 - Transport error details no longer leak URL userinfo (tour 3
   vague 2 point 9): the detail now goes through the full URL
   redaction (userinfo, query and fragment stripped) instead of
