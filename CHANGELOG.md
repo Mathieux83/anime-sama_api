@@ -162,6 +162,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   blanked to end of line like `//`; a `<!--` inside a string,
   template literal, regex or episode URL stays data and does not
   blank the rest of the line.
+- Synchronous `Episode.consume_player()` now ranks
+  `prefer_players` across every site language ID serving a
+  language (`vf`/`vf1`/`vf2` for VF), like the async
+  `aconsume_player()`: a preferred host found only under
+  `vf2` now outranks a non-preferred host under `vf`
+  instead of each LangId being ranked separately. Without
+  `prefer_players`, URLs still stream one player list at a
+  time (tour 5 vague 2 point 5).
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`
