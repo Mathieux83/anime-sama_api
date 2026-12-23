@@ -579,6 +579,8 @@ class AnimeSama(OwnedClientMixin):
         reference = now if now is not None else _paris_now()
         parser = _CatalogueCardParser()
         parser.feed(html)
+        site = urlparse(self.site_url)
+        site_origin = (site.scheme.lower(), site.netloc.lower())
 
         for card in parser.cards:
             page_href = card["page_url"]
@@ -601,7 +603,42 @@ class AnimeSama(OwnedClientMixin):
                 )
                 continue
 
-            page_url = urljoin(self.site_url, page_href)
+            try:
+                page_url = urljoin(self.site_url, page_href)
+                image_url = (
+                    urljoin(self.site_url, card["image_url"])
+                    if card["image_url"]
+                    else ""
+                )
+            except ValueError:
+                logger.warning(
+                    "new_episodes: skipping invalid homepage card %r",
+                    page_href,
+                )
+                continue
+            page_parts = parse_http_url(page_url)
+            if (
+                page_parts is None
+                or (
+                    page_parts.scheme,
+                    page_parts.netloc.lower(),
+                )
+                != site_origin
+            ):
+                logger.warning(
+                    "new_episodes: skipping invalid or cross-origin page URL %r",
+                    page_url,
+                )
+                continue
+            # Images are served cross-origin by the real homepage
+            # (raw.githubusercontent.com): public http(s) is required,
+            # same-origin is not. A missing image stays "".
+            if image_url and parse_http_url(image_url) is None:
+                logger.warning(
+                    "new_episodes: skipping card with invalid image URL %r",
+                    image_url,
+                )
+                continue
 
             def not_in_literal(value: Any, page_url=page_url) -> None:
                 logger.warning(
@@ -616,7 +653,7 @@ class AnimeSama(OwnedClientMixin):
 
             yield EpisodeRelease(
                 page_url=page_url,
-                image_url=card["image_url"],
+                image_url=image_url,
                 series_name=card["name"],
                 types=types_checked,
                 language=languages[0],
