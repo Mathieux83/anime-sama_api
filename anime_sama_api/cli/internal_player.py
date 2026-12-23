@@ -5,9 +5,9 @@ from typing import Protocol
 
 from rich import print
 
-from anime_sama_api.cli import config as config_module
-from anime_sama_api.langs import Lang
-from anime_sama_api.link_resolver import LinkError, validate_url
+from ..langs import Lang
+from ..link_resolver import LinkError, validate_url
+from . import config as config_module
 
 # Players known to accept "--" as end-of-options before the URL.
 _DOUBLE_DASH_PLAYERS = {"mpv", "vlc"}

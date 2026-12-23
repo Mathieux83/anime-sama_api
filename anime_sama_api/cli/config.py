@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 # import platformdirs for config_dir and download_dir
 from platformdirs import user_config_dir, user_downloads_dir
 
-from anime_sama_api.langs import Lang, lang2ids
+from ..langs import Lang, lang2ids
 
 logger = logging.getLogger(__name__)
 

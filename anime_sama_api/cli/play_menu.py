@@ -2,8 +2,7 @@ import asyncio
 
 from rich import get_console
 
-from anime_sama_api.episode import Episode, iter_resolved_players
-
+from ..episode import Episode, iter_resolved_players
 from . import config as config_module
 from . import internal_player
 
