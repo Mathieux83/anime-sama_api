@@ -17,6 +17,7 @@ from .link_resolver import (
     LinkResolver,
     PageData,
     RateLimitedError,
+    _bounded_field,
     parse_page,
 )
 from .site_http import (
@@ -127,7 +128,7 @@ class Season(OwnedClientMixin):
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "not provided")
             raise RateLimitedError(
-                "Rate limited while loading HTML. Retry-After: " + delay
+                "Rate limited while loading HTML. Retry-After: " + _bounded_field(delay)
             )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
