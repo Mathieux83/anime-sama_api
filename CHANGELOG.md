@@ -138,6 +138,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the media allowlist (extended with `.f4v` and other known
   containers: `.3g2`, `.asf`, `.m2v`, `.mka`, `.mts`, `.rm`,
   `.rmvb`, `.vob`, `.wma`), and sidecars stay excluded.
+- Merging episode names across languages is now linear (tour 4
+  vague 2 point 9): `Season._extend_episodes` rescanned and
+  re-sliced the remaining episodes for every new name, so 8 000
+  unmatched names took ~2.25 s despite the 10 000-name cap. It now
+  indexes the remaining positions per name, preserving order and
+  duplicate consumption exactly.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
