@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import random
+import re
 import threading
 import time
 import unicodedata
@@ -195,6 +197,46 @@ _SIDECAR_EXTENSIONS = frozenset(
     }
 )
 
+_SUBTITLE_EXTENSIONS = frozenset({".ass", ".srt", ".ssa", ".ttml", ".vtt"})
+
+
+def _is_exact_output_name(name: str, stem: str) -> bool:
+    """Whether *name* is an exact output name for *stem* (both
+    case-folded): a name yt-dlp may write for this episode.
+
+    That is ``<stem>.<media|sidecar>``, the ``.part``/``.ytdl``
+    temporary names (including ``.part-Frag<N>`` fragments) of such
+    an output or on their own, and yt-dlp's infix names
+    (``.info.json``, ``.live_chat.json``, a merge ``.temp.<media>``,
+    a format intermediate ``.f<id>.<media>`` and a language subtitle
+    ``.<lang>.<subtitle>``). An infix neighbour such as
+    ``<stem>.sample.mkv`` is a user file, not an exact output.
+    """
+    if not name.startswith(f"{stem}."):
+        return False
+    parts = name[len(stem) + 1 :].split(".")
+    if parts[-1] in {"part", "ytdl"} or re.fullmatch(r"part-frag\d+", parts[-1]):
+        if len(parts) == 1:
+            return True
+        parts = parts[:-1]
+    if len(parts) == 1:
+        return f".{parts[0]}" in _MEDIA_EXTENSIONS | _SIDECAR_EXTENSIONS
+    if len(parts) != 2:
+        return False
+    infix, extension = parts[0], f".{parts[1]}"
+    return (
+        parts in (["info", "json"], ["live_chat", "json"])
+        or (infix == "temp" and extension in _MEDIA_EXTENSIONS)
+        or (
+            re.fullmatch(r"f\d+[a-z0-9-]*", infix) is not None
+            and extension in _MEDIA_EXTENSIONS
+        )
+        or (
+            re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]+)*", infix) is not None
+            and extension in _SUBTITLE_EXTENSIONS
+        )
+    )
+
 
 def sanitize_path_segment(segment: str) -> str:
     """Make one path segment (series, season or episode name) safe to use
@@ -306,7 +348,11 @@ def download(
     ``max_retry_time``. Returns False when no player is available
     or every attempt fails, and when an OSError prevents resolving
     the output path or scanning/removing a pre-existing empty
-    output (that episode is isolated, never the whole batch).
+    output (that episode is isolated, never the whole batch). An
+    exact output name (media, ``.part``/``.ytdl`` or sidecar) that
+    is a symlink also returns False, refused before the attempt:
+    the link is never followed or deleted, so a planted dangling
+    link cannot redirect the write outside ``path``.
     ``episode_path`` is a format template
     (``{series}``, ``{season}``, ``{episode}``,
     ``{release_year_parentheses}``) joined under ``path``; the
@@ -347,6 +393,29 @@ def download(
             # so each download gets its own file instead of being
             # skipped (overwrites are off).
             full_path = Path(f"{full_path} ({_suffix})")
+        # The folder the product must resolve into, captured before
+        # any attempt: a later swap of the output folder (or an
+        # ancestor) for a symlink elsewhere must not redirect the
+        # write or the verdict. ``_episode_full_path`` already
+        # refused a stem resolving outside ``path``; re-check the
+        # folder itself here so the captured folder is inside it.
+        try:
+            download_root = path.expanduser().resolve()
+            expected_parent = full_path.parent.resolve()
+        except OSError as exception:
+            logger.error("Could not download %s: %s", episode.name, exception)
+            return False
+        if expected_parent != download_root and not (
+            expected_parent.is_relative_to(download_root)
+        ):
+            logger.error(
+                "Could not download %s: output folder %s resolves "
+                "outside download_path %s",
+                episode.name,
+                full_path.parent,
+                path,
+            )
+            return False
 
         def output_files() -> dict[Path, tuple[int, int, int, int]]:
             # Only the exact <stem>.<one extension> output name: an
@@ -354,7 +423,11 @@ def download(
             # never deleted and never a success, and partial yt-dlp
             # files never count. The (size, mtime_ns, ctime_ns, inode)
             # snapshot lets a session tell what it actually produced
-            # or modified, not merely what shares a prefix.
+            # or modified, not merely what shares a prefix. A
+            # symlink at the exact output name never counts and is
+            # never deleted (``is_file``/``stat`` would follow it to
+            # its target, possibly outside), and neither does a
+            # file resolving outside the expected output folder.
             prefix = f"{full_path.name}.".casefold()
             parent = full_path.parent
             candidates = parent.iterdir() if parent.is_dir() else []
@@ -366,7 +439,11 @@ def download(
                 extension = name[len(prefix) :]
                 if not extension or "." in extension or extension in {"part", "ytdl"}:
                     continue
+                if candidate.is_symlink():
+                    continue
                 if candidate.is_file():
+                    if candidate.resolve().parent != expected_parent:
+                        continue
                     stat = candidate.stat()
                     files[candidate] = (
                         stat.st_size,
@@ -375,6 +452,30 @@ def download(
                         stat.st_ino,
                     )
             return files
+
+        def symlinked_output() -> Path | None:
+            # The exact output a planted symlink would redirect, or
+            # the output folder when it no longer resolves to the
+            # expected folder. Checked before every attempt (a
+            # previous player/retry may have planted the link):
+            # ``lexists`` because a dangling link reports
+            # ``exists()`` False, ``is_symlink`` without following
+            # the target, so the refusal leaves link and target
+            # untouched.
+            if full_path.parent.resolve() != expected_parent:
+                return full_path.parent
+            parent = full_path.parent
+            if not parent.is_dir():
+                return None
+            stem = full_path.name.casefold()
+            for candidate in parent.iterdir():
+                if (
+                    _is_exact_output_name(candidate.name.casefold(), stem)
+                    and os.path.lexists(candidate)
+                    and candidate.is_symlink()
+                ):
+                    return candidate
+            return None
 
         def hook(data: object) -> None:
             if stopped is not None and stopped.is_set():
@@ -442,6 +543,22 @@ def download(
                 logger.error("Could not download %s: %s", episode.name, exception)
                 continue
             while True:
+                # Refuse before the attempt, never write through a
+                # symlinked exact output: the path issue is the
+                # same for every player, so stop here.
+                try:
+                    blocked = symlinked_output()
+                except OSError as exception:
+                    logger.error("Could not download %s: %s", episode.name, exception)
+                    return False
+                if blocked is not None:
+                    logger.error(
+                        "Refusing to download %s: %s is a symlink or "
+                        "resolves outside the output folder",
+                        episode.name,
+                        blocked,
+                    )
+                    return False
                 try:
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
@@ -456,9 +573,17 @@ def download(
                             # written it before failing). An untouched
                             # pre-existing file, zero output, an
                             # empty video, sidecars alone and infix
-                            # neighbours are failures.
+                            # neighbours are failures. Re-check the
+                            # product itself: it must not be a
+                            # symlink and must resolve into the
+                            # expected output folder, so a link or
+                            # folder planted during the attempt
+                            # cannot turn an outside file into a
+                            # success.
                             success = any(
                                 snapshot[0] > 0
+                                and not candidate.is_symlink()
+                                and candidate.resolve().parent == expected_parent
                                 and candidate.suffix.casefold() in _MEDIA_EXTENSIONS
                                 and candidate.suffix.casefold()
                                 not in _SIDECAR_EXTENSIONS
