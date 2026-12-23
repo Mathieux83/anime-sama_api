@@ -124,9 +124,9 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{index}" for index in range(1, 10)),
 }
 
-# Known containers yt-dlp can write as the download itself. Only
-# these may be dropped when empty before a try, and a non-empty
-# one already on disk counts as the (skipped) output.
+# Known containers yt-dlp can write as the download itself. Only an
+# empty exact output with one of these extensions may be dropped
+# before a try; a pre-existing file never counts as success.
 _MEDIA_EXTENSIONS = frozenset(
     {
         ".3gp",
@@ -306,22 +306,32 @@ def download(
             # skipped (overwrites are off).
             full_path = Path(f"{full_path} ({_suffix})")
 
-        def prefixed_files() -> dict[Path, tuple[int, int]]:
-            # Every file sharing the output prefix (video, sidecars
-            # and neighbours alike), mapped to (size, mtime_ns) so
-            # an attempt can tell what it actually wrote. Partial
-            # yt-dlp files never count.
+        def output_files() -> dict[Path, tuple[int, int, int, int]]:
+            # Only the exact <stem>.<one extension> output name: an
+            # infix neighbour (Episode 1.sample.mkv) is a user file,
+            # never deleted and never a success, and partial yt-dlp
+            # files never count. The (size, mtime_ns, ctime_ns, inode)
+            # snapshot lets an attempt tell what it actually produced
+            # or modified, not merely what shares a prefix.
             prefix = f"{full_path.name}.".casefold()
             parent = full_path.parent
             candidates = parent.iterdir() if parent.is_dir() else []
-            files: dict[Path, tuple[int, int]] = {}
+            files: dict[Path, tuple[int, int, int, int]] = {}
             for candidate in candidates:
                 name = candidate.name.casefold()
-                if not name.startswith(prefix) or name.endswith((".part", ".ytdl")):
+                if not name.startswith(prefix):
+                    continue
+                extension = name[len(prefix) :]
+                if not extension or "." in extension or extension in {"part", "ytdl"}:
                     continue
                 if candidate.is_file():
                     stat = candidate.stat()
-                    files[candidate] = (stat.st_size, stat.st_mtime_ns)
+                    files[candidate] = (
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        stat.st_ctime_ns,
+                        stat.st_ino,
+                    )
             return files
 
         def hook(data: object) -> None:
@@ -367,39 +377,32 @@ def download(
             retry_time = 1
             success = False
             # Overwrites off: yt-dlp skips existing files yet
-            # succeeds, so drop empty known-media leftovers before
-            # each try. Empty sidecars/neighbours are user files:
-            # never deleted.
-            for candidate, (size, _mtime) in prefixed_files().items():
+            # succeeds, so drop an empty exact known-media output
+            # before each try. Sidecars and infix neighbours are
+            # user files: never deleted.
+            for candidate, (size, *_snapshot) in output_files().items():
                 if size == 0 and candidate.suffix.casefold() in _MEDIA_EXTENSIONS:
                     logger.warning("Removing empty file %s", candidate)
                     candidate.unlink(missing_ok=True)
             while True:
-                before = prefixed_files()
+                before = output_files()
                 try:
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
-                            # Success needs a real output: a
-                            # non-empty known-media file (already
-                            # there and skipped, or just written),
-                            # or a new/modified non-empty file
-                            # that is not a sidecar. Zero output,
-                            # an empty video and sidecars alone
-                            # are failures.
+                            # Success needs a real output from
+                            # this attempt: a non-empty, non-sidecar
+                            # file at the exact output name that is
+                            # new or whose snapshot changed. An
+                            # untouched pre-existing file, zero
+                            # output, an empty video, sidecars alone
+                            # and infix neighbours are failures.
                             success = any(
-                                size > 0
-                                and (
-                                    candidate.suffix.casefold() in _MEDIA_EXTENSIONS
-                                    or (
-                                        candidate.suffix.casefold()
-                                        not in _SIDECAR_EXTENSIONS
-                                        and before.get(candidate) != (size, mtime)
-                                    )
-                                )
-                                for candidate, (size, mtime) in (
-                                    prefixed_files().items()
-                                )
+                                snapshot[0] > 0
+                                and candidate.suffix.casefold()
+                                not in _SIDECAR_EXTENSIONS
+                                and before.get(candidate) != snapshot
+                                for candidate, snapshot in output_files().items()
                             )
                             if not success:
                                 logger.error("No non-empty output for %s", full_path)

@@ -159,12 +159,15 @@ def test_download_redownloads_over_empty_existing_file(monkeypatch, tmp_path):
     assert (tmp_path / "Episode 1.mp4").read_bytes() == FAKE_PAYLOAD
 
 
-def test_download_keeps_nonempty_existing_file_as_success(monkeypatch, tmp_path):
+def test_download_existing_exact_file_alone_is_not_success(monkeypatch, tmp_path):
+    # Success requires an output produced or modified by this run:
+    # an untouched pre-existing file, even at the exact output path,
+    # is not proof that this attempt downloaded anything.
     (tmp_path / "Episode 1.mp4").write_bytes(b"already-there")
     fake = make_skipping_youtube_dl()
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
     result = download(make_episode(), tmp_path)
-    assert result is True
+    assert result is False
     assert (tmp_path / "Episode 1.mp4").read_bytes() == b"already-there"
 
 
@@ -248,10 +251,50 @@ def test_download_new_sidecar_alone_is_not_success(monkeypatch, tmp_path, sideca
     assert result is False
 
 
+@pytest.mark.parametrize("payload", [b"", b"sample"])
+def test_download_media_neighbour_is_never_deleted_or_success(
+    monkeypatch, tmp_path, payload
+):
+    # Episode 1.sample.mkv shares the output prefix but is not the
+    # exact <stem>.<ext> output: never deleted when empty, never a
+    # success when non-empty and yt-dlp writes nothing.
+    neighbour = tmp_path / "Episode 1.sample.mkv"
+    neighbour.write_bytes(payload)
+    fake = make_writing_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is False
+    assert neighbour.read_bytes() == payload
+
+
+def test_download_new_media_neighbour_alone_is_not_success(monkeypatch, tmp_path):
+    # Even a file written during the attempt only counts at the exact
+    # output name; an infix neighbour is not the episode output.
+    fake = make_writing_youtube_dl("Episode 1.sample.mkv")
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is False
+    assert (tmp_path / "Episode 1.sample.mkv").read_bytes() == FAKE_PAYLOAD
+
+
+def test_download_modified_exact_output_is_success(monkeypatch, tmp_path):
+    (tmp_path / "Episode 1.mp4").write_bytes(b"old")
+    fake = make_writing_youtube_dl("Episode 1.mp4")
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is True
+    assert (tmp_path / "Episode 1.mp4").read_bytes() == FAKE_PAYLOAD
+
+
 def test_download_keeps_empty_neighbour_files(monkeypatch, tmp_path):
     # Only a known empty video output may be dropped before a try:
     # empty notes, subtitles and unknown neighbours are user files.
-    neighbours = ["Episode 1.txt", "Episode 1.srt", "Episode 1.xyz"]
+    neighbours = [
+        "Episode 1.txt",
+        "Episode 1.srt",
+        "Episode 1.xyz",
+        "Episode 1.sample.mkv",
+    ]
     for name in neighbours:
         (tmp_path / name).write_bytes(b"")
     fake = make_fake_youtube_dl()
