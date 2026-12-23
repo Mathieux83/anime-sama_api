@@ -165,12 +165,14 @@ def make_internal_client(
 
 
 def is_redirect_status(response: httpx.Response) -> bool:
-    """Return True for any 3xx status.
+    """Return True for every status from 300 to 399 inclusive.
 
-    Wider than ``httpx.Response.is_redirect`` (only 301/302/303/307/308
-    with a Location header): a residual 3xx such as a 300 or a 302
-    without Location is still not a usable page, so consumption paths
-    treat every 3xx as an error — its body is never a page.
+    Exactly ``httpx.Response.is_redirect``'s range, with or without a
+    Location header — wider than ``has_redirect_location`` (only
+    301/302/303/307/308 with a Location): a residual 3xx such as a
+    300, a 304, or a 302 without Location is still not a usable page,
+    so consumption paths treat every 3xx as an error — its body is
+    never a page.
     """
     return 300 <= response.status_code < 400
 
@@ -615,11 +617,13 @@ async def get_with_retries(
         if delay is not None:
             await sleep(delay)
     if last_status is not None:
-        raise SiteRequestError(
+        error = SiteRequestError(
             f"Request to {safe_url(url)} failed with status {last_status} "
             f"after {attempts} attempts; please try again later.",
             request=last_request,
         )
+        error.status_code = last_status
+        raise error
     raise SiteRequestError(
         f"Request to {safe_url(url)} failed after {attempts} attempts "
         f"({_error_detail(last_error) if last_error is not None else 'unknown error'}); "

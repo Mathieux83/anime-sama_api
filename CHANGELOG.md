@@ -131,6 +131,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A final 5xx response after retries now keeps its HTTP status
+  on the raised `SiteRequestError.status_code` (tour 5 vague 3
+  point 11) instead of `None`, which stays reserved for
+  transport failures with no response; the `is_redirect_status`
+  docstring now states its exact 300-399 contract.
 - A truncated or trailing-bytes gzip/deflate response body is no
   longer accepted as a whole page (tour 5 vague 2 point 2): the
   bounded decoder never checked the stream end, so a cut body was
