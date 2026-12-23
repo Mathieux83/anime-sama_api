@@ -223,6 +223,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `scan_catalogue.py` caps catalogue scans at 5 concurrent fetches
   and isolates per-catalogue failures; `run_cli_(for_debugging).py`
   propagates the CLI exit code.
+- The examples no longer hide bad data or partial failure
+  (tour 2 vague 3 point 18): the RSS example strips characters
+  that are illegal in XML 1.0 (control characters, lone
+  surrogates, U+FFFE/U+FFFF) before escaping, so the feed stays
+  parseable, and `scan_catalogue.py` exits non-zero when any
+  catalogue scan fails while still printing every result.
 - Download success requires a non-empty, non-sidecar file at the
   exact output name, produced or changed by the current attempt:
   an untouched pre-existing file, an empty video, sidecars alone
