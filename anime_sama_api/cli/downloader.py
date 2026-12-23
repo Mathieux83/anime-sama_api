@@ -499,7 +499,11 @@ def multi_download(
     keeps it (even ``name (1)``), and each duplicate takes the
     first suffix, starting from its position in the batch, whose
     final path is still free -- so ``name``, ``name``,
-    ``name (1)`` yields three distinct files.
+    ``name (1)`` yields three distinct files. If resolving an
+    episode hits ``RateLimitedError``, every in-flight download
+    still settles, a partial summary names what downloaded and
+    what did not, then the error re-raises so the CLI keeps its
+    rate-limit exit code.
     """
     if not episodes:
         return []
@@ -564,7 +568,38 @@ def multi_download(
             )
             for episode, year, suffix in zip(episodes, years, suffixes)
         ]
-        return [future.result() for future in futures]
+        # Collect every outcome before raising: a rate limit (or any
+        # other failure) must not lose the other episodes' results.
+        results: list[bool] = []
+        errors: list[Exception | None] = []
+        for future in futures:
+            try:
+                results.append(future.result())
+                errors.append(None)
+            except Exception as exc:  # noqa: BLE001 -- re-raised below
+                results.append(False)
+                errors.append(exc)
+    rate_limited = next(
+        (error for error in errors if isinstance(error, RateLimitedError)), None
+    )
+    if rate_limited is not None:
+        downloaded = [episode.name for episode, ok in zip(episodes, results) if ok]
+        not_downloaded = [
+            episode.name for episode, ok in zip(episodes, results) if not ok
+        ]
+        console.print(
+            f"Rate limit reached: downloads stopped ({rate_limited}). "
+            f"Partial summary: {len(downloaded)} of {len(episodes)} "
+            f"episode(s) downloaded ({', '.join(downloaded) or 'none'}); "
+            f"not downloaded: {', '.join(not_downloaded) or 'none'}.",
+            style="red",
+            markup=False,
+        )
+        raise rate_limited
+    for error in errors:
+        if error is not None:
+            raise error
+    return results
 
 
 class LazyEpisode:

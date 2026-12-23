@@ -3,6 +3,7 @@ import asyncio
 from rich import get_console
 
 from ..episode import Episode, iter_resolved_players
+from ..link_resolver import RateLimitedError
 from . import config as config_module
 from . import internal_player
 
@@ -58,19 +59,36 @@ async def async_main(episodes: list[Episode]) -> bool:
     A failed episode is reported and playback continues with the
     next one. Returns True only when every episode played through;
     otherwise a summary names the failures and the result is False.
+    A ``RateLimitedError`` stops playback: a partial summary names
+    what played, what failed and what never ran, then the error
+    re-raises so the CLI keeps its rate-limit exit code.
     """
     if not episodes:
         return True
 
     total = len(episodes)
+    played: list[Episode] = []
     failed: list[Episode] = []
     for index, episode in enumerate(episodes, start=1):
         console.print(
             f"Playing episode {index}/{total}: {_display_name(episode)}",
             markup=False,
         )
-        if not await play_episode(episode):
-            failed.append(episode)
+        try:
+            ok = await play_episode(episode)
+        except RateLimitedError as exc:
+            not_played = episodes[index - 1 :]
+            console.print(
+                f"Rate limit reached: playback stopped ({exc}). "
+                f"Partial summary: {len(played)} of {total} episode(s) "
+                f"played ({', '.join(map(_display_name, played)) or 'none'}); "
+                f"failed: {', '.join(map(_display_name, failed)) or 'none'}; "
+                f"not played: {', '.join(map(_display_name, not_played))}.",
+                style="red",
+                markup=False,
+            )
+            raise
+        (played if ok else failed).append(episode)
 
     if failed:
         names = ", ".join(_display_name(episode) for episode in failed)
