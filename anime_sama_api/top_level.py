@@ -680,7 +680,7 @@ class EpisodeRelease:
     def fancy_name(self) -> str:
         return (
             f"{self.series_name} - {self.episode_name} {flags.get(self.language, '')}"
-        )
+        ).rstrip()
 
 
 _OriginKey = tuple[str, str | None, int | None] | None
