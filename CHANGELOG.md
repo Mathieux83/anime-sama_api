@@ -53,8 +53,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Season loading no longer probes all nine language ids: one page
   is fetched first (the language named by the season URL,
   otherwise vostfr), its `languesDispo` declaration is read from
-  the bdd script without executing JavaScript, and only the
-  declared languages are fetched (2 GETs instead of 9 on a
+  the page's inline scripts without executing JavaScript, and only
+  the declared languages are fetched (2 GETs instead of 9 on a
   vostfr+vf season). A missing or unreadable declaration, or a
   first page answering 404/410, falls back to the previous full
   probe; the declaration is bounded in size and filtered to the

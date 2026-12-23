@@ -1297,13 +1297,27 @@ def parse_page(html: str) -> PageData:
         else ""
     )
     final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", masked))
+    # ``languesDispo`` / ``lecteursInfos`` do not live in the bdd
+    # script: on real pages (DBZ/Bleach saison 1, measured 23 Dec
+    # 2026) a plain inline script after it declares both, while
+    # ``epsMeta`` stays in the bdd script. Read those two from the
+    # whole-page JS views, whose search perimeter is only
+    # executable inline <script> contents -- page text, attributes,
+    # HTML comments and raw-text/template/noscript content are
+    # blanked, string/comment/regex contents masked -- with the
+    # same bounded JSON-literal parsing as before. A duplicate
+    # declaration (in the bdd script and elsewhere, or in two
+    # inline scripts) resolves first-in-document-order, as the
+    # search already did inside the bdd script; later duplicates
+    # are ignored.
+    page_source, page_masked = page_js_views(html)
     return PageData(
         token,
         players,
         final,
-        _declared_languages(source, masked),
+        _declared_languages(page_source, page_masked),
         _eps_meta(source, masked, players),
-        _host_infos(source, masked),
+        _host_infos(page_source, page_masked),
     )
 
 
