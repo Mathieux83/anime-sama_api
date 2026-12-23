@@ -273,6 +273,82 @@ def _origin(url: str) -> str | None:
     return f"{parsed.scheme}://{netloc}/"
 
 
+def _host_key(url: str) -> str | None:
+    # Compare hosts as DNS sees them: case, a trailing root dot and
+    # IDNA spelling must not disguise the same host.
+    try:
+        hostname = urlparse(url).hostname
+    except ValueError:
+        return None
+    if hostname is None:
+        return None
+    hostname = hostname.rstrip(".")
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return hostname
+
+
+def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
+    # An http target on a host already reached over https during this
+    # resolution would send the next request (cookies/token) in
+    # cleartext; a cross-host http target is a new origin, not a
+    # downgrade of a known https host.
+    try:
+        scheme = urlparse(url).scheme
+    except ValueError:
+        return False
+    return scheme == "http" and _host_key(url) in https_hosts
+
+
+async def _get_without_downgrade(
+    client: AsyncClient,
+    url: str,
+    sleep: Callable[[float], Awaitable[None]],
+    https_hosts: set[str],
+) -> Response | None:
+    """GET *url*, following redirects one hop at a time.
+
+    httpx would follow an https->http redirect to the same host before
+    the caller could refuse it, so redirects are followed manually and
+    a downgrade (see ``_is_http_downgrade``) returns None before any
+    cleartext request is issued. Redirect loops and chains past the
+    httpx default of 20 hops also return None. *https_hosts* collects
+    every host reached over https, across calls, so a downgrade
+    laundered through another host is still refused.
+    """
+    visited = {url}
+    current = url
+    for _ in range(21):
+        try:
+            scheme = urlparse(current).scheme
+        except ValueError:
+            scheme = ""
+        if scheme == "https":
+            host = _host_key(current)
+            if host is not None:
+                https_hosts.add(host)
+        response = await get_with_retries(
+            client, current, follow_redirects=False, sleep=sleep
+        )
+        if not response.is_redirect:
+            return response
+        target = urljoin(current, response.headers["location"])
+        if _is_http_downgrade(target, https_hosts):
+            logger.warning(
+                "find_site_url: refusing https->http downgrade to %s",
+                _safe_url(target),
+            )
+            return None
+        if target in visited:
+            logger.warning("find_site_url: redirect cycle at %s", _safe_url(target))
+            return None
+        visited.add(target)
+        current = target
+    logger.warning("find_site_url: too many redirects from %s", _safe_url(url))
+    return None
+
+
 def _is_transfer_page(text: str, url: str) -> bool:
     low = text.casefold()
     return (
@@ -349,6 +425,7 @@ async def _resolve_site_url_via_provider(
     client: AsyncClient,
     provider_url: str,
     sleep: Callable[[float], Awaitable[None]],
+    https_hosts: set[str],
 ) -> tuple[str | None, bool]:
     """Follow the provider chain; return (origin, maintenance_seen)."""
     visited: set[str] = set()
@@ -359,11 +436,11 @@ async def _resolve_site_url_via_provider(
             return None, False
         visited.add(url)
         try:
-            response = await get_with_retries(
-                client, url, follow_redirects=True, sleep=sleep
-            )
+            response = await _get_without_downgrade(client, url, sleep, https_hosts)
         except SiteRequestError as exc:
             logger.warning("find_site_url: cannot reach %s (%s)", _safe_url(url), exc)
+            return None, False
+        if response is None:
             return None, False
         if response.is_error or response.is_redirect:
             return None, False
@@ -388,6 +465,12 @@ async def _resolve_site_url_via_provider(
         # The fragment only carries browser localStorage data on the
         # transfer page; the API never needs it.
         next_url = next_url.split("#", 1)[0]
+        if _is_http_downgrade(next_url, https_hosts):
+            logger.warning(
+                "find_site_url: refusing https->http downgrade to %s",
+                _safe_url(next_url),
+            )
+            return None, False
         if next_url == final_url:
             return None, False
         url = next_url
@@ -430,20 +513,23 @@ async def _validated_cached_site_url(
     client: AsyncClient,
     cache_path: Path,
     sleep: Callable[[float], Awaitable[None]],
+    https_hosts: set[str],
 ) -> str | None:
     cached = _read_cached_site_url(cache_path)
     if cached is None:
         return None
     try:
-        response = await get_with_retries(
-            client, cached, follow_redirects=True, sleep=sleep
-        )
+        response = await _get_without_downgrade(client, cached, sleep, https_hosts)
     except SiteRequestError as exc:
         logger.warning(
             "find_site_url: cached URL %s unreachable (%s)",
             _safe_url(cached),
             exc,
         )
+        return None
+    if response is None:
+        # Downgrade refused: the cached https origin stays on disk,
+        # never overwritten with the http one.
         return None
     if response.is_error or response.is_redirect:
         return None
@@ -473,14 +559,19 @@ async def find_site_url(
 
     Follows the provider page (crossing transfer pages) to the live
     origin and caches it; when the provider chain fails, the cached
-    URL is revalidated against the homepage before use. Returns
-    None when the site is in maintenance or no URL can be resolved.
+    URL is revalidated against the homepage before use. An
+    https->http downgrade to a host already reached over https is
+    refused on both paths, before any cleartext request, so neither
+    the returned origin nor the cache downgrades a known https host.
+    Returns None when the site is in maintenance or no URL can be
+    resolved.
     """
     owned_client = client is None
     client = client if client is not None else make_internal_client()
     try:
+        https_hosts: set[str] = set()
         origin, maintenance = await _resolve_site_url_via_provider(
-            client, provider_url, sleep
+            client, provider_url, sleep, https_hosts
         )
         if maintenance:
             return None
@@ -488,7 +579,7 @@ async def find_site_url(
             _write_site_url_cache(_site_url_cache_path(cache_path), origin)
             return origin
         return await _validated_cached_site_url(
-            client, _site_url_cache_path(cache_path), sleep
+            client, _site_url_cache_path(cache_path), sleep, https_hosts
         )
     finally:
         if owned_client:
