@@ -333,7 +333,7 @@ def download(
             # infix neighbour (Episode 1.sample.mkv) is a user file,
             # never deleted and never a success, and partial yt-dlp
             # files never count. The (size, mtime_ns, ctime_ns, inode)
-            # snapshot lets an attempt tell what it actually produced
+            # snapshot lets a session tell what it actually produced
             # or modified, not merely what shares a prefix.
             prefix = f"{full_path.name}.".casefold()
             parent = full_path.parent
@@ -377,6 +377,17 @@ def download(
             "continuedl": False,
             "overwrites": False,
         }
+        # Snapshot once for the whole download session, not per
+        # attempt or player: a file written by an attempt that then
+        # fails is skipped by yt-dlp on the next try (overwrites
+        # off, exit 0, untouched) and must still count as this
+        # session's output. Files already present here are
+        # pre-existing neighbours: untouched, they never count.
+        try:
+            before = output_files()
+        except OSError as exception:
+            logger.error("Could not download %s: %s", episode.name, exception)
+            return False
         success = False
         for player in episode.consume_player(
             prefer_languages, players_config.prefers, players_config.bans
@@ -412,17 +423,18 @@ def download(
                 continue
             while True:
                 try:
-                    before = output_files()
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
                             # Success needs a real output from
-                            # this attempt: a non-empty, non-sidecar
+                            # this session: a non-empty, non-sidecar
                             # file at the exact output name that is
-                            # new or whose snapshot changed. An
-                            # untouched pre-existing file, zero
-                            # output, an empty video, sidecars alone
-                            # and infix neighbours are failures.
+                            # new or changed since the session
+                            # snapshot (an earlier attempt may have
+                            # written it before failing). An untouched
+                            # pre-existing file, zero output, an
+                            # empty video, sidecars alone and infix
+                            # neighbours are failures.
                             success = any(
                                 snapshot[0] > 0
                                 and candidate.suffix.casefold()
