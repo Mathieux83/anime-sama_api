@@ -9,7 +9,7 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, get_args
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from httpx import AsyncClient, Response
@@ -26,7 +26,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import clean_html, is_literal, parse_http_url
+from .utils import is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -221,10 +221,65 @@ def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
     return None
 
 
-_ANCHOR_RE = re.compile(
-    r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
+class _AnchorParser(HTMLParser):
+    """Collect (href, inner text) anchors in one linear pass.
+
+    Replaces the ``<a ...>(.*?)</a>`` regex, quadratic on unclosed
+    anchors (audit tour 3, finding 1). Inner text is plain
+    (entities decoded, tags become a space) and capped: the only
+    reader looks for a short provider label. A new ``<a>`` closes
+    the previous one, as in HTML; a final unclosed anchor is
+    dropped, as the regex dropped it.
+    """
+
+    _MAX_INNER = 1024
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.anchors: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._parts: list[str] = []
+        self._inner_len = 0
+
+    def _append(self, text: str) -> None:
+        room = self._MAX_INNER - self._inner_len
+        if room > 0:
+            self._parts.append(text[:room])
+            self._inner_len += min(len(text), room)
+
+    def _finish(self) -> None:
+        if self._href:
+            inner = " ".join("".join(self._parts).split())
+            self.anchors.append((self._href, inner))
+        self._href = None
+        self._parts = []
+        self._inner_len = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._finish()
+            self._href = dict(attrs).get("href") or None
+        elif self._href is not None:
+            self._append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._finish()
+        elif self._href is not None:
+            self._append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._append(data)
+
+
+def _anchors(text: str) -> list[tuple[str, str]]:
+    parser = _AnchorParser()
+    parser.feed(text)
+    parser.close()
+    return parser.anchors
+
+
 _META_REFRESH_RE = re.compile(
     r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
     r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
@@ -273,6 +328,82 @@ def _origin(url: str) -> str | None:
     return f"{parsed.scheme}://{netloc}/"
 
 
+def _host_key(url: str) -> str | None:
+    # Compare hosts as DNS sees them: case, a trailing root dot and
+    # IDNA spelling must not disguise the same host.
+    try:
+        hostname = urlparse(url).hostname
+    except ValueError:
+        return None
+    if hostname is None:
+        return None
+    hostname = hostname.rstrip(".")
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return hostname
+
+
+def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
+    # An http target on a host already reached over https during this
+    # resolution would send the next request (cookies/token) in
+    # cleartext; a cross-host http target is a new origin, not a
+    # downgrade of a known https host.
+    try:
+        scheme = urlparse(url).scheme
+    except ValueError:
+        return False
+    return scheme == "http" and _host_key(url) in https_hosts
+
+
+async def _get_without_downgrade(
+    client: AsyncClient,
+    url: str,
+    sleep: Callable[[float], Awaitable[None]],
+    https_hosts: set[str],
+) -> Response | None:
+    """GET *url*, following redirects one hop at a time.
+
+    httpx would follow an https->http redirect to the same host before
+    the caller could refuse it, so redirects are followed manually and
+    a downgrade (see ``_is_http_downgrade``) returns None before any
+    cleartext request is issued. Redirect loops and chains past the
+    httpx default of 20 hops also return None. *https_hosts* collects
+    every host reached over https, across calls, so a downgrade
+    laundered through another host is still refused.
+    """
+    visited = {url}
+    current = url
+    for _ in range(21):
+        try:
+            scheme = urlparse(current).scheme
+        except ValueError:
+            scheme = ""
+        if scheme == "https":
+            host = _host_key(current)
+            if host is not None:
+                https_hosts.add(host)
+        response = await get_with_retries(
+            client, current, follow_redirects=False, sleep=sleep
+        )
+        if not response.is_redirect:
+            return response
+        target = urljoin(current, response.headers["location"])
+        if _is_http_downgrade(target, https_hosts):
+            logger.warning(
+                "find_site_url: refusing https->http downgrade to %s",
+                _safe_url(target),
+            )
+            return None
+        if target in visited:
+            logger.warning("find_site_url: redirect cycle at %s", _safe_url(target))
+            return None
+        visited.add(target)
+        current = target
+    logger.warning("find_site_url: too many redirects from %s", _safe_url(url))
+    return None
+
+
 def _is_transfer_page(text: str, url: str) -> bool:
     low = text.casefold()
     return (
@@ -305,10 +436,11 @@ def _next_url(response) -> str | None:
     current_url = str(response.url)
 
     # 1. Provider page: the "Accéder à Anime-Sama" link.
-    for href, inner in _ANCHOR_RE.findall(text):
-        cleaned = clean_html(inner).casefold()
+    anchors = _anchors(text)
+    for href, inner in anchors:
+        cleaned = inner.casefold()
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
-            return urljoin(current_url, unescape(href))
+            return urljoin(current_url, href)
 
     # 2. HTML meta refresh interstitial.
     meta = _META_REFRESH_RE.search(text)
@@ -336,8 +468,8 @@ def _next_url(response) -> str | None:
     # 5. Last resort on a transfer page: a link to another anime-sama host.
     if _is_transfer_page(text, current_url):
         current_host = urlparse(current_url).netloc
-        for href, _inner in _ANCHOR_RE.findall(text):
-            candidate = urljoin(current_url, unescape(href))
+        for href, _inner in anchors:
+            candidate = urljoin(current_url, href)
             parsed = urlparse(candidate)
             if parsed.netloc != current_host and "anime-sama" in parsed.netloc:
                 return candidate
@@ -349,6 +481,7 @@ async def _resolve_site_url_via_provider(
     client: AsyncClient,
     provider_url: str,
     sleep: Callable[[float], Awaitable[None]],
+    https_hosts: set[str],
 ) -> tuple[str | None, bool]:
     """Follow the provider chain; return (origin, maintenance_seen)."""
     visited: set[str] = set()
@@ -359,11 +492,11 @@ async def _resolve_site_url_via_provider(
             return None, False
         visited.add(url)
         try:
-            response = await get_with_retries(
-                client, url, follow_redirects=True, sleep=sleep
-            )
+            response = await _get_without_downgrade(client, url, sleep, https_hosts)
         except SiteRequestError as exc:
             logger.warning("find_site_url: cannot reach %s (%s)", _safe_url(url), exc)
+            return None, False
+        if response is None:
             return None, False
         if response.is_error or response.is_redirect:
             return None, False
@@ -388,6 +521,12 @@ async def _resolve_site_url_via_provider(
         # The fragment only carries browser localStorage data on the
         # transfer page; the API never needs it.
         next_url = next_url.split("#", 1)[0]
+        if _is_http_downgrade(next_url, https_hosts):
+            logger.warning(
+                "find_site_url: refusing https->http downgrade to %s",
+                _safe_url(next_url),
+            )
+            return None, False
         if next_url == final_url:
             return None, False
         url = next_url
@@ -430,20 +569,23 @@ async def _validated_cached_site_url(
     client: AsyncClient,
     cache_path: Path,
     sleep: Callable[[float], Awaitable[None]],
+    https_hosts: set[str],
 ) -> str | None:
     cached = _read_cached_site_url(cache_path)
     if cached is None:
         return None
     try:
-        response = await get_with_retries(
-            client, cached, follow_redirects=True, sleep=sleep
-        )
+        response = await _get_without_downgrade(client, cached, sleep, https_hosts)
     except SiteRequestError as exc:
         logger.warning(
             "find_site_url: cached URL %s unreachable (%s)",
             _safe_url(cached),
             exc,
         )
+        return None
+    if response is None:
+        # Downgrade refused: the cached https origin stays on disk,
+        # never overwritten with the http one.
         return None
     if response.is_error or response.is_redirect:
         return None
@@ -473,14 +615,19 @@ async def find_site_url(
 
     Follows the provider page (crossing transfer pages) to the live
     origin and caches it; when the provider chain fails, the cached
-    URL is revalidated against the homepage before use. Returns
-    None when the site is in maintenance or no URL can be resolved.
+    URL is revalidated against the homepage before use. An
+    https->http downgrade to a host already reached over https is
+    refused on both paths, before any cleartext request, so neither
+    the returned origin nor the cache downgrades a known https host.
+    Returns None when the site is in maintenance or no URL can be
+    resolved.
     """
     owned_client = client is None
     client = client if client is not None else make_internal_client()
     try:
+        https_hosts: set[str] = set()
         origin, maintenance = await _resolve_site_url_via_provider(
-            client, provider_url, sleep
+            client, provider_url, sleep, https_hosts
         )
         if maintenance:
             return None
@@ -488,7 +635,7 @@ async def find_site_url(
             _write_site_url_cache(_site_url_cache_path(cache_path), origin)
             return origin
         return await _validated_cached_site_url(
-            client, _site_url_cache_path(cache_path), sleep
+            client, _site_url_cache_path(cache_path), sleep, https_hosts
         )
     finally:
         if owned_client:
@@ -510,6 +657,22 @@ class EpisodeRelease:
         return (
             f"{self.series_name} - {self.episode_name} {flags.get(self.language, '')}"
         )
+
+
+def _resolved_image_url(site_url: str, raw_image_url: str) -> str | None:
+    """Resolve a card image against *site_url*, or None when invalid.
+
+    Images are served cross-origin by the real site
+    (raw.githubusercontent.com): public http(s) is required,
+    same-origin is not. A missing image stays "".
+    """
+    if not raw_image_url:
+        return ""
+    try:
+        image_url = urljoin(site_url, raw_image_url)
+    except ValueError:
+        return None
+    return image_url if parse_http_url(image_url) is not None else None
 
 
 class AnimeSama(OwnedClientMixin):
@@ -577,6 +740,14 @@ class AnimeSama(OwnedClientMixin):
                 logger.warning("search: skipping cross-origin card %r", _safe_url(url))
                 continue
 
+            image_url = _resolved_image_url(self.site_url, card["image_url"])
+            if image_url is None:
+                logger.warning(
+                    "search: skipping card with invalid image URL %r",
+                    _safe_url(card["image_url"]),
+                )
+                continue
+
             card_types = set(_checked_types(card["types"], url))
             try:
                 catalogue = Catalogue(
@@ -584,7 +755,7 @@ class AnimeSama(OwnedClientMixin):
                     name=card["name"],
                     types=card_types,
                     languages=set(card["languages"]),
-                    image_url=card["image_url"],
+                    image_url=image_url,
                     client=self.client,
                     sleep=self._sleep,
                 )
@@ -627,11 +798,6 @@ class AnimeSama(OwnedClientMixin):
 
             try:
                 page_url = urljoin(self.site_url, page_href)
-                image_url = (
-                    urljoin(self.site_url, card["image_url"])
-                    if card["image_url"]
-                    else ""
-                )
             except ValueError:
                 logger.warning(
                     "new_episodes: skipping invalid homepage card %r",
@@ -652,13 +818,16 @@ class AnimeSama(OwnedClientMixin):
                     _safe_url(page_url),
                 )
                 continue
-            # Images are served cross-origin by the real homepage
-            # (raw.githubusercontent.com): public http(s) is required,
-            # same-origin is not. A missing image stays "".
-            if image_url and parse_http_url(image_url) is None:
+            # Strip query and fragment: tracking parameters would
+            # pollute the episode link and make the RSS guid
+            # (page_url#language#episode) unstable, a fragment
+            # would make it ambiguous.
+            page_url = urlunsplit(page_parts._replace(query="", fragment=""))
+            image_url = _resolved_image_url(self.site_url, card["image_url"])
+            if image_url is None:
                 logger.warning(
                     "new_episodes: skipping card with invalid image URL %r",
-                    _safe_url(image_url),
+                    _safe_url(card["image_url"]),
                 )
                 continue
 
@@ -727,8 +896,13 @@ class AnimeSama(OwnedClientMixin):
         def __init__(self) -> None:
             super().__init__(convert_charrefs=True)
             self.pages: list[int] = []
-            # (tag, opens the pagination block) for each open element.
+            # (tag, opens the pagination block) for each open element,
+            # plus tag -> open positions and the open-block count, so
+            # end tags and anchor checks stay O(1) amortized instead
+            # of rescanning the whole stack (audit tour 3, finding 1).
             self._stack: list[tuple[str, bool]] = []
+            self._positions: dict[str, list[int]] = {}
+            self._block_depth = 0
 
         def handle_starttag(
             self, tag: str, attrs: list[tuple[str, str | None]]
@@ -738,7 +912,7 @@ class AnimeSama(OwnedClientMixin):
                 attributes.get(name) or "" for name in ("id", "class", "aria-label")
             ).lower()
             opens_block = "pagination" in marker
-            if tag == "a" and (opens_block or any(flag for _, flag in self._stack)):
+            if tag == "a" and (opens_block or self._block_depth):
                 match = re.search(r"(?:^|[?&])page=(\d+)", attributes.get("href") or "")
                 if match:
                     digits = match.group(1).lstrip("0")
@@ -747,13 +921,19 @@ class AnimeSama(OwnedClientMixin):
                     else:
                         self.pages.append(int(digits or "0"))
             if tag not in self._VOID_TAGS:
+                self._positions.setdefault(tag, []).append(len(self._stack))
                 self._stack.append((tag, opens_block))
+                self._block_depth += opens_block
 
         def handle_endtag(self, tag: str) -> None:
-            for index in range(len(self._stack) - 1, -1, -1):
-                if self._stack[index][0] == tag:
-                    del self._stack[index:]
-                    break
+            positions = self._positions.get(tag)
+            if not positions:
+                return
+            index = positions[-1]
+            while len(self._stack) > index:
+                popped_tag, opens_block = self._stack.pop()
+                self._positions[popped_tag].pop()
+                self._block_depth -= opens_block
 
     @staticmethod
     def _last_search_page(html: str) -> int:

@@ -101,7 +101,9 @@ _REGEX_KEYWORDS = {
 }
 
 
-def _js_views(source: str) -> tuple[str, str]:
+def _js_views(
+    source: str, *, unterminated_comment_raises: bool = True
+) -> tuple[str, str]:
     """Return (comment-free, masked) views of JS *source*, same length.
 
     A small tokenizer walks code, strings, template literals, regex
@@ -112,7 +114,9 @@ def _js_views(source: str) -> tuple[str, str]:
     view -- a fake ``var epsN``/``epsJeton`` inside a string, comment
     or regex is invisible there -- and reads the values from the
     comment-free view at the same offsets. An unterminated block
-    comment is invalid JS.
+    comment is invalid JS: it raises, unless
+    ``unterminated_comment_raises`` is false (whole-page scripts),
+    where it blanks the rest of the source instead.
     """
     clean = list(source)
     masked = list(source)
@@ -160,7 +164,10 @@ def _js_views(source: str) -> tuple[str, str]:
         if source.startswith("/*", i):
             end = source.find("*/", i + 2)
             if end == -1:
-                raise LinkError("Unterminated comment in bdd script")
+                if unterminated_comment_raises:
+                    raise LinkError("Unterminated comment in bdd script")
+                blank(i, size, both=True)
+                break
             blank(i, end + 2, both=True)
             i = end + 2
             continue
@@ -249,6 +256,35 @@ def _js_views(source: str) -> tuple[str, str]:
             continue
         i += 1
         regex_allowed = char not in ")]"
+    return "".join(clean), "".join(masked)
+
+
+_SCRIPT_RE = re.compile(
+    r"<script\b[^>]*>(.*?)(?:</script\s*>|\Z)", re.IGNORECASE | re.DOTALL
+)
+
+
+def _page_js_views(html: str) -> tuple[str, str]:
+    """(comment-free, masked) JS views of a whole page, same length.
+
+    Only ``<script>`` contents are JavaScript: they go through
+    ``_js_views`` (an unterminated block comment blanks that
+    script's rest), everything else is blanked, newlines kept.
+    Page text (``l'anime``, bare URLs) cannot open a string or
+    comment hiding a call, and a fake call in a ``//`` comment or
+    a string is invisible on the masked view; real arguments are
+    read from the comment-free view at the same offsets. Callers
+    strip ``<!-- -->`` first, so a script inside an HTML comment
+    never reaches here.
+    """
+    clean = ["\n" if char == "\n" else " " for char in html]
+    masked = list(clean)
+    for match in _SCRIPT_RE.finditer(html):
+        script_clean, script_masked = _js_views(
+            match.group(1), unterminated_comment_raises=False
+        )
+        clean[match.start(1) : match.end(1)] = script_clean
+        masked[match.start(1) : match.end(1)] = script_masked
     return "".join(clean), "".join(masked)
 
 
