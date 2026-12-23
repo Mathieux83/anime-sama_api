@@ -170,45 +170,45 @@ class Catalogue(OwnedClientMixin):
                 values.setdefault(clean_label, []).append(clean_html(value))
         return values
 
-    async def news(self) -> str:
-        """Return the catalogue's news line, or "" when absent."""
-        search = re.findall(r"Actualité.+?>(.+?)<", await self.page())
+    async def _info_text(self, label: str) -> str | None:
+        values = (await self._info_values()).get(label, [])
+        return values[0] if values else None
 
-        if not search:
-            return ""
-
-        return clean_html(search[0])
-
-    async def state(self) -> str:
-        """Return the release state (a ``State`` literal), or "" when unknown."""
+    async def _info_int(self, labels: tuple[str, ...], pattern: str) -> int | None:
         info = await self._info_values()
-        states = info.get("statut", [])
-        if states:
-            if states[0] in get_args(State):
-                return states[0]
-            logger.warning(
-                f"Error while parsing '{states[0]}'. \nPlease report this to the developer with URL: {self.url}",
-            )
-        return ""
-
-    async def year(self) -> int | None:
-        """Return the release year from the info block, or None."""
-        info = await self._info_values()
-        for label in ("diffusion", "année", "année de sortie", "début"):
+        for label in labels:
             for value in info.get(label, []):
-                match = re.search(r"\b(?:19|20)\d{2}\b", value)
+                match = re.search(pattern, value)
                 if match:
                     return int(match.group(0))
         return None
 
+    async def _page_text(self, pattern: str, flags: int = 0) -> str:
+        match = re.search(pattern, await self.page(), flags)
+        return clean_html(match.group(1)) if match else ""
+
+    async def news(self) -> str:
+        """Return the catalogue's news line, or "" when absent."""
+        return await self._page_text(r"Actualit\u00e9.+?>(.+?)<")
+
+    async def state(self) -> str:
+        """Return the release state (a ``State`` literal), or "" when unknown."""
+        state = await self._info_text("statut")
+        if state is None or state in get_args(State):
+            return state or ""
+        logger.warning(
+            f"Error while parsing '{state}'. \nPlease report this to the developer with URL: {self.url}",
+        )
+        return ""
+
+    async def year(self) -> int | None:
+        """Return the release year from the info block, or None."""
+        labels = ("diffusion", "ann\u00e9e", "ann\u00e9e de sortie", "d\u00e9but")
+        return await self._info_int(labels, r"\b(?:19|20)\d{2}\b")
+
     async def episode_count(self) -> int | None:
         """Return the announced episode count, or None."""
-        info = await self._info_values()
-        for value in info.get("épisodes", []):
-            match = re.search(r"\d+", value)
-            if match:
-                return int(match.group(0))
-        return None
+        return await self._info_int(("\u00e9pisodes",), r"\d+")
 
     async def chapter_count(self) -> int | None:
         """Deprecated: Anime-Sama no longer provides chapter counts."""
@@ -217,60 +217,29 @@ class Catalogue(OwnedClientMixin):
             DeprecationWarning,
             stacklevel=2,
         )
-        info = await self._info_values()
-        for value in info.get("chapitres", []):
-            match = re.search(r"\d+", value)
-            if match:
-                return int(match.group(0))
-        return None
+        return await self._info_int(("chapitres",), r"\d+")
 
     async def creator(self) -> str:
         """Return the creator (author) name, or "" when absent."""
-        info = await self._info_values()
-        creators = info.get("auteur", [])
-
-        if not creators:
-            return ""
-
-        return creators[0]
+        return await self._info_text("auteur") or ""
 
     async def studio(self) -> str:
         """Return the studio name, or "" when absent."""
-        info = await self._info_values()
-        studios = info.get("studio", [])
-
-        if not studios:
-            return ""
-
-        return studios[0]
+        return await self._info_text("studio") or ""
 
     async def correspondence(self) -> str:
         """Return the episode/chapter correspondence note, or ""."""
-        page = await self.page()
-        match = re.search(
+        return await self._page_text(
             r"Correspondance\s*:.*?</strong>\s*(.*?)</span>",
-            page,
             re.IGNORECASE | re.DOTALL,
         )
-
-        if not match:
-            return ""
-
-        return clean_html(match.group(1))
 
     async def synopsis(self) -> str:
         """Return the synopsis text, or "" when absent."""
-        page = await self.page()
-        synopsis = re.search(
-            r"""<p\b[^>]*id=["'][^"']*\bsynopsisText\b[^"']*["'][^>]*>(.*?)</p\s*>""",
-            page,
+        return await self._page_text(
+            r"<p\b[^>]*id=[\"\x27][^\"\x27]*\bsynopsisText\b[^\"\x27]*[\"\x27][^>]*>(.*?)</p\s*>",
             re.IGNORECASE | re.DOTALL,
         )
-
-        if not synopsis:
-            return ""
-
-        return clean_html(synopsis.group(1))
 
     async def is_mature(self) -> bool:
         """Return True if the catalogue contain a warning about adult content"""

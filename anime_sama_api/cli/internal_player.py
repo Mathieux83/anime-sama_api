@@ -1,13 +1,9 @@
 import ntpath
 import os
 import subprocess
-from typing import Protocol
 
-from rich import print
-
-from anime_sama_api.cli import config as config_module
-from anime_sama_api.langs import Lang
-from anime_sama_api.link_resolver import LinkError, validate_url
+from ..link_resolver import LinkError, validate_url
+from . import config as config_module
 
 # Players known to accept "--" as end-of-options before the URL.
 _DOUBLE_DASH_PLAYERS = {"mpv", "vlc"}
@@ -21,19 +17,6 @@ class PlayerLaunchError(RuntimeError):
     the user can fix the setting. A library module never exits the
     process: the CLI catches this error and reports it.
     """
-
-
-class PlayableEpisode(Protocol):
-    """Anything ``play_episode`` can play: it only needs ``best()``.
-
-    ``best()`` returns the first playable URL, or ``None`` when no
-    player resolves (``play_episode`` then reports it and returns
-    ``None``). Non-skippable resolution failures propagate:
-    ``Episode.best()`` raises ``RateLimitedError`` when the site
-    rate-limits resolution. ``Episode`` satisfies this protocol.
-    """
-
-    def best(self, prefer_languages: list[Lang]) -> str | None: ...
 
 
 def open_silent_process(command: list[str]) -> subprocess.Popen[bytes]:
@@ -84,16 +67,3 @@ def _player_command(target: str, args: list[str] | None) -> list[str]:
 def play_url(url: str, args: list[str] | None = None) -> subprocess.Popen[bytes]:
     """Start the configured player on an already-resolved URL."""
     return open_silent_process(_player_command(url, args))
-
-
-def play_episode(
-    episode: PlayableEpisode,
-    prefer_languages: list[Lang],
-    args: list[str] | None = None,
-) -> subprocess.Popen[bytes] | None:
-    best = episode.best(prefer_languages)
-    if best is None:
-        print("[red]No player available")
-        return None
-
-    return play_url(best, args)

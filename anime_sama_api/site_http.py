@@ -14,7 +14,6 @@ from typing import Any, Self
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from httpx._client import UseClientDefault
 
 _BACKOFF_DELAYS = (0.5, 1.0, 2.0)
 _RETRYABLE_STATUSES = (408, 429)
@@ -243,7 +242,7 @@ async def get_with_retries(
     timeout: float | None = 10.0,
     attempts: int = 3,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-    follow_redirects: bool | UseClientDefault = httpx.USE_CLIENT_DEFAULT,
+    follow_redirects: bool | None = None,
     now: Callable[[], datetime] | None = None,
 ) -> httpx.Response:
     """GET ``url``, retrying transient failures with backoff.
@@ -254,7 +253,8 @@ async def get_with_retries(
     valid ``Retry-After`` header (whole seconds or HTTP date) waits
     that long instead, clamped to [0, 30] seconds. ``timeout=None``
     keeps the client's own timeout; the default is an explicit 10 s.
-    ``follow_redirects`` defaults to the client's own policy.
+    ``follow_redirects=None`` (the default) keeps the client's own
+    policy.
     ``now`` supplies the clock for HTTP-date ``Retry-After`` values
     (defaults to the wall clock); tests inject a fixed clock.
 
@@ -268,9 +268,11 @@ async def get_with_retries(
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}.")
     # httpx reads timeout=None as "no timeout"; the client's own
-    # timeout is spelled USE_CLIENT_DEFAULT.
-    effective_timeout: float | UseClientDefault = (
-        httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+    # timeout/policy are spelled USE_CLIENT_DEFAULT. Its type is a
+    # private httpx API, so it stays unannotated here.
+    effective_timeout = httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+    effective_follow_redirects = (
+        httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects
     )
     last_error: httpx.TransportError | None = None
     last_response: httpx.Response | None = None
@@ -281,7 +283,7 @@ async def get_with_retries(
                 params=params,
                 headers=headers,
                 timeout=effective_timeout,
-                follow_redirects=follow_redirects,
+                follow_redirects=effective_follow_redirects,
             )
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)

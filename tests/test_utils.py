@@ -5,13 +5,7 @@ from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.utils import (
     clean_html,
     remove_some_js_comments,
-    split_and_strip,
 )
-
-
-def test_split_and_strip():
-    data = "some\t \ngood\r\f\v\ntext"
-    assert split_and_strip(data, (" ", "\r")) == ["some", "good", "text"]
 
 
 def test_remove_some_js_comments():

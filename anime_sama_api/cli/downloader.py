@@ -33,64 +33,82 @@ from yt_dlp.utils import DownloadError
 if TYPE_CHECKING:
     from yt_dlp import _LoggerProtocol, _Params
 
-from anime_sama_api.cli import config as config_module
-from anime_sama_api.cli.config import PlayersConfig
-from anime_sama_api.cli.error_handling import reaction_to, ydl_log_filter
-from anime_sama_api.episode import (
+from ..episode import (
     DeferredPlayers,
     Episode,
+    Languages,
     Players,
     iter_resolved_players,
     resolve_reference,
 )
-from anime_sama_api.langs import Lang
-
+from ..langs import Lang
 from ..link_resolver import LinkError, RateLimitedError, validate_url
+from .config import PlayersConfig
+from .error_handling import reaction_to, ydl_log_filter
 
 logger = logging.getLogger(__name__)
 logger.addFilter(ydl_log_filter)
 console = get_console()
 
-# The progress bars depend on the user config (``show_players``), which is
-# loaded lazily (see cli/config.py): build them on first download so that
-# importing this module never reads the config file from disk.
-download_progress: Progress
-total_progress: Progress
-progress: Group
-_progress_ready = False
 
+class _DownloadSession:
+    """Progress bars owned by one download call.
 
-def _ensure_progress() -> None:
-    global download_progress, total_progress, progress, _progress_ready
-    if _progress_ready:
-        return
-    download_progress_list: list[str | ProgressColumn] = [
-        "[bold blue]{task.fields[episode_name]}",
-        BarColumn(bar_width=None),
-        "[progress.percentage]{task.percentage:>3.1f}%",
-        TransferSpeedColumn(),
-        TotalFileSizeColumn(),
-        TimeRemainingColumn(compact=True, elapsed_when_finished=True),
-    ]
-    if config_module.config.show_players:
-        download_progress_list.insert(
-            1,
-            TextColumn(
-                "[green]{task.fields[site]}",
-                table_column=Column(max_width=12),
-                justify="right",
-            ),
+    Built from an explicit ``show_players`` flag, never from the
+    config singleton, and never shared between calls.
+    """
+
+    def __init__(self, show_players: bool = False) -> None:
+        columns: list[str | ProgressColumn] = [
+            "[bold blue]{task.fields[episode_name]}",
+            BarColumn(bar_width=None),
+            "[progress.percentage]{task.percentage:>3.1f}%",
+            TransferSpeedColumn(),
+            TotalFileSizeColumn(),
+            TimeRemainingColumn(compact=True, elapsed_when_finished=True),
+        ]
+        if show_players:
+            columns.insert(
+                1,
+                TextColumn(
+                    "[green]{task.fields[site]}",
+                    table_column=Column(max_width=12),
+                    justify="right",
+                ),
+            )
+        self.downloads = Progress(*columns, console=console)
+        self.total = Progress(
+            TextColumn("[bold cyan]{task.description}"),
+            BarColumn(bar_width=None),
+            MofNCompleteColumn(),
+            TimeRemainingColumn(elapsed_when_finished=True),
+            console=console,
         )
-    download_progress = Progress(*download_progress_list, console=console)
-    total_progress = Progress(
-        TextColumn("[bold cyan]{task.description}"),
-        BarColumn(bar_width=None),
-        MofNCompleteColumn(),
-        TimeRemainingColumn(elapsed_when_finished=True),
-        console=console,
-    )
-    progress = Group(total_progress, download_progress)
-    _progress_ready = True
+        self.group = Group(self.total, self.downloads)
+
+
+class _DownloadableEpisode(Protocol):
+    """The episode surface ``download`` uses (``Episode`` and
+    ``LazyEpisode`` both satisfy it, so no cast at the seam)."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def series_name(self) -> str: ...
+
+    @property
+    def season_name(self) -> str: ...
+
+    @property
+    def languages(self) -> Languages: ...
+
+    def consume_player(
+        self,
+        prefer_languages: list[Lang],
+        prefer_players: list[str] | None = None,
+        ban_players: list[str] | None = None,
+    ) -> Generator[str]: ...
 
 
 _WINDOWS_RESERVED_NAMES = {
@@ -149,7 +167,7 @@ class _DownloadStopped(Exception):
 
 
 def _episode_full_path(
-    episode: Episode, path: Path, episode_path: str, ep_year: int | None
+    episode: _DownloadableEpisode, path: Path, episode_path: str, ep_year: int | None
 ) -> Path:
     """The output path (without extension) for one episode.
 
@@ -180,7 +198,7 @@ def _episode_full_path(
 
 
 def download(
-    episode: Episode,
+    episode: _DownloadableEpisode,
     path: Path,
     episode_path: str = "{episode}",
     prefer_languages: list[Lang] | None = None,
@@ -194,6 +212,7 @@ def download(
     _total_task_id: TaskID | None = None,
     stopped: threading.Event | None = None,
     _suffix: int | None = None,
+    _session: _DownloadSession | None = None,
 ) -> bool:
     """Download one episode with yt-dlp; return True on success.
 
@@ -209,24 +228,24 @@ def download(
     in-flight via the progress hook, between retries by waking the
     backoff wait -- and returns False.
     """
-    _ensure_progress()
+    session = _session or _DownloadSession()
     if prefer_languages is None:
         prefer_languages = ["VOSTFR"]
     if players_config is None:
         players_config = PlayersConfig([], [])
     if stopped is not None and stopped.is_set():
         if _total_task_id is not None:
-            total_progress.update(_total_task_id, advance=1)
+            session.total.update(_total_task_id, advance=1)
         return False
     if not any(episode.languages.values()):
         logger.error("No player available")
         if _total_task_id is not None:
-            total_progress.update(_total_task_id, advance=1)
+            session.total.update(_total_task_id, advance=1)
         return False
-    me = download_progress.add_task(
+    me = session.downloads.add_task(
         "download", episode_name=episode.name, site="", total=None
     )
-    task = next(t for t in download_progress.tasks if t.id == me)
+    task = next(t for t in session.downloads.tasks if t.id == me)
     try:
         full_path = _episode_full_path(episode, path, episode_path, ep_year)
         if _suffix is not None:
@@ -255,8 +274,8 @@ def download(
             if not isinstance(data, dict) or data.get("status") != "downloading":
                 return
             task.total = data.get("total_bytes") or data.get("total_bytes_estimate")
-            download_progress.start_task(me)
-            download_progress.update(me, completed=data.get("downloaded_bytes", 0))
+            session.downloads.start_task(me)
+            session.downloads.update(me, completed=data.get("downloaded_bytes", 0))
 
         option: _Params = {
             "outtmpl": str(full_path).replace("%", "%%") + ".%(ext)s",
@@ -281,7 +300,7 @@ def download(
             except (LinkError, ValueError):
                 logger.warning("Skipping invalid player URL %r", player)
                 continue
-            download_progress.reset(
+            session.downloads.reset(
                 me,
                 start=False,
                 completed=0,
@@ -291,7 +310,7 @@ def download(
             task.total = None
             retry_time = 1
             success = False
-            download_progress.update(me, site=urlparse(player).hostname)
+            session.downloads.update(me, site=urlparse(player).hostname)
             # Overwrites off: yt-dlp skips existing files yet
             # succeeds, so drop empty leftovers before each try.
             for candidate, size in existing_files().items():
@@ -342,8 +361,6 @@ def download(
                             else:
                                 time.sleep(delay)
                             retry_time *= 2
-                        case "crash":
-                            raise
                         case "":
                             logger.fatal(
                                 "The above error wasn't handle. Please report it to the developer with URL: %s",
@@ -354,13 +371,13 @@ def download(
                 break
         return success
     finally:
-        download_progress.update(me, visible=False)
+        session.downloads.update(me, visible=False)
         if _total_task_id is not None:
-            total_progress.update(_total_task_id, advance=1)
+            session.total.update(_total_task_id, advance=1)
 
 
 def multi_download(
-    episodes: Sequence[Episode],
+    episodes: Sequence[_DownloadableEpisode],
     path: Path,
     episode_path: str = "{episode}",
     concurrent_downloads: dict[str, int] | None = None,
@@ -372,6 +389,7 @@ def multi_download(
     eps_years: Sequence[int | None] | None = None,
     *,
     stopped: threading.Event | None = None,
+    _session: _DownloadSession | None = None,
 ) -> list[bool]:
     """Download several episodes concurrently; return one bool per episode.
 
@@ -396,7 +414,7 @@ def multi_download(
         prefer_languages = ["VOSTFR"]
     if players_config is None:
         players_config = PlayersConfig([], [])
-    _ensure_progress()
+    session = _session or _DownloadSession()
     years = list(eps_years or [])
     years += [None] * max(0, len(episodes) - len(years))
     # Detect output-path collisions before downloading in parallel.
@@ -425,9 +443,9 @@ def multi_download(
             candidate = f"{base_path} ({suffix})".casefold()
         reserved.add(candidate)
         suffixes.append(suffix)
-    batch = total_progress.add_task("Episodes processed", total=len(episodes))
+    batch = session.total.add_task("Episodes processed", total=len(episodes))
     with (
-        Live(progress, console=console),
+        Live(session.group, console=console),
         ThreadPoolExecutor(
             max_workers=max(1, concurrent_downloads.get("video", 1))
         ) as executor,
@@ -448,6 +466,7 @@ def multi_download(
                 _total_task_id=batch,
                 stopped=stopped,
                 _suffix=suffix,
+                _session=session,
             )
             for episode, year, suffix in zip(episodes, years, suffixes)
         ]
@@ -475,8 +494,21 @@ class LazyEpisode:
         self._stopped = stopped
         self.streams: list[AsyncGenerator[str, None]] = []
 
-    def __getattr__(self, name):
-        return getattr(self._episode, name)
+    @property
+    def name(self) -> str:
+        return self._episode.name
+
+    @property
+    def series_name(self) -> str:
+        return self._episode.series_name
+
+    @property
+    def season_name(self) -> str:
+        return self._episode.season_name
+
+    @property
+    def languages(self) -> Languages:
+        return self._episode.languages
 
     def consume_player(
         self,
@@ -517,6 +549,9 @@ class LazyEpisode:
 
 class DownloadConfig(Protocol):
     """The config attributes ``download_episodes`` relies on (read-only)."""
+
+    @property
+    def show_players(self) -> bool: ...
 
     @property
     def download_path(self) -> Path: ...
@@ -574,8 +609,7 @@ async def download_episodes(
 
     def run() -> list[bool]:
         return multi_download(
-            # LazyEpisode delegates the Episode interface download() uses.
-            cast(list[Episode], proxies),
+            proxies,
             config.download_path,
             config.episode_path,
             config.concurrent_downloads,
@@ -586,6 +620,8 @@ async def download_episodes(
             config.format_sort,
             [year] * len(proxies),
             stopped=stopped,
+            # Duck-typed configs predating show_players default off.
+            _session=_DownloadSession(getattr(config, "show_players", False)),
         )
 
     worker = asyncio.create_task(asyncio.to_thread(run))

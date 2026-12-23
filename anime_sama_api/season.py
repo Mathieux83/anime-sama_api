@@ -10,9 +10,7 @@ from urllib.parse import unquote
 
 from httpx import AsyncClient, Response
 
-from anime_sama_api.episode import DeferredPlayers
-
-from .episode import Episode, Languages, Players
+from .episode import DeferredPlayers, Episode, Languages, Players
 from .langs import LangId, flagid2lang, lang2ids
 from .link_resolver import (
     LinkError,
@@ -77,7 +75,6 @@ class EpisodeDataUnavailableError(RuntimeError):
 class SeasonLangPage:
     lang_id: LangId
     html: str = ""
-    episodes_js: str = ""
 
 
 _LoadedPages = tuple[list[SeasonLangPage], _Rows]

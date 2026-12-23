@@ -135,7 +135,7 @@ class LinkResolver:
     ) -> None:
         self.client = client
         self.page_url = page_url
-        self._data: PageData | None = None
+        self.data: PageData | None = None
         self.cache: dict[tuple[str, str], str] = {}
         self._refresh_lock = asyncio.Lock()
         self._sleep = sleep
@@ -165,7 +165,7 @@ class LinkResolver:
             sleep=self._sleep,
             client_factory=self._client_factory,
         )
-        clone._data = self._data
+        clone.data = self.data
         clone.cache = dict(self.cache)
         return clone
 
@@ -180,22 +180,8 @@ class LinkResolver:
         self.cache.clear()
         return response.text
 
-    @property
-    def data(self) -> PageData | None:
-        """Page data parsed by :meth:`load`, or ``None`` before it.
-
-        Reading ``data`` never raises and never triggers a fetch:
-        callers that need the parsed page go through ``_ensure_data``,
-        which loads it on first use.
-        """
-        return self._data
-
-    @data.setter
-    def data(self, value: PageData | None) -> None:
-        self._data = value
-
     async def _ensure_data(self) -> PageData:
-        if self._data is None:
+        if self.data is None:
             # Same lock as the token refresh in resolve(): concurrent
             # first uses share one load() instead of racing duplicate
             # page requests whose cache.clear() could wipe a cache
@@ -204,13 +190,13 @@ class LinkResolver:
             # holds the lock while calling load() directly, never
             # _ensure_data, so sharing it cannot deadlock.
             async with self._refresh_lock:
-                if self._data is None:
+                if self.data is None:
                     await self.load()
-        if self._data is None:
+        if self.data is None:
             # load() either sets data or raises; this guard only
             # satisfies the type checker.
             raise LinkError("Page data unavailable")
-        return self._data
+        return self.data
 
     async def _fetch_api_response(self, identifier: str, token: str) -> httpx.Response:
         """Call the link API once through the seam (no seam retries).
@@ -282,7 +268,7 @@ class LinkResolver:
                 if error == "expire" and not refreshed:
                     refreshed = True
                     async with self._refresh_lock:
-                        if self._data is not None and self._data.token == key[0]:
+                        if self.data is not None and self.data.token == key[0]:
                             await self.load()
                     continue
                 if error in ("absent", "expire"):

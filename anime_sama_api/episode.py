@@ -59,23 +59,14 @@ class Players(list[str]):
 
     def __init__(self, players: Iterable[str] = ()) -> None:
         super().__init__(url for url in players if _is_valid_player_url(url))
-        self._resolver: LinkResolver | None = None
         self.swap_players()
         for index, url in enumerate(self):
             self[index] = _rewrite_vidmoly_host(url)
 
     @property
     def resolver(self) -> LinkResolver | None:
-        """The link resolver backing deferred players, if any.
-
-        Plain ``Players`` hold direct URLs and return ``None``;
-        :class:`DeferredPlayers` always carries a resolver.
-        """
-        return self._resolver
-
-    @resolver.setter
-    def resolver(self, resolver: LinkResolver) -> None:
-        self._resolver = resolver
+        """The resolver backing deferred players; direct URLs have none."""
+        return None
 
     def swap_players(self) -> None:
         """Swap the first two players, when at least two are present."""
@@ -279,17 +270,11 @@ class DeferredPlayers(Players):
         # Bypass Players.__init__: deferred references are not player URLs,
         # so the swap/vidmoly rewriting must not apply to them.
         list.__init__(self, references)
-        self.resolver = resolver
+        self._resolver = resolver
 
     @property
-    def resolver(self) -> LinkResolver:  # type: ignore[override]
-        # DeferredPlayers always carries the resolver set in __init__.
-        assert self._resolver is not None
+    def resolver(self) -> LinkResolver:
         return self._resolver
-
-    @resolver.setter
-    def resolver(self, resolver: LinkResolver) -> None:
-        self._resolver = resolver
 
     def sort_and_filter(
         self, prefer_players: list[str], ban_players: list[str]

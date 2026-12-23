@@ -1,23 +1,8 @@
-import functools
-import operator
 import re
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable
 from html import unescape
-from typing import Any, TypeVar, get_args
+from typing import Any, get_args
 from urllib.parse import SplitResult, unquote, urlsplit
-
-T = TypeVar("T")
-
-
-def split_and_strip(string: str, delimiters: Iterable[str] | str) -> list[str]:
-    if isinstance(delimiters, str):
-        return [part.strip() for part in string.split(delimiters)]
-    string_list = [string]
-    for delimiter in delimiters:
-        string_list = functools.reduce(
-            operator.iadd, (part.split(delimiter) for part in string_list), []
-        )
-    return [part.strip() for part in string_list]
 
 
 def clean_html(value: str) -> str:
@@ -39,14 +24,6 @@ def is_literal(
         return True
     callback_when_false(value)
     return False
-
-
-def filter_literal(
-    iterable: Iterable[Any],
-    Lit: T,
-    callback_when_false: Callable[[Any], None] = lambda _: None,
-) -> Generator[T, None, None]:
-    return (value for value in iterable if is_literal(value, Lit, callback_when_false))
 
 
 # Compatibility alias: the pre-rename name keeps working.

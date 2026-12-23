@@ -25,7 +25,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import filter_literal, parse_http_url
+from .utils import is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -556,7 +556,7 @@ class AnimeSama(OwnedClientMixin):
 
             card_types = cast(
                 set[Type],
-                set(filter_literal(card["types"], Type, not_in_literal)),
+                {t for t in card["types"] if is_literal(t, Type, not_in_literal)},
             )
             try:
                 catalogue = Catalogue(
@@ -611,7 +611,7 @@ class AnimeSama(OwnedClientMixin):
             raw_types = card["types"] or ["Anime"]
             types_checked = cast(
                 tuple[Type, ...],
-                tuple(filter_literal(raw_types, Type, not_in_literal)),
+                tuple(t for t in raw_types if is_literal(t, Type, not_in_literal)),
             )
 
             yield EpisodeRelease(
@@ -726,14 +726,25 @@ class AnimeSama(OwnedClientMixin):
             return max_pages
         return last_page
 
-    async def search(self, query: str) -> list[Catalogue]:
-        """Search catalogues matching *query* across every result page."""
+    async def _search_catalogues(
+        self, query: str, *, concurrent: bool
+    ) -> AsyncIterator[list[Catalogue]]:
+        """Shared ``search``/``search_iter`` core: one list per page.
+
+        First-page errors propagate; later pages are fetched
+        concurrently in page order when *concurrent*, else lazily
+        as consumed. Rate-limited later pages are skipped either
+        way (see ``_fetch_later_search_page``).
+        """
         response = await self._fetch_search_page(query)
-
         last_page = self._last_search_page(response.text)
-
-        # A page that stays rate-limited is skipped (see
-        # _fetch_later_search_page).
+        if not concurrent:
+            yield list(self._yield_catalogues_from(response.text))
+            for number in range(2, last_page + 1):
+                page_response = await self._fetch_later_search_page(query, number)
+                if page_response is not None:
+                    yield list(self._yield_catalogues_from(page_response.text))
+            return
         semaphore = asyncio.Semaphore(_SEARCH_PAGE_CONCURRENCY)
 
         async def fetch_bounded(page: int) -> Response | None:
@@ -746,32 +757,22 @@ class AnimeSama(OwnedClientMixin):
                 *(fetch_bounded(num) for num in range(2, last_page + 1))
             )
         )
-
-        catalogues: list[Catalogue] = []
         for page_response in responses:
-            if page_response is None:
-                continue
+            if page_response is not None:
+                yield list(self._yield_catalogues_from(page_response.text))
 
-            catalogues.extend(self._yield_catalogues_from(page_response.text))
-
-        return catalogues
+    async def search(self, query: str) -> list[Catalogue]:
+        """Search catalogues matching *query* across every result page."""
+        return [
+            catalogue
+            async for page in self._search_catalogues(query, concurrent=True)
+            for catalogue in page
+        ]
 
     async def search_iter(self, query: str) -> AsyncIterator[Catalogue]:
         """Yield catalogues matching *query*, streaming page by page."""
-        response = await self._fetch_search_page(query)
-
-        last_page = self._last_search_page(response.text)
-
-        for catalogue in self._yield_catalogues_from(response.text):
-            yield catalogue
-
-        for number in range(2, last_page + 1):
-            page_response = await self._fetch_later_search_page(query, number)
-
-            if page_response is None:
-                continue
-
-            for catalogue in self._yield_catalogues_from(page_response.text):
+        async for page in self._search_catalogues(query, concurrent=False):
+            for catalogue in page:
                 yield catalogue
 
     async def catalogues_iter(self) -> AsyncIterator[Catalogue]:
