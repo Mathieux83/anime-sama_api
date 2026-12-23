@@ -139,6 +139,9 @@ class Season(OwnedClientMixin):
         self._load_lock = asyncio.Lock()
         self._pages_cache: _LoadedPages | None = None
 
+    def _page_url(self, lang_id: LangId) -> str:
+        return f"{self.url.rstrip('/')}/{lang_id}/"
+
     async def _fetch_language_page(self, lang_id: LangId) -> Response | None:
         """Fetch one language page through the seam; None means absent.
 
@@ -153,7 +156,7 @@ class Season(OwnedClientMixin):
         resolution uses the new origin; an https->http downgrade to
         the same host is refused instead.
         """
-        page_url = self.url.rstrip("/") + "/" + lang_id + "/"
+        page_url = self._page_url(lang_id)
         response = await get_with_retries(
             self.client, page_url, follow_redirects=True, sleep=self._sleep
         )
@@ -313,7 +316,7 @@ class Season(OwnedClientMixin):
         for lang_id, response in zip(lang_ids, responses):
             if response is None:
                 continue
-            page_url = self.url.rstrip("/") + "/" + lang_id + "/"
+            page_url = self._page_url(lang_id)
             try:
                 data = parse_page(response.text)
             except LinkError as exc:
@@ -577,7 +580,7 @@ class Season(OwnedClientMixin):
         starts = [
             match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", masked)
         ]
-        page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+        page_url = self._page_url(page.lang_id)
         if not starts:
             raise EpisodeDataUnavailableError(
                 f"Could not find episode names for {self.series_name} - {self.name} ({page_url})."
@@ -668,14 +671,13 @@ class Season(OwnedClientMixin):
                     # the names are as unreadable as a missing
                     # block, so isolate the language instead of
                     # letting zip drop its player rows in silence.
-                    page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
                     failures.append(
                         (
                             page,
                             EpisodeDataUnavailableError(
                                 f"Could not find episode names for "
                                 f"{self.series_name} - {self.name} "
-                                f"({page_url})."
+                                f"({self._page_url(page.lang_id)})."
                             ),
                         )
                     )
@@ -685,7 +687,7 @@ class Season(OwnedClientMixin):
             if not any(names and players for _, names, players in usable):
                 raise failures[0][1]
             for page, failure in failures:
-                page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+                page_url = self._page_url(page.lang_id)
                 logger.warning("Language page skipped (%s): %s", page_url, failure)
             # The dropped language must not pad the kept names either:
             # re-parse them against the survivors' widest player list.
@@ -706,12 +708,11 @@ class Season(OwnedClientMixin):
                 # the excess names/rows silently. No names are
                 # invented for extra rows and no player-less
                 # episodes are created for extra names.
-                page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
                 logger.warning(
                     "Episode name/player count mismatch (%s): %d "
                     "episode names for %d player rows; pairing the "
                     "first %d.",
-                    page_url,
+                    self._page_url(page.lang_id),
                     len(names),
                     len(players),
                     min(len(names), len(players)),
