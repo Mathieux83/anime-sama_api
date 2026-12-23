@@ -131,6 +131,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A symlinked download output is no longer followed (tour 5
+  vague 1 point 1): a dangling symlink at the exact media,
+  `.part`/`.ytdl` or sidecar output name inside `download_path`
+  pointing outside it was invisible to the snapshot, so yt-dlp
+  writing through it created the outside file and the download
+  reported success (a link to an existing outside file was
+  truncated the same way). The download now refuses before the
+  attempt, leaving the link and its target untouched, and a
+  product that is a symlink or resolves outside the expected
+  output folder never counts as success. Normal downloads are
+  unchanged.
 - A deeply nested site-URL cache is now ignored instead of
   crashing (revue 4 point 1): `json.loads` raised
   `RecursionError` on a ~800 KiB nested array, which escaped
