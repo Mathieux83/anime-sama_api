@@ -139,6 +139,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each log a warning: invalid cards warn once per page and
   the excess past 500 seen cards is truncated with the
   existing single warning.
+- Season URL adoption no longer commits before parsing (revue 4
+  point 2): two languages redirected to another series whose pages
+  had no usable bdd data raised `EpisodeDataUnavailableError` yet
+  the other series URL was already adopted, breaking the "a failed
+  batch adopts nothing" contract. Adoption now runs only after
+  parsing and only usable (successfully parsed) pages vote, so an
+  unusable redirected page cannot move the season or complete
+  another language's concordance; legitimate adoption from usable
+  pages (pure origin change, concordant path change) is unchanged.
 - Local config/cache reads are now bounded (tour 4 vague 3
   point 14): a 20 MiB `config.toml` or `last_site_url.json`
   used to be read whole (38-57 MiB peak). Both reads stop at
@@ -230,8 +239,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the completion timing. Adoption candidates are collected and
   decided once, after the batch: a pure origin change (identical
   parent path) is adopted, a path change only when at least two
-  languages agree on the same candidate, conflicting candidates
-  adopt nothing, and a failed batch adopts nothing. Assumed
+  usable languages agree on the same candidate, conflicting
+  candidates adopt nothing, and a failed batch adopts nothing
+  (only usable pages vote; see revue 4 point 2 above). Assumed
   contract: the redirected language's own page is still used for
   that language (its players resolve against its final URL); only
   the season URL adoption is refused.
