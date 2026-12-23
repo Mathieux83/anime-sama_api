@@ -17,7 +17,7 @@ from .site_http import (
     is_definitive_failure,
     is_redirect_status,
 )
-from .utils import clean_html, remove_some_js_comments
+from .utils import _bounded_int, clean_html, remove_some_js_comments
 
 Type = Literal["Anime", "Film", "Scans", "Webtoon", "Autres"]
 State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
@@ -180,7 +180,9 @@ class Catalogue(OwnedClientMixin):
             for value in info.get(label, []):
                 match = re.search(pattern, value)
                 if match:
-                    return int(match.group(0))
+                    parsed = _bounded_int(match.group(0))
+                    if parsed is not None:
+                        return parsed
         return None
 
     async def _page_text(self, pattern: str, flags: int = 0) -> str:

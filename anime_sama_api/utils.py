@@ -15,6 +15,16 @@ def remove_some_js_comments(string: str) -> str:
     return re.sub(r"<!--[\W\w]*?-->", "", string)
 
 
+def _bounded_int(digits: str) -> int | None:
+    """Parse a site counter of at most 9 digits, or None when longer.
+
+    An unbounded ``[0-9]+`` match fed to ``int()`` raises ``ValueError``
+    past Python's 4300-digit conversion limit; an absurd count is
+    treated as absent instead.
+    """
+    return int(digits) if len(digits) <= 9 else None
+
+
 def is_literal(
     value: Any,
     Lit: Any,
