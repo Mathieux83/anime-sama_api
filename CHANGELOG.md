@@ -131,6 +131,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A `ban_players` entry written with a trailing DNS root dot
+  (`b.test.`) is now honored on every path (revue 4 point 5):
+  entries and URL hostnames were compared raw (lowercased only),
+  so `b.test.` never matched `https://b.test/...` -- sync, async
+  streaming and async with `prefer_players` alike, and a trailing
+  dot on the URL host bypassed a plain ban. Configured hosts and
+  URL hosts are now both normalized through `host_key` (case,
+  trailing root dot, IDNA); `prefer_players` entries get the same
+  normalization.
+- A download writing only an audio container yt-dlp plausibly
+  produces no longer reports failure (revue 4 point 5): `.m4b`,
+  `.oga`, `.ac3`, `.eac3`, `.dts`, `.aiff` and `.mp2` were missing
+  from the media allowlist, so a non-empty output with one of
+  those extensions counted as no output. Sidecars stay excluded.
 - Local config/cache reads are now bounded (tour 4 vague 3
   point 14): a 20 MiB `config.toml` or `last_site_url.json`
   used to be read whole (38-57 MiB peak). Both reads stop at

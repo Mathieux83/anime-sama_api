@@ -6,13 +6,13 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TypeVar
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlsplit
 
 from httpx import HTTPError
 
 from .langs import Lang, LangId, flags, id2lang, lang2ids
 from .link_resolver import LinkError, LinkResolver, RateLimitedError, validate_url
-from .site_http import safe_url
+from .site_http import host_key, safe_url
 from .utils import bounded_int
 
 logger = logging.getLogger(__name__)
@@ -86,6 +86,19 @@ class Players(list[str]):
         return _sort_and_filter(self, prefer_players, ban_players)
 
 
+def _configured_host_key(host: str) -> str:
+    """Normalize a configured prefer/ban hostname like ``host_key``.
+
+    Entries are bare hostnames, not URLs: the ``//`` prefix lets
+    ``host_key`` parse one, so case, a trailing root dot and IDNA
+    spelling compare equal to the URL side. An entry with no
+    parseable hostname keeps its stripped/lowercased form and simply
+    never matches.
+    """
+    normalized = host.strip()
+    return host_key(f"//{normalized}") or normalized.lower().rstrip(".")
+
+
 def _sort_and_filter(
     urls: Iterable[str], prefer_players: list[str], ban_players: list[str]
 ) -> list[str]:
@@ -99,17 +112,14 @@ def _sort_and_filter(
     consumption.
     """
 
-    prefer = [host.strip().lower() for host in prefer_players]
-    ban = {host.strip().lower() for host in ban_players}
+    prefer = [_configured_host_key(host) for host in prefer_players]
+    ban = {_configured_host_key(host) for host in ban_players}
 
     def ban_filter(player: str) -> bool:
-        player_hostname = urlparse(player).hostname
-        if player_hostname is None:
-            return False
-        return player_hostname in ban
+        return host_key(player) in ban
 
     def key(player: str) -> int:
-        player_hostname = urlparse(player).hostname
+        player_hostname = host_key(player)
         if player_hostname is None:
             return 0
         try:
@@ -514,7 +524,7 @@ async def iter_resolved_players(
     language is only resolved once the previous one is exhausted.
     """
     resolver = resolve or resolve_reference
-    bans = {host.strip().lower() for host in ban_players}
+    bans = {_configured_host_key(host) for host in ban_players}
     prefers = list(prefer_players)
     candidates = list(candidates_for(episode, prefer_languages))
 
@@ -532,7 +542,7 @@ async def iter_resolved_players(
         async for url in _iter_resolved_urls(
             candidates, resolve_candidate, describe=describe
         ):
-            if urlsplit(url).hostname in bans:
+            if host_key(url) in bans:
                 continue
             yield url
         return
