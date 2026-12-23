@@ -98,6 +98,8 @@ _WINDOWS_RESERVED_NAMES = {
     "PRN",
     "AUX",
     "NUL",
+    "CONIN$",
+    "CONOUT$",
     *(f"COM{index}" for index in range(1, 10)),
     *(f"LPT{index}" for index in range(1, 10)),
 }
@@ -122,8 +124,18 @@ def sanitize_path_segment(segment: str) -> str:
     cleaned = cleaned.rstrip(" .").lstrip(" ")
     if cleaned in ("", ".", ".."):
         return "_"
-    if cleaned.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+    if cleaned.split(".")[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
         cleaned = "_" + cleaned
+    if len(cleaned.encode()) > 200:
+        # Cap at 200 UTF-8 bytes, stable hash suffix (255 limit).
+        from hashlib import sha1
+
+        stem, dot, ext = cleaned.rpartition(".")
+        keep = dot and stem and len(ext.encode()) <= 10 and " " not in ext
+        base, extension = (stem, f".{ext}") if keep else (cleaned, "")
+        suffix = f"-{sha1(cleaned.encode()).hexdigest()[:8]}{extension}"
+        budget = 200 - len(suffix.encode())
+        cleaned = base.encode()[:budget].decode(errors="ignore").rstrip(" .") + suffix
     return cleaned
 
 
@@ -225,6 +237,18 @@ def download(
             # skipped (overwrites are off).
             full_path = Path(f"{full_path} ({_suffix})")
 
+        def existing_files() -> dict[Path, int]:
+            prefix = f"{full_path.name}.".casefold()
+            parent = full_path.parent
+            candidates = parent.iterdir() if parent.is_dir() else []
+            return {
+                c: c.stat().st_size
+                for c in candidates
+                if c.is_file()
+                and c.name.casefold().startswith(prefix)
+                and not c.name.casefold().endswith((".part", ".ytdl"))
+            }
+
         def hook(data: object) -> None:
             if stopped is not None and stopped.is_set():
                 raise _DownloadStopped
@@ -268,12 +292,22 @@ def download(
             retry_time = 1
             success = False
             download_progress.update(me, site=urlparse(player).hostname)
+            # Overwrites off: yt-dlp skips existing files yet
+            # succeeds, so drop empty leftovers before each try.
+            for candidate, size in existing_files().items():
+                if size == 0:
+                    logger.warning("Removing empty file %s", candidate)
+                    candidate.unlink(missing_ok=True)
             while True:
                 try:
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
-                            success = True
+                            sizes = existing_files().values()
+                            if sizes and not any(sizes):
+                                logger.error("Empty result for %s", full_path)
+                            else:
+                                success = True
                         else:
                             logger.fatal(
                                 "The download encountered an error code %s. Please report this to the developer with URL: %s",
