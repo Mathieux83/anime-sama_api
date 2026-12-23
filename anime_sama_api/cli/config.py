@@ -20,6 +20,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from string import Formatter
 from typing import TYPE_CHECKING, Any
 
 # import platformdirs for config_dir and download_dir
@@ -248,6 +249,11 @@ def _validate_user_values(values: dict[str, Any]) -> None:
                 )
 
     check_string_list("prefer_languages", values["prefer_languages"])
+    if not values["prefer_languages"]:
+        raise ConfigError(
+            "Invalid prefer_languages: it must not be empty; "
+            'list at least one language, e.g. ["VOSTFR"]'
+        )
     for name in ("download_path", "episode_path"):
         if not isinstance(values[name], str):
             raise invalid(name, "a string", values[name])
@@ -262,6 +268,13 @@ def _validate_user_values(values: dict[str, Any]) -> None:
 def _extract_user_values(parsed: dict[str, Any]) -> dict[str, Any]:
     """The six kept keys from a parsed file, defaults for missing."""
     values = _default_user_values()
+    unknown = sorted(set(parsed) - values.keys() - {"config_version"})
+    if unknown:
+        logger.warning(
+            "Unknown config key(s) %s: ignoring them; known keys are %s.",
+            ", ".join(unknown),
+            ", ".join(sorted(values)),
+        )
     for key in values:
         if key in parsed:
             values[key] = parsed[key]
@@ -348,6 +361,11 @@ def _normalize_languages(raw_languages: Any) -> list[Lang]:
             languages.append(lang)
         else:
             logger.warning("'%s' is not a valid language, ignoring it.", lang)
+    if not languages:
+        raise ConfigError(
+            "Invalid prefer_languages: no valid language in "
+            f"{list(raw_languages)!r}; list at least one known language"
+        )
     return languages
 
 
@@ -389,6 +407,15 @@ def _validate_episode_path(episode_path: str) -> None:
     re-checks the resolved final path, so this is the clear early
     error, not the only barrier.
     """
+    try:
+        fields = list(Formatter().parse(episode_path))
+    except ValueError as exc:
+        raise ConfigError(f"Invalid episode_path {episode_path!r}: {exc}") from exc
+    if any(spec or conversion for _, _, spec, conversion in fields):
+        raise ConfigError(
+            f"Invalid episode_path {episode_path!r}: placeholders must be "
+            "plain, without conversion ('!r') or format spec (':...')"
+        )
     segments = re.split(r"[/\\]", episode_path)
     if (
         not any(segment not in ("", ".") for segment in segments)
@@ -419,6 +446,7 @@ def _build_config() -> Config:
     values = _load_user_config()
 
     episode_path = _normalize_episode_path(values["episode_path"])
+    _validate_episode_path(episode_path)
     # Try the template once with the values the downloader passes, so
     # an unknown placeholder ({ep}) fails at load, not mid-download.
     try:
@@ -434,7 +462,6 @@ def _build_config() -> Config:
             "placeholders are {series}, {season}, {episode} and "
             "{release_year_parentheses}"
         ) from exc
-    _validate_episode_path(episode_path)
 
     return Config(
         prefer_languages=_normalize_languages(values["prefer_languages"]),
