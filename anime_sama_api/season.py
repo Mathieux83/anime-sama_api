@@ -23,6 +23,7 @@ from .link_resolver import (
 )
 from .site_http import (
     OwnedClientMixin,
+    SiteRequestError,
     _safe_url,
     error_for_response,
     get_with_retries,
@@ -68,6 +69,34 @@ def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
         raise error
     normalized = url if url.endswith("/") else url + "/"
     return normalized, f"{parts.scheme}://{parts.netloc}/", segments
+
+
+def _is_same_host_downgrade(current_url: str, final_url: str) -> bool:
+    # An https->http redirect to the same host (case, a trailing
+    # root dot and IDNA spelling do not disguise it) would send
+    # later requests -- the link API token included -- in
+    # cleartext; a cross-host http final URL is a new origin, not
+    # a downgrade. Same rule as find_site_url (tour 3 vague 1
+    # point 4), applied to the final URL a followed redirect
+    # landed on.
+    current = parse_http_url(current_url)
+    final = parse_http_url(final_url)
+    if current is None or final is None:
+        return False
+    if current.scheme != "https" or final.scheme != "http":
+        return False
+
+    def host_key(hostname: str | None) -> str | None:
+        if hostname is None:
+            return None
+        hostname = hostname.rstrip(".").lower()
+        try:
+            return hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            return hostname
+
+    current_host = host_key(current.hostname)
+    return current_host is not None and current_host == host_key(final.hostname)
 
 
 class EpisodeDataUnavailableError(RuntimeError):
@@ -118,7 +147,11 @@ class Season(OwnedClientMixin):
         naming the Retry-After header; any other error status or a
         residual 3xx raises the seam's SiteRequestError. Exhausted
         5xx/transport failures raise SiteRequestError from the seam.
-        A 410 (Gone) is absent like a 404; a 403 stays fatal.
+        A 410 (Gone) is absent like a 404; a 403 stays fatal. A
+        followed redirect adopts its final URL as the season URL
+        (when the language segment is preserved), so later relative
+        resolution uses the new origin; an https->http downgrade to
+        the same host is refused instead.
         """
         page_url = self.url.rstrip("/") + "/" + lang_id + "/"
         response = await get_with_retries(
@@ -133,6 +166,39 @@ class Season(OwnedClientMixin):
             )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
+        try:
+            final_url = str(response.url)
+        except RuntimeError:
+            return response
+        if _is_same_host_downgrade(page_url, final_url):
+            raise SiteRequestError(
+                "Refusing https->http downgrade redirect to "
+                f"{_safe_url(final_url)}; the site may have moved, so "
+                "re-resolve its URL with find_site_url."
+            )
+        # Adopt the final URL as the season URL when it is still a
+        # valid page URL whose last segment is this language: the
+        # season URL is its parent. Anything else (query, fragment,
+        # a reshaped path) keeps the requested URL; the resolver
+        # still resolves against the final language-page URL.
+        final = parse_http_url(final_url)
+        segments = (
+            [segment for segment in final.path.split("/") if segment]
+            if final is not None
+            else []
+        )
+        if (
+            final is not None
+            and not final.query
+            and not final.fragment
+            and len(segments) > 1
+            and segments[-1] == lang_id
+        ):
+            candidate = f"{final.scheme}://{final.netloc}/{'/'.join(segments[:-1])}/"
+            try:
+                self.url, self.site_url, _ = _validated_page_url(candidate, "Season")
+            except ValueError:
+                pass
         return response
 
     @staticmethod

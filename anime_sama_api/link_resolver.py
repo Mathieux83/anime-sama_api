@@ -436,7 +436,12 @@ class LinkResolver:
 
         The resolver's own refresh/429 loop is the retry contract, so
         the seam runs with attempts=1: it only unifies the timeout and
-        the error type. A 429 raises RateLimitedError immediately.
+        the error type. A 429 raises RateLimitedError immediately. A
+        residual 3xx (redirects are not followed here) raises the
+        seam's SiteRequestError via ``error_for_response`` -- Location
+        redacted -- like every other path, instead of falling into
+        the JSON parser; the resolver loop retries it, a 3xx not
+        being a definitive failure.
         """
         response = await get_with_retries(
             self.client,
@@ -460,7 +465,7 @@ class LinkResolver:
                 "Anime-Sama is currently rate limiting requests. " + detail
             )
 
-        if response.status_code >= 400:
+        if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
         return response
 

@@ -108,6 +108,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Redirect semantics are coherent (tour 3 vague 2 point 11): a 3xx
+  from the link API now raises `SiteRequestError` with the redacted
+  `Location` (and is retried by the resolver loop) instead of a
+  misleading "API did not return JSON" `LinkError`. Catalogue and
+  season pages adopt the final URL after redirects for later
+  relative resolution (season links, the link API origin), and an
+  https->http downgrade redirect to the same host is refused there,
+  like in `find_site_url`. Search and new-episode cards resolve
+  against the final response URL when it is usable, falling back to
+  the site URL when it is unavailable, invalid, or such a downgrade.
+  Assumed contract: a catalogue/season final URL that is not a valid
+  page URL (query, fragment, reshaped season path) is not adopted;
+  the fetched page is still used.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of
