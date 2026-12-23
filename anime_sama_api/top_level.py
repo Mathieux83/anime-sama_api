@@ -519,8 +519,18 @@ class AnimeSama(OwnedClientMixin):
     def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
         parser = _CatalogueCardParser()
         parser.feed(html)
+        site = urlparse(self.site_url)
+        site_origin = (site.scheme.lower(), site.netloc.lower())
         for card in parser.cards:
-            url = urljoin(self.site_url, card["url"])
+            try:
+                url = urljoin(self.site_url, card["url"])
+                parsed = urlparse(url)
+            except ValueError:
+                logger.warning("search: skipping invalid card %r", card["url"])
+                continue
+            if (parsed.scheme.lower(), parsed.netloc.lower()) != site_origin:
+                logger.warning("search: skipping cross-origin card %r", url)
+                continue
 
             def not_in_literal(value: Any, url=url) -> None:
                 logger.warning(
@@ -533,15 +543,20 @@ class AnimeSama(OwnedClientMixin):
                 set[Type],
                 set(filter_literal(card["types"], Type, not_in_literal)),
             )
-            yield Catalogue(
-                url=url,
-                name=card["name"],
-                types=card_types,
-                languages=set(card["languages"]),
-                image_url=card["image_url"],
-                client=self.client,
-                sleep=self._sleep,
-            )
+            try:
+                catalogue = Catalogue(
+                    url=url,
+                    name=card["name"],
+                    types=card_types,
+                    languages=set(card["languages"]),
+                    image_url=card["image_url"],
+                    client=self.client,
+                    sleep=self._sleep,
+                )
+            except ValueError:
+                logger.warning("search: skipping invalid card %r", card["url"])
+                continue
+            yield catalogue
 
     def _yield_release_episodes_from(
         self, html: str, now: datetime | None = None
