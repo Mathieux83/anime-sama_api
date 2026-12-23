@@ -2,13 +2,13 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, cast, get_args
+from typing import Any, get_args
 from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -26,7 +26,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import is_literal, parse_http_url
+from .utils import clean_html, is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -225,7 +225,6 @@ _ANCHOR_RE = re.compile(
     r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a\s*>",
     re.IGNORECASE | re.DOTALL,
 )
-_TAG_RE = re.compile(r"<[^>]+>")
 _META_REFRESH_RE = re.compile(
     r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
     r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
@@ -246,8 +245,15 @@ _TRANSFER_HOST_RE = re.compile(
 )
 
 
-def _clean_text(fragment: str) -> str:
-    return " ".join(unescape(_TAG_RE.sub(" ", fragment)).split()).casefold()
+def _checked_types(values: Iterable[Any], url: str) -> list[Type]:
+    def warn(value: Any) -> None:
+        logger.warning(
+            "Error while parsing '%s'. Please report this with URL: %s",
+            value,
+            _safe_url(url),
+        )
+
+    return [t for t in values if is_literal(t, Type, warn)]
 
 
 def _origin(url: str) -> str | None:
@@ -300,7 +306,7 @@ def _next_url(response) -> str | None:
 
     # 1. Provider page: the "Accéder à Anime-Sama" link.
     for href, inner in _ANCHOR_RE.findall(text):
-        cleaned = _clean_text(inner)
+        cleaned = clean_html(inner).casefold()
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
             return urljoin(current_url, unescape(href))
 
@@ -571,17 +577,7 @@ class AnimeSama(OwnedClientMixin):
                 logger.warning("search: skipping cross-origin card %r", _safe_url(url))
                 continue
 
-            def not_in_literal(value: Any, url=url) -> None:
-                logger.warning(
-                    "Error while parsing '%s'. Please report this with URL: %s",
-                    value,
-                    _safe_url(url),
-                )
-
-            card_types = cast(
-                set[Type],
-                {t for t in card["types"] if is_literal(t, Type, not_in_literal)},
-            )
+            card_types = set(_checked_types(card["types"], url))
             try:
                 catalogue = Catalogue(
                     url=url,
@@ -666,16 +662,8 @@ class AnimeSama(OwnedClientMixin):
                 )
                 continue
 
-            def not_in_literal(value: Any, page_url=page_url) -> None:
-                logger.warning(
-                    f"Error while parsing '{value}'. \nPlease report this to the developer with URL: {page_url} (from homepage)"
-                )
-
             raw_types = card["types"] or ["Anime"]
-            types_checked = cast(
-                tuple[Type, ...],
-                tuple(t for t in raw_types if is_literal(t, Type, not_in_literal)),
-            )
+            types_checked = tuple(_checked_types(raw_types, page_url))
 
             yield EpisodeRelease(
                 page_url=page_url,
