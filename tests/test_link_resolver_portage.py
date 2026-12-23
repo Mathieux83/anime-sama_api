@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import cast
 
@@ -54,9 +55,31 @@ class Client:
     def __init__(self, responses):
         self.responses, self.calls = iter(responses), []
 
-    async def get(self, url, **kwargs):
+    def stream(self, method, url, **kwargs):
         self.calls.append((url, kwargs))
-        return next(self.responses)
+        fake = next(self.responses)
+        request = httpx.Request(method, fake.url)
+        if isinstance(fake.payload, Exception):
+            response = httpx.Response(
+                fake.status_code, text="not json", headers=fake.headers, request=request
+            )
+        elif fake.payload is not None:
+            response = httpx.Response(
+                fake.status_code,
+                json=fake.payload,
+                headers=fake.headers,
+                request=request,
+            )
+        else:
+            response = httpx.Response(
+                fake.status_code, text=fake.text, headers=fake.headers, request=request
+            )
+
+        @asynccontextmanager
+        async def context():
+            yield response
+
+        return context()
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):

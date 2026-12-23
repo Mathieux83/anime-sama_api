@@ -2,7 +2,7 @@
 
 import ast
 import unittest
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -44,16 +44,36 @@ class Client:
         self.api_failure = api_failure
         self.limited = limited
 
-    async def get(self, url, **kwargs):
+    def stream(self, method, url, **kwargs):
         self.calls.append((url, kwargs))
         if "/api/lien.php" not in url:
-            return Response(status=200 if url.endswith("/vostfr/") else 404, url=url)
-        identifier = kwargs["params"]["l"]
-        if self.limited:
-            return Response(status=429)
-        if self.api_failure and identifier == "11":
-            return Response({"erreur": "absent"})
-        return Response({"u": "https://video.test/" + identifier})
+            fake = Response(status=200 if url.endswith("/vostfr/") else 404, url=url)
+        else:
+            identifier = kwargs["params"]["l"]
+            if self.limited:
+                fake = Response(status=429)
+            elif self.api_failure and identifier == "11":
+                fake = Response({"erreur": "absent"})
+            else:
+                fake = Response({"u": "https://video.test/" + identifier})
+        request = httpx.Request(method, fake.url)
+        if fake.payload is not None:
+            response = httpx.Response(
+                fake.status_code,
+                json=fake.payload,
+                headers=fake.headers,
+                request=request,
+            )
+        else:
+            response = httpx.Response(
+                fake.status_code, text=fake.text, headers=fake.headers, request=request
+            )
+
+        @asynccontextmanager
+        async def context():
+            yield response
+
+        return context()
 
 
 class PortTests(unittest.IsolatedAsyncioTestCase):
