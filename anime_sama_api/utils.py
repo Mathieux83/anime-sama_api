@@ -4,7 +4,7 @@ from collections.abc import Callable
 from html import unescape
 from pathlib import Path
 from typing import Any, get_args
-from urllib.parse import SplitResult, unquote, urlparse, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 
 def clean_html(value: str) -> str:
@@ -169,22 +169,6 @@ def parse_http_url(url: object) -> SplitResult | None:
     ):
         return None
     return parts
-
-
-def _host_key(url: str) -> str | None:
-    # Compare hosts as DNS sees them: case, a trailing root dot and
-    # IDNA spelling must not disguise the same host.
-    try:
-        hostname = urlparse(url).hostname
-    except ValueError:
-        return None
-    if hostname is None:
-        return None
-    hostname = hostname.rstrip(".").lower()
-    try:
-        return hostname.encode("idna").decode("ascii")
-    except UnicodeError:
-        return hostname
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:

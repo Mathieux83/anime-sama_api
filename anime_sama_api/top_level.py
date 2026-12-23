@@ -23,18 +23,20 @@ from platformdirs import user_cache_dir
 
 from .catalogue import Catalogue, Type
 from .langs import Lang, flagid2lang, flags
-from .season import _is_same_host_downgrade
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
+    _host_key,
+    _is_http_downgrade,
     _netloc,
+    _RedirectRefusedError,
     _safe_url,
     error_for_response,
-    get_with_retries,
+    get_without_downgrade,
     is_redirect_status,
     make_internal_client,
 )
-from .utils import _atomic_write_bytes, _host_key, is_literal, parse_http_url
+from .utils import _atomic_write_bytes, is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -323,64 +325,27 @@ def _origin(url: str) -> str | None:
         return None
 
 
-def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
-    # An http target on a host already reached over https during this
-    # resolution would send the next request (cookies/token) in
-    # cleartext; a cross-host http target is a new origin, not a
-    # downgrade of a known https host.
-    try:
-        scheme = urlparse(url).scheme
-    except ValueError:
-        return False
-    return scheme == "http" and _host_key(url) in https_hosts
-
-
 async def _get_without_downgrade(
     client: AsyncClient,
     url: str,
     sleep: Callable[[float], Awaitable[None]],
     https_hosts: set[str],
 ) -> Response | None:
-    """GET *url*, following redirects one hop at a time.
+    """GET *url* hop by hop for ``find_site_url``; None when refused.
 
-    httpx would follow an https->http redirect to the same host before
-    the caller could refuse it, so redirects are followed manually and
-    a downgrade (see ``_is_http_downgrade``) returns None before any
-    cleartext request is issued. Redirect loops and chains past the
-    httpx default of 20 hops also return None. *https_hosts* collects
-    every host reached over https, across calls, so a downgrade
-    laundered through another host is still refused.
+    The shared :func:`get_without_downgrade` refuses an https->http
+    downgrade to a host already reached over https (across calls,
+    via *https_hosts*) before any cleartext request, and bounds
+    redirect cycles/chains; ``find_site_url`` reports that refusal
+    as ``None`` instead of raising.
     """
-    visited = {url}
-    current = url
-    for _ in range(21):
-        try:
-            scheme = urlparse(current).scheme
-        except ValueError:
-            scheme = ""
-        if scheme == "https":
-            host = _host_key(current)
-            if host is not None:
-                https_hosts.add(host)
-        response = await get_with_retries(
-            client, current, follow_redirects=False, sleep=sleep
+    try:
+        return await get_without_downgrade(
+            client, url, sleep=sleep, https_hosts=https_hosts
         )
-        if not response.is_redirect:
-            return response
-        target = urljoin(current, response.headers["location"])
-        if _is_http_downgrade(target, https_hosts):
-            logger.warning(
-                "find_site_url: refusing https->http downgrade to %s",
-                _safe_url(target),
-            )
-            return None
-        if target in visited:
-            logger.warning("find_site_url: redirect cycle at %s", _safe_url(target))
-            return None
-        visited.add(target)
-        current = target
-    logger.warning("find_site_url: too many redirects from %s", _safe_url(url))
-    return None
+    except _RedirectRefusedError as exc:
+        logger.warning("find_site_url: %s", exc)
+        return None
 
 
 def _is_transfer_page(text: str, url: str) -> bool:
@@ -740,9 +705,12 @@ class AnimeSama(OwnedClientMixin):
         against the final ``.../catalogue/?search=...`` URL itself
         would double the ``catalogue/`` segment. It falls back to
         the site URL when the final URL is unavailable (a response
-        without a request), is not a valid http(s) URL, or is an
-        https->http downgrade to the site host: cards then keep
-        resolving on the https site origin instead of adopting the
+        without a request) or is not a valid http(s) URL. An
+        https->http downgrade to the site host never reaches this
+        point: the fetch refuses it before any cleartext request
+        (see ``get_without_downgrade``); the downgrade check below
+        only guards a response handed in from elsewhere, keeping
+        cards on the https site origin instead of adopting the
         cleartext one.
         """
         try:
@@ -752,7 +720,12 @@ class AnimeSama(OwnedClientMixin):
         final = parse_http_url(final_url)
         if final is None:
             return self.site_url
-        if _is_same_host_downgrade(self.site_url, final_url):
+        https_hosts: set[str] = set()
+        if urlparse(self.site_url).scheme == "https":
+            host = _host_key(self.site_url)
+            if host is not None:
+                https_hosts.add(host)
+        if _is_http_downgrade(final_url, https_hosts):
             return self.site_url
         if site_root:
             prefix = urlparse(self.site_url).path or "/"
@@ -770,8 +743,8 @@ class AnimeSama(OwnedClientMixin):
     async def _get_homepage_section(
         self, section_name: str, how_many: int = 1
     ) -> tuple[str, str]:
-        homepage = await get_with_retries(
-            self.client, self.site_url, sleep=self._sleep, follow_redirects=True
+        homepage = await get_without_downgrade(
+            self.client, self.site_url, sleep=self._sleep
         )
 
         if homepage.is_error or is_redirect_status(homepage):
@@ -917,12 +890,11 @@ class AnimeSama(OwnedClientMixin):
         if page is not None:
             params["page"] = page
 
-        response = await get_with_retries(
+        response = await get_without_downgrade(
             self.client,
             f"{self.site_url}catalogue/",
             params=params,
             sleep=self._sleep,
-            follow_redirects=True,
         )
         if response.is_error or is_redirect_status(response):
             raise error_for_response(response)

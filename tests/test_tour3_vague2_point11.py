@@ -4,9 +4,11 @@ A 302 from the link API is a redirect error (redacted Location,
 retried by the resolver loop), not a JSON parse failure. Catalogue
 and season pages adopt the final response URL for later relative
 resolution, except an https->http downgrade to the same host, which
-is refused like in find_site_url (tour 3 vague 1 point 4). Search
-and new-episode cards resolve against the final response URL when
-it is usable, falling back to the site URL otherwise.
+is refused like in find_site_url (tour 3 vague 1 point 4) -- before
+any cleartext request since revue 3 point 2, search and homepage
+included. Search and new-episode cards resolve against the final
+response URL when it is usable, falling back to the site URL
+otherwise.
 """
 
 from datetime import datetime
@@ -155,14 +157,14 @@ CASES = [
         id="search-redirect-cross-origin-resolves-cards-against-final-url",
     ),
     pytest.param(
-        "search",
+        "search-downgrade",
         [
             ("scheme:https", 302, "http://example.test/catalogue/?search=alpha"),
             ("", 200, SEARCH_PAGE),
         ],
         "https://example.test/",
-        "https://example.test",
-        id="search-downgrade-same-host-cards-keep-https-site-url",
+        None,
+        id="search-downgrade-same-host-refused-before-cleartext",
     ),
     pytest.param(
         "new-episodes",
@@ -212,7 +214,9 @@ async def test_redirect_semantics(kind, routes, start_url, expected_base):
             with pytest.raises(SiteRequestError, match="downgrade"):
                 await catalogue.page()
             assert catalogue.url == start_url
-            assert len(requests) == 4
+            # Revue 3 point 2: refused before the cleartext request,
+            # so each call issues only its https GET.
+            assert [str(r.url) for r in requests] == [start_url] * 2
         elif kind == "season-adopt":
             season = Season(start_url, client=client, sleep=fake_sleep)
             episodes = await season.episodes()
@@ -231,6 +235,15 @@ async def test_redirect_semantics(kind, routes, start_url, expected_base):
             with pytest.raises(SiteRequestError, match="downgrade"):
                 await season.episodes()
             assert season.url == start_url
+        elif kind == "search-downgrade":
+            # Revue 3 point 2: refused before the cleartext request;
+            # no page served with an https card base.
+            anime_sama = AnimeSama(start_url, client=client, sleep=fake_sleep)
+            with pytest.raises(SiteRequestError, match="downgrade"):
+                await anime_sama.search("alpha")
+            assert [str(r.url) for r in requests] == [
+                "https://example.test/catalogue/?search=alpha"
+            ]
         elif kind == "search":
             anime_sama = AnimeSama(start_url, client=client, sleep=fake_sleep)
             results = await anime_sama.search("alpha")

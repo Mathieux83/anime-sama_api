@@ -11,7 +11,7 @@ from importlib import metadata
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -43,6 +43,16 @@ class SiteRequestError(httpx.HTTPError):
         super().__init__(message)
         if request is not None:
             self.request = request
+
+
+class _RedirectRefusedError(SiteRequestError):
+    """A redirect chain refused before issuing the offending request.
+
+    Raised by :func:`get_without_downgrade` for an https->http
+    downgrade to a known https host and for redirect loops/overlong
+    chains. ``find_site_url`` maps it to ``None``; the page fetches
+    let it propagate as the ``SiteRequestError`` it subclasses.
+    """
 
 
 def _request_or_none(
@@ -462,3 +472,118 @@ async def get_with_retries(
         "please try again later.",
         request=_request_or_none(last_error) if last_error is not None else None,
     ) from last_error
+
+
+def _host_key(url: str) -> str | None:
+    # Compare hosts as DNS sees them: case, a trailing root dot and
+    # IDNA spelling must not disguise the same host.
+    try:
+        hostname = urlsplit(url).hostname
+    except ValueError:
+        return None
+    if hostname is None:
+        return None
+    hostname = hostname.rstrip(".").lower()
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return hostname
+
+
+def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
+    # An http target on a host already reached over https would send
+    # the next request (cookies/token) in cleartext; a cross-host
+    # http target is a new origin, not a downgrade of a known https
+    # host.
+    try:
+        scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        return False
+    return scheme == "http" and _host_key(url) in https_hosts
+
+
+def _downgrade_refusal(url: str) -> _RedirectRefusedError:
+    return _RedirectRefusedError(
+        "Refusing https->http downgrade redirect to "
+        f"{_safe_url(url)}; the site may have moved, so "
+        "re-resolve its URL with find_site_url."
+    )
+
+
+def _redirect_loop_refusal(url: str, last: str) -> _RedirectRefusedError:
+    return _RedirectRefusedError(
+        f"Request to {_safe_url(url)} hit a redirect loop "
+        f"(last at {_safe_url(last)}); the site may have moved, so "
+        "re-resolve its URL with find_site_url."
+    )
+
+
+async def get_without_downgrade(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    params: Mapping[str, Any] | None = None,
+    https_hosts: set[str] | None = None,
+) -> httpx.Response:
+    """GET *url*, following redirects one hop at a time.
+
+    httpx would follow an https->http redirect to the same host
+    before the caller could refuse it, so redirects are followed
+    manually (``follow_redirects=False`` per hop, whatever the
+    client's own policy) and a downgrade -- an http target on a host
+    already reached over https in this chain, including one laundered
+    through another host, or the initial URL itself when
+    *https_hosts* already knows its host -- raises
+    :class:`_RedirectRefusedError` before any cleartext request is
+    issued. A cross-host http target is a new origin: it is followed
+    and its final URL adopted by the caller, like ``find_site_url``.
+    Redirect cycles and chains past 20 followed hops (the httpx
+    default) raise the same error instead of looping. *params* apply
+    to the first request only, as with httpx redirect following.
+    *https_hosts*, when given, collects every host reached over
+    https across calls, so a later call cannot downgrade it either.
+    Retries (:func:`get_with_retries`) apply per hop.
+    """
+    hosts = https_hosts if https_hosts is not None else set()
+    visited = {url}
+    current = url
+    current_params = params
+    for _ in range(21):
+        if _is_http_downgrade(current, hosts):
+            raise _downgrade_refusal(current)
+        try:
+            scheme = urlsplit(current).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme == "https":
+            host = _host_key(current)
+            if host is not None:
+                hosts.add(host)
+        response = await get_with_retries(
+            client,
+            current,
+            params=current_params,
+            follow_redirects=False,
+            sleep=sleep,
+        )
+        # Only the statuses httpx itself would follow, and only with
+        # a Location: a residual 3xx (300, 304, a 302 without
+        # Location) is returned for the caller's own error handling,
+        # never followed and never a page.
+        if response.status_code not in (301, 302, 303, 307, 308) or (
+            "location" not in response.headers
+        ):
+            return response
+        target = urldefrag(urljoin(current, response.headers["location"]))[0]
+        # Checked here too, not only at the top of the next pass, so
+        # a downgrade on the last allowed hop is still reported as a
+        # downgrade rather than as an overlong chain.
+        if _is_http_downgrade(target, hosts):
+            raise _downgrade_refusal(target)
+        if target in visited:
+            raise _redirect_loop_refusal(url, target)
+        visited.add(target)
+        current = target
+        current_params = None
+    raise _redirect_loop_refusal(url, current)
