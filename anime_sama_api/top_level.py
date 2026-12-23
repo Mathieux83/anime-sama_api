@@ -537,9 +537,18 @@ def _site_url_cache_path(cache_path: str | Path | None) -> Path:
     return Path(user_cache_dir("anime-sama_api")) / "last_site_url.json"
 
 
+# Read cap (audit tour 4 point 14): the cache holds one URL;
+# past 1 MiB it is ignored instead of being read whole.
+_MAX_CACHE_BYTES = 1024 * 1024
+
+
 def _read_cached_site_url(cache_path: Path) -> str | None:
     try:
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        with cache_path.open("rb") as handle:
+            raw = handle.read(_MAX_CACHE_BYTES + 1)
+        if len(raw) > _MAX_CACHE_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
