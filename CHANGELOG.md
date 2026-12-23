@@ -149,6 +149,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fragment; they are now stripped like the `//` form,
   preserving the written shape, the path, trailing sentence
   punctuation and ordinary text.
+- URL redaction now also covers a `www` host preceded by `.`
+  or `-` (revue 5 point 2): `a.www.host/path?token=...`,
+  `see.www.host/...` and `-www.host/...` kept their userinfo,
+  query and fragment; they are stripped like a bare `www.host`,
+  preserving the written prefix, host, path, trailing punctuation
+  and ordinary text (`xwww.host` stays untouched).
 - A final 5xx response after retries now keeps its HTTP status
   on the raised `SiteRequestError.status_code` (tour 5 vague 3
   point 11) instead of `None`, which stays reserved for
