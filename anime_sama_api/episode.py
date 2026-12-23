@@ -18,8 +18,15 @@ from .utils import bounded_int
 logger = logging.getLogger(__name__)
 
 
+# Exact vidmoly hostnames the site itself rewrites to vidmoly.biz
+# (videos.js replaceVidmoly): vidmoly.net only 301-redirects there
+# (live check 23 Dec 2026, 3 embeds), so normalizing straight to
+# vidmoly.biz saves the redirect hop and matches the site.
+_VIDMOLY_LEGACY_HOSTS = frozenset({"vidmoly.to", "vidmoly.net"})
+
+
 def _rewrite_vidmoly_host(url: str) -> str:
-    """Rewrite an exact ``vidmoly.to`` hostname to ``vidmoly.net`` only."""
+    """Rewrite an exact legacy vidmoly hostname to ``vidmoly.biz`` only."""
     # Replace only the hostname slice of the authority: userinfo, port,
     # path, query and fragment stay byte for byte, and a vidmoly.to
     # anywhere else (or inside a longer hostname) is left untouched.
@@ -29,19 +36,20 @@ def _rewrite_vidmoly_host(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return url
-    if host_key(url) != "vidmoly.to":
+    key = host_key(url)
+    if key not in _VIDMOLY_LEGACY_HOSTS:
         return url
     authority_start = url.index("//") + 2
     authority_end = authority_start + len(parts.netloc)
     host_start = authority_start
     if "@" in parts.netloc:
         host_start = url.rindex("@", authority_start, authority_end) + 1
-    host_end = host_start + len("vidmoly.to")
-    if url[host_start:host_end].lower() != "vidmoly.to":
+    host_end = host_start + len(key)
+    if url[host_start:host_end].lower() != key:
         return url
     while host_end < authority_end and url[host_end] == ".":
         host_end += 1
-    return url[:host_start] + "vidmoly.net" + url[host_end:]
+    return url[:host_start] + "vidmoly.biz" + url[host_end:]
 
 
 def _is_valid_player_url(url: str) -> bool:
@@ -58,7 +66,8 @@ class Players(list[str]):
     """A list of direct player URLs for one language.
 
     The first two URLs are swapped on construction and an exact
-    ``vidmoly.to`` hostname is rewritten to ``vidmoly.net``.
+    ``vidmoly.to``/``vidmoly.net`` hostname is rewritten to
+    ``vidmoly.biz``.
     Entries that are not valid http(s) player URLs (see
     ``validate_url``) are dropped with a warning.
     """
@@ -97,14 +106,14 @@ def _configured_host_key(host: str) -> str:
     ``host_key`` parse one, so case, a trailing root dot and IDNA
     spelling compare equal to the URL side. An entry with no
     parseable hostname keeps its stripped/lowercased form and simply
-    never matches. An exact ``vidmoly.to`` entry maps to
-    ``vidmoly.net``: player URLs are normalized to the latter
-    (direct and resolved alike), so naming either spelling
-    bans/prefers the same player.
+    never matches. An exact ``vidmoly.to`` or ``vidmoly.net`` entry
+    maps to ``vidmoly.biz``: player URLs are normalized to the
+    latter (direct and resolved alike), so naming any of the three
+    spellings bans/prefers the same player.
     """
     normalized = host.strip()
     key = host_key(f"//{normalized}") or normalized.lower().rstrip(".")
-    return "vidmoly.net" if key == "vidmoly.to" else key
+    return "vidmoly.biz" if key in _VIDMOLY_LEGACY_HOSTS else key
 
 
 def _sort_and_filter(
@@ -117,8 +126,8 @@ def _sort_and_filter(
     apply the exact same ordering to the URLs they end up with.
     Invalid (non-http(s)) URLs are dropped first, so a ``Players``
     list mutated after construction cannot smuggle one into
-    consumption; an exact ``vidmoly.to`` hostname is normalized to
-    ``vidmoly.net`` here too, so such a list cannot smuggle the
+    consumption; an exact legacy vidmoly hostname is normalized to
+    ``vidmoly.biz`` here too, so such a list cannot smuggle the
     unnormalized spelling past ban/prefer either.
     """
 
@@ -425,8 +434,8 @@ async def _iter_resolved_urls(
     ``LinkError``/``HTTPError`` failures are skipped with an English
     warning naming the candidate through *describe*,
     ``RateLimitedError`` propagates, and falsy or duplicate URLs are
-    dropped, preserving resolution order. An exact ``vidmoly.to``
-    hostname is normalized to ``vidmoly.net`` at this resolution
+    dropped, preserving resolution order. An exact legacy vidmoly
+    hostname is normalized to ``vidmoly.biz`` at this resolution
     boundary (sync bridge and async alike, like direct ``Players``),
     before deduplication and before any ban/prefer check downstream.
     """

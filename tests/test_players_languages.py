@@ -1,7 +1,7 @@
 """Player selection, vidmoly normalization, and language handling.
 
 Covers prefer/ban player ranking and filtering on the sync and async
-paths, exact-hostname ``vidmoly.to`` rewriting for direct and deferred
+paths, exact-hostname ``vidmoly.to``/``vidmoly.net`` rewriting for direct and deferred
 players, unknown language IDs, and languages whose episode names are
 empty, unreadable, or mismatched with their player rows.
 """
@@ -75,13 +75,15 @@ def test_only_unknown_lang_id_leaves_empty_languages(caplog):
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
-        ("https://vidmoly.to/embed/abc", "https://vidmoly.net/embed/abc"),
+        ("https://vidmoly.to/embed/abc", "https://vidmoly.biz/embed/abc"),
+        ("https://vidmoly.net/embed/abc", "https://vidmoly.biz/embed/abc"),
         (
             "https://vidmoly.to/embed/vidmoly.to?next=vidmoly.to#vidmoly.to",
-            "https://vidmoly.net/embed/vidmoly.to?next=vidmoly.to#vidmoly.to",
+            "https://vidmoly.biz/embed/vidmoly.to?next=vidmoly.to#vidmoly.to",
         ),
-        ("https://vidmoly.to:8443/embed/abc", "https://vidmoly.net:8443/embed/abc"),
-        ("https://VIDMOLY.TO/embed/abc", "https://vidmoly.net/embed/abc"),
+        ("https://vidmoly.to:8443/embed/abc", "https://vidmoly.biz:8443/embed/abc"),
+        ("https://VIDMOLY.TO/embed/abc", "https://vidmoly.biz/embed/abc"),
+        ("https://VIDMOLY.NET./embed/abc", "https://vidmoly.biz/embed/abc"),
     ],
 )
 def test_exact_vidmoly_to_hostname_rewritten(url, expected):
@@ -97,7 +99,7 @@ def test_exact_vidmoly_to_hostname_rewritten(url, expected):
         "https://evil.test/vidmoly.to/embed/abc",
         "https://evil.test/?next=https://vidmoly.to/embed/abc",
         "https://evil.test/#vidmoly.to",
-        "https://vidmoly.net/embed/abc",
+        "https://vidmoly.biz/embed/abc",
     ],
 )
 def test_vidmoly_to_outside_exact_hostname_untouched(url):
@@ -115,8 +117,8 @@ def test_every_player_rewritten_and_swap_preserved():
     # Construction swaps the first two, then rewrites exact hostnames.
     assert list(players) == [
         "https://a.test/vidmoly.to",
-        "https://vidmoly.net/1",
-        "https://vidmoly.net/3",
+        "https://vidmoly.biz/1",
+        "https://vidmoly.biz/3",
     ]
 
 
@@ -278,10 +280,10 @@ def test_sync_without_prefer_players_streams_lang_id_by_lang_id():
     assert fake.calls == ["lien:1", "lien:2", "lien:3"]
 
 
-# Deferred vidmoly.to must become vidmoly.net.
+# Deferred vidmoly.to/vidmoly.net must become vidmoly.biz.
 
 EXACT = "https://vidmoly.to/embed/abc?next=vidmoly.to#vidmoly.to"
-NORMALIZED = "https://vidmoly.net/embed/abc?next=vidmoly.to#vidmoly.to"
+NORMALIZED = "https://vidmoly.biz/embed/abc?next=vidmoly.to#vidmoly.to"
 NON_EXACT = [
     "https://sub.vidmoly.to/embed/abc",
     "https://vidmoly.to.evil.test/embed/abc",
@@ -311,12 +313,12 @@ async def test_async_deferred_resolution_rewrites_exact_vidmoly_to():
         }
     )
     urls = [url async for url in episode.aconsume_player(["VOSTFR"])]
-    assert urls == ["https://vidmoly.net:8443/embed/abc", *NON_EXACT[:2]]
+    assert urls == ["https://vidmoly.biz:8443/embed/abc", *NON_EXACT[:2]]
 
 
 def test_direct_players_rewrite_trailing_root_dot():
     players = Players(["https://VIDMOLY.TO.:8443/embed/abc"])
-    assert list(players) == ["https://vidmoly.net:8443/embed/abc"]
+    assert list(players) == ["https://vidmoly.biz:8443/embed/abc"]
 
 
 def test_sync_prefer_vidmoly_to_ranks_normalized_player_first():
@@ -325,7 +327,9 @@ def test_sync_prefer_vidmoly_to_ranks_normalized_player_first():
     assert urls == [NORMALIZED, "https://slow.test/1"]
 
 
-@pytest.mark.parametrize("prefer", ["vidmoly.to", "vidmoly.net", "VIDMOLY.TO."])
+@pytest.mark.parametrize(
+    "prefer", ["vidmoly.to", "vidmoly.net", "vidmoly.biz", "VIDMOLY.TO."]
+)
 async def test_async_prefer_either_spelling_ranks_normalized_first(prefer):
     episode = make_episode({"lien:1": "https://slow.test/1", "lien:2": EXACT})
     urls = [
@@ -335,14 +339,18 @@ async def test_async_prefer_either_spelling_ranks_normalized_first(prefer):
     assert urls == [NORMALIZED, "https://slow.test/1"]
 
 
-@pytest.mark.parametrize("ban", ["vidmoly.to", "vidmoly.net", "VIDMOLY.TO."])
+@pytest.mark.parametrize(
+    "ban", ["vidmoly.to", "vidmoly.net", "vidmoly.biz", "VIDMOLY.TO."]
+)
 def test_sync_ban_either_spelling_drops_normalized_player(ban):
     episode = make_episode({"lien:1": EXACT, "lien:2": "https://other.test/2"})
     urls = list(episode.consume_player(["VOSTFR"], ban_players=[ban]))
     assert urls == ["https://other.test/2"]
 
 
-@pytest.mark.parametrize("ban", ["vidmoly.to", "vidmoly.net", "VIDMOLY.TO."])
+@pytest.mark.parametrize(
+    "ban", ["vidmoly.to", "vidmoly.net", "vidmoly.biz", "VIDMOLY.TO."]
+)
 async def test_async_ban_either_spelling_drops_normalized_player(ban):
     streaming = make_episode({"lien:1": EXACT, "lien:2": "https://other.test/2"})
     urls = [url async for url in streaming.aconsume_player(["VOSTFR"], [ban])]
@@ -379,7 +387,7 @@ def test_sync_resolution_dedupes_after_normalization():
             "lien:2": "https://vidmoly.net/embed/abc",
         }
     )
-    assert list(episode.consume_player(["VOSTFR"])) == ["https://vidmoly.net/embed/abc"]
+    assert list(episode.consume_player(["VOSTFR"])) == ["https://vidmoly.biz/embed/abc"]
 
 
 async def test_async_resolution_dedupes_after_normalization():
@@ -390,7 +398,7 @@ async def test_async_resolution_dedupes_after_normalization():
         }
     )
     urls = [url async for url in episode.aconsume_player(["VOSTFR"])]
-    assert urls == ["https://vidmoly.net/embed/abc"]
+    assert urls == ["https://vidmoly.biz/embed/abc"]
 
 
 def test_mutated_direct_players_normalized_in_sort_and_filter():
@@ -398,11 +406,11 @@ def test_mutated_direct_players_normalized_in_sort_and_filter():
     players.append("https://vidmoly.to/embed/abc")
     assert players.sort_and_filter([], []) == [
         "https://other.test/1",
-        "https://vidmoly.net/embed/abc",
+        "https://vidmoly.biz/embed/abc",
     ]
     assert players.sort_and_filter([], ["vidmoly.to"]) == ["https://other.test/1"]
     assert players.sort_and_filter(["vidmoly.to"], []) == [
-        "https://vidmoly.net/embed/abc",
+        "https://vidmoly.biz/embed/abc",
         "https://other.test/1",
     ]
 

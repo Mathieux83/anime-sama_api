@@ -31,6 +31,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Vidmoly player URLs are now normalized to `vidmoly.biz` instead of
+  `vidmoly.net`, for both exact `vidmoly.to` and `vidmoly.net`
+  hostnames (direct and deferred players alike), mirroring the
+  site's own rewrite. Live check on 23 Dec 2026 (3 real embeds):
+  `vidmoly.net` only answers a 301 redirect to `vidmoly.biz`, which
+  serves the full player directly (HTTP 200). Naming `vidmoly.to`,
+  `vidmoly.net` or `vidmoly.biz` in `ban_players`/`prefer_players`
+  still bans/prefers the same player.
 - Test suite reorganised by topic: the 91 generically named audit
   test files (rescan/revue/tour/vague) are merged into 11 thematic
   files (redaction, URL safety, HTTP redirects and bodies, catalogue
