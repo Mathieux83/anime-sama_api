@@ -39,6 +39,55 @@ _LANGUAGE_PAGE_CONCURRENCY = 5
 
 _Rows = dict[LangId, list[DeferredPlayers]]
 
+_SRC_ATTR_RE = re.compile(r'src="', re.IGNORECASE)
+_FLAG_PREFIX_RE = re.compile(r"flag_", re.IGNORECASE)
+_SPAN_OPEN_RE = re.compile(r"<span", re.IGNORECASE)
+_VOSTFR_SPAN_TAIL_RE = re.compile(r">\s*VOSTFR\s*</span>", re.IGNORECASE)
+
+
+def _vostfr_flag(page: str) -> str:
+    """Flag id of the first flag image before a VOSTFR label, or "".
+
+    Linear replacement for the ``src="[^"]*flag_(.+?)\\.png".*?
+    <span[^>]*>\\s*VOSTFR\\s*</span>`` regex (quadratic on a
+    trapped page, audit tour 4 point 2), with the same match:
+    the first ``src="...flag_<id>.png"`` value (last ``flag_``
+    in it, as the greedy ``[^"]*`` chose), then a VOSTFR span
+    after it. Without such a span after that first candidate a
+    later candidate cannot match either. Candidate values end
+    at their closing quote and never overlap the next candidate,
+    and span opens/tails merge in one forward pass.
+    """
+    flag = ""
+    candidate_end = -1
+    for src in _SRC_ATTR_RE.finditer(page):
+        quote = page.find('"', src.end())
+        if quote == -1:
+            break
+        value = page[src.end() : quote]
+        if value[-4:].lower() != ".png":
+            continue
+        png_start = len(value) - 4
+        flag = ""
+        for prefix in _FLAG_PREFIX_RE.finditer(value):
+            if prefix.end() < png_start:
+                flag = value[prefix.end() : png_start]
+        if flag:
+            candidate_end = quote + 1
+            break
+    if candidate_end == -1:
+        return ""
+    opens = _SPAN_OPEN_RE.finditer(page, candidate_end)
+    next_open = next(opens, None)
+    last_open = -1
+    for tail in _VOSTFR_SPAN_TAIL_RE.finditer(page, candidate_end):
+        while next_open is not None and next_open.start() < tail.start():
+            last_open = next_open.start()
+            next_open = next(opens, None)
+        if last_open != -1 and page.rfind(">", last_open, tail.start()) == -1:
+            return flag.lower()
+    return ""
+
 
 def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # Validate a catalogue/season page URL on top of the shared
@@ -194,12 +243,7 @@ class Season(OwnedClientMixin):
         mapping = {p.lang_id: p for p in pages}
         if "vostfr" not in mapping:
             return
-        matches = re.findall(
-            'src="[^"]*flag_([^"]+?)\\.png".*?<span[^>]*>\\s*VOSTFR\\s*</span>',
-            remove_some_js_comments(mapping["vostfr"].html),
-            re.DOTALL | re.IGNORECASE,
-        )
-        flag = matches[0].lower() if matches else ""
+        flag = _vostfr_flag(remove_some_js_comments(mapping["vostfr"].html))
         if flag in flagid2lang:
             targets = lang2ids[flagid2lang[flag]]  # type: ignore[index]
             if not any(target in mapping for target in targets):

@@ -130,6 +130,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   instead of being adopted as `page_url` and sending the
   `lien.php` token over http. A cross-host http target is still
   allowed and adopted as a new origin.
+- Trapped pages no longer stall catalogue/season/site parsing
+  (tour 4 vague 1 point 2): the meta refresh, news,
+  correspondence, `clean_html` and VOSTFR flag regexes were
+  quadratic to cubic on unclosed/repeated markup (seconds on
+  tens of KiB) and are now bounded linear scanners / the
+  existing `HTMLParser` pass, with the same captures on
+  legitimate markup. One visible correction: a meta refresh
+  URL carrying an entity-encoded `&` is no longer truncated
+  at its semicolon.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the

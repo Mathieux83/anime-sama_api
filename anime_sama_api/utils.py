@@ -1,5 +1,4 @@
 import os
-import re
 from collections.abc import Callable
 from html import unescape
 from pathlib import Path
@@ -8,8 +7,26 @@ from urllib.parse import SplitResult, unquote, urlsplit
 
 
 def clean_html(value: str) -> str:
-    """Strip tags and entities from an HTML fragment, collapsing space."""
-    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]*>", " ", value))).strip()
+    """Strip tags and entities from an HTML fragment, collapsing space.
+
+    One forward scan replaces the ``<[^>]*>`` regex, quadratic on
+    unclosed tags (audit tour 4, point 2): each ``<`` jumps to its
+    ``>``, or ends the scan keeping the rest verbatim, exactly as
+    the regex left an unclosed tag. Entities decode after tag
+    stripping (so ``&lt;b&gt;`` stays text), then space collapses.
+    """
+    parts: list[str] = []
+    pos = 0
+    while True:
+        start = value.find("<", pos)
+        end = value.find(">", start + 1) if start != -1 else -1
+        if end == -1:
+            parts.append(value[pos:])
+            break
+        parts.append(value[pos:start])
+        parts.append(" ")
+        pos = end + 1
+    return " ".join(unescape("".join(parts)).split())
 
 
 def _comment_spans(source: str) -> list[tuple[int, int | None]]:

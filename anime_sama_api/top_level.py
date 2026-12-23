@@ -231,15 +231,39 @@ def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
     return None
 
 
+_META_URL_RE = re.compile(r"url\s{0,64}=\s{0,64}([^\s;'\"]+)", re.IGNORECASE)
+
+
+def _meta_refresh_url(attrs: list[tuple[str, str | None]]) -> str | None:
+    """Target of a meta refresh tag, or None.
+
+    Attribute order matters, as it did to the old regex:
+    ``http-equiv=refresh`` must precede ``content``. The parser
+    has already decoded entities in the attribute values, so an
+    entity-encoded ``&`` in the URL no longer truncates it at
+    its semicolon. Whitespace around ``url=`` is bounded.
+    """
+    refresh_seen = False
+    for name, value in attrs:
+        if name == "http-equiv" and (value or "").strip().casefold() == "refresh":
+            refresh_seen = True
+        elif refresh_seen and name == "content" and value:
+            match = _META_URL_RE.search(value)
+            if match:
+                return match.group(1)
+    return None
+
+
 class _AnchorParser(HTMLParser):
-    """Collect (href, inner text) anchors in one linear pass.
+    """Collect anchors and the meta refresh target in one linear pass.
 
     Replaces the ``<a ...>(.*?)</a>`` regex, quadratic on unclosed
-    anchors (audit tour 3, finding 1). Inner text is plain
-    (entities decoded, tags become a space) and capped: the only
-    reader looks for a short provider label. A new ``<a>`` closes
-    the previous one, as in HTML; a final unclosed anchor is
-    dropped, as the regex dropped it.
+    anchors (audit tour 3, finding 1), and the meta refresh regex,
+    cubic on unclosed meta tags (audit tour 4, point 2). Anchor
+    inner text is plain (entities decoded, tags become a space)
+    and capped: the only reader looks for a short provider label.
+    A new ``<a>`` closes the previous one, as in HTML; a final
+    unclosed anchor is dropped, as the regex dropped it.
     """
 
     _MAX_INNER = 1024
@@ -247,6 +271,7 @@ class _AnchorParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.anchors: list[tuple[str, str]] = []
+        self.meta_refresh_url: str | None = None
         self._href: str | None = None
         self._parts: list[str] = []
         self._inner_len = 0
@@ -266,6 +291,8 @@ class _AnchorParser(HTMLParser):
         self._inner_len = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "meta" and self.meta_refresh_url is None:
+            self.meta_refresh_url = _meta_refresh_url(attrs)
         if tag == "a":
             self._finish()
             self._href = dict(attrs).get("href") or None
@@ -283,11 +310,6 @@ class _AnchorParser(HTMLParser):
             self._append(data)
 
 
-_META_REFRESH_RE = re.compile(
-    r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
-    r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
-    re.IGNORECASE,
-)
 _JS_LOCATION_RE = re.compile(
     r"(?:location\.replace|location\.assign)\s*\(\s*[\"']([^\"']+)[\"']\s*\)"
     r"|location\.href\s*=\s*[\"']([^\"']+)[\"']",
@@ -389,10 +411,10 @@ def _next_url(response) -> str | None:
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
             return urljoin(current_url, href)
 
-    # 2. HTML meta refresh interstitial.
-    meta = _META_REFRESH_RE.search(text)
-    if meta:
-        return urljoin(current_url, unescape(meta.group(1)))
+    # 2. HTML meta refresh interstitial (collected by the parser
+    #    above; attribute values arrive entity-decoded).
+    if parser.meta_refresh_url:
+        return urljoin(current_url, parser.meta_refresh_url)
 
     # 3. JS transfer page (e.g. .to/transfert/ -> .tv). This is a 200 page,
     #    not an HTTP redirect, so follow_redirects alone cannot cross it.
