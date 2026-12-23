@@ -24,6 +24,7 @@ from .utils import (
     bounded_int,
     clean_html,
     decoded_traversal,
+    parse_http_url,
     remove_some_js_comments,
 )
 
@@ -302,7 +303,10 @@ class Catalogue(OwnedClientMixin):
     *languages* contains a value that is not a ``Lang``. The
     collection arguments are copied, so later mutation of the
     caller's lists/sets does not change the catalogue (and the
-    reverse).
+    reverse). Identity (``__eq__``/``__hash__``) is the construction
+    URL and never moves; a redirect may move ``url`` only for a pure
+    origin change with an identical catalogue path (the legitimate
+    domain migration), never to a different catalogue path.
     """
 
     def __init__(
@@ -326,6 +330,11 @@ class Catalogue(OwnedClientMixin):
         _raise_for_unknown_languages(languages)
 
         self.url, self.site_url, segments = validated_page_url(url, "Catalogue")
+        # Immutable identity for __eq__/__hash__: ``url`` may later
+        # move on a legitimate origin migration, and a hash that
+        # moves with it would corrupt any set/dict holding this
+        # catalogue (tour 5 vague 2 point 7).
+        self._identity_url = self.url
         self._init_client(client)
 
         self.name = name or segments[-1]
@@ -390,19 +399,36 @@ class Catalogue(OwnedClientMixin):
                 self._page_error = error
             raise error
 
-        # Adopt the final URL after redirects so season links
-        # resolve against the origin that served the page, when it
-        # is still a valid catalogue page URL (no query/fragment);
-        # otherwise keep the requested URL and use the page as
-        # fetched.
+        # Adopt the final URL after redirects only for a pure
+        # origin change (scheme/host moved, catalogue path
+        # identical): the legitimate domain migration, so season
+        # links resolve against the origin that served the page. A
+        # different catalogue path is another series -- one redirect
+        # is a single vote, unlike Season's concordant languages
+        # (tour 4 vague 1 point 5) -- so it is never adopted; the
+        # page is still used as fetched and seasons resolve under
+        # the requested catalogue. An invalid final URL
+        # (query/fragment) likewise keeps the requested URL.
         try:
             final_url = str(response.url)
         except RuntimeError:
             final_url = self.url
         try:
-            self.url, self.site_url, _ = validated_page_url(final_url, "Catalogue")
+            candidate, site_url, _ = validated_page_url(final_url, "Catalogue")
         except ValueError:
-            pass
+            candidate, site_url = self.url, self.site_url
+        base = parse_http_url(self.url)
+        target = parse_http_url(candidate)
+        if base is not None and target is not None:
+            same_path = [s for s in base.path.split("/") if s] == [
+                s for s in target.path.split("/") if s
+            ]
+            origin_changed = (target.scheme, target.netloc) != (
+                base.scheme,
+                base.netloc,
+            )
+            if origin_changed and same_path:
+                self.url, self.site_url = candidate, site_url
         self._page = response.text
         return self._page
 
@@ -566,8 +592,9 @@ class Catalogue(OwnedClientMixin):
     def __eq__(self, value: object) -> bool:
         if not isinstance(value, Catalogue):
             return False
-        return self.url == value.url
+        return self._identity_url == value._identity_url
 
     def __hash__(self) -> int:
-        # __eq__ compares URLs only, so the hash must too.
-        return hash(self.url)
+        # __eq__ compares construction URLs only, so the hash must
+        # too -- and that URL never moves, unlike ``url``.
+        return hash(self._identity_url)

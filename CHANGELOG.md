@@ -182,6 +182,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before deduplication and ban/prefer; naming either
   `vidmoly.to` or `vidmoly.net` in `ban_players`/`prefer_players`
   now bans/prefers that player.
+- A catalogue redirect can no longer turn the catalogue into another
+  series or corrupt sets/dicts holding it (tour 5 vague 2 point 7):
+  any valid final URL used to be adopted, including a different
+  catalogue path, while `__eq__`/`__hash__` followed the mutable
+  `url`, so a catalogue already in a set changed hash mid-flight
+  (lookup lost, duplicates admitted) and kept the old name/metadata
+  over the new series' seasons. Adoption now follows the season
+  prudence with a single vote: only a pure origin change (scheme/host
+  moved, catalogue path identical) -- the legitimate domain
+  migration -- moves `url`/`site_url`; a different catalogue path is
+  never adopted (the page is still used as fetched, seasons resolve
+  under the requested catalogue). Identity is immutable:
+  `__eq__`/`__hash__` use the construction URL, so even a legitimate
+  migration keeps set/dict membership coherent and a twin built at
+  the original URL stays equal.
+
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`
