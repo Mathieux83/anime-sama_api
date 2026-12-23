@@ -252,17 +252,6 @@ def _js_views(source: str) -> tuple[str, str]:
     return "".join(clean), "".join(masked)
 
 
-def _strip_js_comments(source: str) -> str:
-    """Blank out ``//`` and ``/* */`` comments, strings left intact.
-
-    Comment characters become spaces (newlines kept), so offsets and
-    ASI line breaks survive: a fake ``var epsN`` inside a comment is
-    no longer parsed as a declaration, while ``//`` inside a quoted
-    URL is preserved. An unterminated block comment is invalid JS.
-    """
-    return _js_views(source)[0]
-
-
 def parse_page(html: str) -> PageData:
     # Locate declarations on the masked view (string/comment/regex
     # contents blanked); read values from source at the same offsets.
