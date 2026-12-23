@@ -61,7 +61,13 @@ class OwnedClientMixin:
     Owners assign ``client`` and ``_owns_client`` in ``__init__``
     (building the client with :func:`make_internal_client` when none
     is injected). Only an owned client is closed; a client injected
-    by the caller is never closed by the library.
+    by the caller is never closed by the library. Children built
+    from an owner (a ``Catalogue`` from ``AnimeSama.search()``, a
+    ``Season`` from ``Catalogue.seasons()``) share the owner's
+    client without owning it: closing the owner closes that shared
+    client, and a later fetch through a child raises
+    :class:`SiteRequestError` (see :meth:`_raise_if_client_closed`)
+    instead of httpx's raw ``RuntimeError``.
     """
 
     client: httpx.AsyncClient
@@ -71,6 +77,22 @@ class OwnedClientMixin:
         """Adopt ``client`` or create an owned internal one."""
         self._owns_client = client is None
         self.client = client if client is not None else make_internal_client()
+
+    def _raise_if_client_closed(self, url: str) -> None:
+        """Raise ``SiteRequestError`` if a fetch would use a closed client.
+
+        httpx raises a raw ``RuntimeError`` when sending on a closed
+        client; the site paths promise ``SiteRequestError`` instead,
+        including when the closed client is the shared parent one
+        (see the class docstring).
+        """
+        if self.client.is_closed:
+            raise SiteRequestError(
+                f"Request to {_safe_url(url)} failed: the HTTP client "
+                "is closed. Keep the owning AnimeSama/Catalogue open "
+                "while using objects that share its client, or create "
+                "a new one."
+            )
 
     async def aclose(self) -> None:
         """Close the internally created client; injected clients stay open."""
@@ -153,8 +175,11 @@ def _safe_url(url: object) -> str:
     """URL safe for error messages and logs.
 
     Userinfo, query and fragment are stripped: each may carry a
-    secret (password, lien.php?j= token). The netloc is rebuilt
-    from hostname/port only, via urlunsplit. A URL that cannot
+    secret (password, lien.php?j= token). Path segments are
+    kept, so a token carried in a signed URL path stays visible:
+    it cannot be told apart from the diagnostic player path.
+    The netloc is rebuilt from hostname/port only, via
+    urlunsplit. A URL that cannot
     be parsed at all (malformed IPv6 Location, bad port) becomes
     a placeholder instead of raising while reporting an error.
     """
@@ -180,7 +205,8 @@ def _redact_urls(text: str) -> str:
 
     For free-form messages (yt-dlp ``DownloadError.msg``) that embed a
     player URL anywhere in the sentence: userinfo, query and fragment
-    are stripped, the rest of the message is preserved. Trailing
+    are stripped, the rest of the message is preserved; path
+    segments are kept (see ``_safe_url``). Trailing
     sentence punctuation is kept outside the redacted URL.
     """
 
@@ -269,7 +295,7 @@ def _retry_delay(
 
 
 def _error_detail(error: httpx.HTTPError) -> str:
-    detail = re.sub(r"\?[^\s'\"]*", "", str(error)).strip()  # drop any query (token)
+    detail = _redact_urls(str(error)).strip()
     if not detail:
         # Some transport errors stringify to ""; the class name still
         # tells the user what happened (e.g. a ReadTimeout).

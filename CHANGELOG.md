@@ -108,6 +108,82 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Transport error details no longer leak URL userinfo (tour 3
+  vague 2 point 9): the detail now goes through the full URL
+  redaction (userinfo, query and fragment stripped) instead of
+  a query-only regex that kept `https://user:pass@host/...`
+  passwords. Assumed contract: path segments stay visible, so
+  a token carried in a signed URL path is not hidden — it
+  cannot be told apart from the diagnostic player path that
+  error messages exist to show.
+- Season episode names no longer truncate silently (tour 3 vague 2
+  point 6): a `resetListe` block contributing no name while player
+  rows exist now isolates that language with a warning, like an
+  unreadable names block, and raises `EpisodeDataUnavailableError`
+  when no language contributes, instead of returning no episodes.
+  A name/player count mismatch warns naming both counts and pairs
+  only up to the shorter list, without inventing episode names for
+  extra rows or player-less episodes for extra names.
+- Host/origin normalisation (tour 3 vague 2 point 12):
+  `prefer_players`/`ban_players` hostnames are stripped and
+  lowercased before matching, so `B.TEST` bans `b.test`; catalogue
+  and new-episode cards are compared to the site on scheme,
+  hostname and effective port, so an explicit default port
+  (`:443`/`:80`) is same-origin while a non-default port stays
+  cross-origin; and root-relative card URLs keep a `site_url`
+  path prefix (`https://example.test/prefix/` +
+  `/catalogue/...`), with absolute card URLs unchanged.
+- Episode/player counts in a season page are capped (tour 3
+  vague 2 point 8): `parse_page` refuses more than 10 000 distinct
+  episodes or more than 64 player references per episode with a
+  clear `LinkError`, counted on the masked view before the array
+  list is built where possible, instead of extrapolating a trapped
+  page inside the body cap to hundreds of MB of rows and a
+  quadratic season merge. Exactly at each cap stays accepted.
+  Assumed contract: the episode cap counts distinct `epsN` keys,
+  so redeclaring an existing episode at the cap keeps the
+  last-wins behaviour.
+- Local writes no longer follow planted symlinks (tour 3 vague 2
+  point 10): the user config and the `last_site_url.json` cache
+  are written through a uniquely named temporary file created
+  exclusively (`xb`, refusing a planted symlink like the config
+  backup) and moved into place with `os.replace`, instead of a
+  fixed `config.toml.tmp` name / a direct cache write that a
+  symlink could redirect onto another file. A config nested
+  thousands of levels deep (`prefer_languages = [[[...]]]`) now
+  follows the unreadable-file contract -- backup, clean default,
+  warning -- instead of raising `RecursionError` through the CLI.
+- Catalogue page lifecycle (tour 3 vague 2 point 13):
+  `Catalogue.page()` and `Catalogue.seasons()` accept
+  `refresh=True`, at parity with `Season.episodes(refresh=...)` — a
+  refresh refetches and replaces the cached page or the remembered
+  definitive failure (a failed refresh drops the stale cache), while
+  plain calls keep serving the cache without a GET. Closing the
+  owning `AnimeSama` no longer makes a search-issued catalogue raise
+  httpx's raw `RuntimeError`: a fetch on the closed shared client
+  raises `SiteRequestError`, and the ownership rule is documented
+  (docstrings and README).
+- Concurrent catalogue search streams with bounded memory (tour 3
+  vague 2 point 7): later pages are fetched through a sliding
+  window of at most 5 pages in flight or buffered and yielded in
+  page order as soon as their turn comes, instead of gathering
+  every response (up to 500 pages) before the first result.
+  Failed later pages are still skipped, unexpected errors still
+  propagate in page order, and closing or cancelling the consumer
+  cancels the in-flight window.
+- Redirect semantics are coherent (tour 3 vague 2 point 11): a 3xx
+  from the link API now raises `SiteRequestError` with the redacted
+  `Location` (and is retried by the resolver loop) instead of a
+  misleading "API did not return JSON" `LinkError`. Catalogue and
+  season pages adopt the final URL after redirects for later
+  relative resolution (season links, the link API origin), and an
+  https->http downgrade redirect to the same host is refused there,
+  like in `find_site_url`. Search and new-episode cards resolve
+  against the final response URL when it is usable, falling back to
+  the site URL when it is unavailable, invalid, or such a downgrade.
+  Assumed contract: a catalogue/season final URL that is not a valid
+  page URL (query, fragment, reshaped season path) is not adopted;
+  the fetched page is still used.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of

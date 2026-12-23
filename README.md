@@ -163,6 +163,14 @@ clear `ValueError` at construction. An unknown language ID coming
 from the site is ignored with a warning instead of crashing
 episode access.
 
+Catalogues returned by `AnimeSama.search()` share the parent's HTTP
+client: closing the parent (`aclose()` or leaving its `async with`
+block) closes that client, and a later fetch through such a catalogue
+raises `SiteRequestError` instead of httpx's raw `RuntimeError`. Keep
+the parent open while using its catalogues (an already cached
+catalogue page is still served without a request). A client you
+inject yourself is never closed by the library.
+
 ### Synchronous usage
 
 Once you have an `Episode`, player URLs can also be obtained

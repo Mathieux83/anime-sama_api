@@ -23,6 +23,7 @@ from .link_resolver import (
 )
 from .site_http import (
     OwnedClientMixin,
+    SiteRequestError,
     _safe_url,
     error_for_response,
     get_with_retries,
@@ -68,6 +69,34 @@ def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
         raise error
     normalized = url if url.endswith("/") else url + "/"
     return normalized, f"{parts.scheme}://{parts.netloc}/", segments
+
+
+def _is_same_host_downgrade(current_url: str, final_url: str) -> bool:
+    # An https->http redirect to the same host (case, a trailing
+    # root dot and IDNA spelling do not disguise it) would send
+    # later requests -- the link API token included -- in
+    # cleartext; a cross-host http final URL is a new origin, not
+    # a downgrade. Same rule as find_site_url (tour 3 vague 1
+    # point 4), applied to the final URL a followed redirect
+    # landed on.
+    current = parse_http_url(current_url)
+    final = parse_http_url(final_url)
+    if current is None or final is None:
+        return False
+    if current.scheme != "https" or final.scheme != "http":
+        return False
+
+    def host_key(hostname: str | None) -> str | None:
+        if hostname is None:
+            return None
+        hostname = hostname.rstrip(".").lower()
+        try:
+            return hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            return hostname
+
+    current_host = host_key(current.hostname)
+    return current_host is not None and current_host == host_key(final.hostname)
 
 
 class EpisodeDataUnavailableError(RuntimeError):
@@ -118,7 +147,11 @@ class Season(OwnedClientMixin):
         naming the Retry-After header; any other error status or a
         residual 3xx raises the seam's SiteRequestError. Exhausted
         5xx/transport failures raise SiteRequestError from the seam.
-        A 410 (Gone) is absent like a 404; a 403 stays fatal.
+        A 410 (Gone) is absent like a 404; a 403 stays fatal. A
+        followed redirect adopts its final URL as the season URL
+        (when the language segment is preserved), so later relative
+        resolution uses the new origin; an https->http downgrade to
+        the same host is refused instead.
         """
         page_url = self.url.rstrip("/") + "/" + lang_id + "/"
         response = await get_with_retries(
@@ -133,6 +166,39 @@ class Season(OwnedClientMixin):
             )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
+        try:
+            final_url = str(response.url)
+        except RuntimeError:
+            return response
+        if _is_same_host_downgrade(page_url, final_url):
+            raise SiteRequestError(
+                "Refusing https->http downgrade redirect to "
+                f"{_safe_url(final_url)}; the site may have moved, so "
+                "re-resolve its URL with find_site_url."
+            )
+        # Adopt the final URL as the season URL when it is still a
+        # valid page URL whose last segment is this language: the
+        # season URL is its parent. Anything else (query, fragment,
+        # a reshaped path) keeps the requested URL; the resolver
+        # still resolves against the final language-page URL.
+        final = parse_http_url(final_url)
+        segments = (
+            [segment for segment in final.path.split("/") if segment]
+            if final is not None
+            else []
+        )
+        if (
+            final is not None
+            and not final.query
+            and not final.fragment
+            and len(segments) > 1
+            and segments[-1] == lang_id
+        ):
+            candidate = f"{final.scheme}://{final.netloc}/{'/'.join(segments[:-1])}/"
+            try:
+                self.url, self.site_url, _ = _validated_page_url(candidate, "Season")
+            except ValueError:
+                pass
         return response
 
     @staticmethod
@@ -562,7 +628,10 @@ class Season(OwnedClientMixin):
         Language pages are cached (see ``get_all_pages``); pass
         ``refresh=True`` to explicitly invalidate and refetch. A
         language whose episode names cannot be parsed is skipped
-        with a warning while another language contributes episodes.
+        with a warning while another language contributes episodes;
+        empty names with player rows isolate it the same way, and a
+        name/player count mismatch warns with both counts and pairs
+        only up to the shorter list.
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``
@@ -579,10 +648,11 @@ class Season(OwnedClientMixin):
         number_of_episodes_max = max(
             len(episodes_page) for episodes_page in players_list
         )
-        # A language whose episode names are unreadable (missing or
-        # malformed resetListe block) is isolated like a page without
-        # bdd data: skipped with a warning while another language can
-        # contribute episodes; its error only propagates when none can.
+        # A language whose episode names are unreadable (missing,
+        # malformed or empty resetListe block while player rows
+        # exist) is isolated like a page without bdd data: skipped
+        # with a warning while another language can contribute
+        # episodes; its error only propagates when none can.
         usable: list[tuple[SeasonLangPage, list[str], list[DeferredPlayers]]] = []
         failures: list[tuple[SeasonLangPage, EpisodeDataUnavailableError]] = []
         for page, episodes_page in zip(pages, players_list):
@@ -593,7 +663,24 @@ class Season(OwnedClientMixin):
             except EpisodeDataUnavailableError as exc:
                 failures.append((page, exc))
             else:
-                usable.append((page, names, episodes_page))
+                if not names and episodes_page:
+                    # resetListe present but contributing no call:
+                    # the names are as unreadable as a missing
+                    # block, so isolate the language instead of
+                    # letting zip drop its player rows in silence.
+                    page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+                    failures.append(
+                        (
+                            page,
+                            EpisodeDataUnavailableError(
+                                f"Could not find episode names for "
+                                f"{self.series_name} - {self.name} "
+                                f"({page_url})."
+                            ),
+                        )
+                    )
+                else:
+                    usable.append((page, names, episodes_page))
         if failures:
             if not any(names and players for _, names, players in usable):
                 raise failures[0][1]
@@ -612,6 +699,23 @@ class Season(OwnedClientMixin):
                     )
                     for page, _names, players in usable
                 ]
+        for page, names, players in usable:
+            if len(names) != len(players):
+                # zip in _extend_episodes pairs only the shorter
+                # list: say so with both counts instead of dropping
+                # the excess names/rows silently. No names are
+                # invented for extra rows and no player-less
+                # episodes are created for extra names.
+                page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+                logger.warning(
+                    "Episode name/player count mismatch (%s): %d "
+                    "episode names for %d player rows; pairing the "
+                    "first %d.",
+                    page_url,
+                    len(names),
+                    len(players),
+                    min(len(names), len(players)),
+                )
         episodes: list[tuple[str, Languages]] = reduce(
             self._extend_episodes, usable, []
         )

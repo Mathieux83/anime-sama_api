@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from dataclasses import dataclass
@@ -9,7 +10,13 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, get_args
-from urllib.parse import urljoin, urlparse, urlunsplit
+from urllib.parse import (
+    ParseResult,
+    SplitResult,
+    urljoin,
+    urlparse,
+    urlunsplit,
+)
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from httpx import AsyncClient, Response
@@ -560,7 +567,29 @@ def _write_site_url_cache(cache_path: Path, origin: str) -> None:
             "url": origin,
             "resolved_at": datetime.now(UTC).isoformat(),
         }
-        cache_path.write_text(json.dumps(payload), encoding="utf-8")
+        data = json.dumps(payload).encode("utf-8")
+        while True:
+            # Unique tmp + exclusive creation, refusing a planted
+            # symlink: writing the cache directly would follow a
+            # symlink planted at last_site_url.json onto its
+            # target, while os.replace replaces the symlink itself.
+            tmp = cache_path.with_name(f"{cache_path.name}.{os.urandom(8).hex()}.tmp")
+            if tmp.is_symlink():
+                continue
+            try:
+                with tmp.open("xb") as handle:
+                    handle.write(data)
+            except FileExistsError:
+                continue
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            break
+        try:
+            os.replace(tmp, cache_path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     except OSError as exc:
         logger.warning("find_site_url: cannot write cache %s (%s)", cache_path, exc)
 
@@ -659,6 +688,40 @@ class EpisodeRelease:
         )
 
 
+def _origin_key(
+    parts: ParseResult | SplitResult,
+) -> tuple[str, str | None, int | None] | None:
+    """Origin identity: scheme, hostname and effective port.
+
+    An explicit default port (``:443``/``:80``) is the same origin
+    as no port; an invalid port yields ``None``, which matches no
+    site origin, so the card is skipped instead of crashing.
+    """
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, parts.hostname, port)
+
+
+def _resolve_card_url(site_url: str, raw_url: str) -> str:
+    """Resolve a card URL, keeping any *site_url* path prefix.
+
+    A root-relative card URL (``/catalogue/...``) is re-prefixed
+    with the site path prefix unless it already carries it;
+    absolute and other relative URLs resolve as ``urljoin`` does.
+    """
+    prefix = urlparse(site_url).path.rstrip("/")
+    if prefix and raw_url.startswith("/") and not raw_url.startswith("//"):
+        path = urlparse(raw_url).path
+        if path != prefix and not path.startswith(prefix + "/"):
+            raw_url = prefix + raw_url
+    return urljoin(site_url, raw_url)
+
+
 def _resolved_image_url(site_url: str, raw_image_url: str) -> str | None:
     """Resolve a card image against *site_url*, or None when invalid.
 
@@ -669,7 +732,7 @@ def _resolved_image_url(site_url: str, raw_image_url: str) -> str | None:
     if not raw_image_url:
         return ""
     try:
-        image_url = urljoin(site_url, raw_image_url)
+        image_url = _resolve_card_url(site_url, raw_image_url)
     except ValueError:
         return None
     return image_url if parse_http_url(image_url) is not None else None
@@ -681,6 +744,11 @@ class AnimeSama(OwnedClientMixin):
     Offers catalogue search and listing plus homepage new-episode
     releases. Request failures raise ``SiteRequestError``; search
     pages beyond the first are skipped with a warning instead.
+    Catalogues returned by search share this object's HTTP client:
+    closing this ``AnimeSama`` (``aclose()`` or leaving its async
+    context) closes that client, and a later fetch through such a
+    catalogue raises ``SiteRequestError``. A client injected by the
+    caller is never closed by the library.
     Construction raises ``ValueError`` when *site_url* is not an
     absolute http(s) URL with a host, without userinfo, whitespace,
     dot segments, query or fragment (see ``parse_http_url``); a
@@ -706,7 +774,52 @@ class AnimeSama(OwnedClientMixin):
         self._init_client(client)
         self._sleep = sleep
 
-    async def _get_homepage_section(self, section_name: str, how_many: int = 1) -> str:
+    def _card_base_url(self, response: Response, *, site_root: bool = False) -> str:
+        """Base URL for resolving cards served by *response*.
+
+        The final response URL after redirects, so a domain
+        migration resolves relative cards on the new origin. With
+        *site_root* (search), the base is that final origin plus
+        the site path prefix: search card URLs are site-root
+        relative (``catalogue/<slug>/``), so resolving them
+        against the final ``.../catalogue/?search=...`` URL itself
+        would double the ``catalogue/`` segment. It falls back to
+        the site URL when the final URL is unavailable (a response
+        without a request), is not a valid http(s) URL, or is an
+        https->http downgrade to the site host: cards then keep
+        resolving on the https site origin instead of adopting the
+        cleartext one.
+        """
+        try:
+            final_url = str(response.url)
+        except RuntimeError:
+            return self.site_url
+        final = parse_http_url(final_url)
+        if final is None:
+            return self.site_url
+        https_hosts: set[str] = set()
+        if urlparse(self.site_url).scheme == "https":
+            host = _host_key(self.site_url)
+            if host is not None:
+                https_hosts.add(host)
+        if _is_http_downgrade(final_url, https_hosts):
+            return self.site_url
+        if site_root:
+            prefix = urlparse(self.site_url).path or "/"
+            return f"{final.scheme}://{final.netloc}{prefix}"
+        return final_url
+
+    def _catalogues_from(self, response: Response) -> list[Catalogue]:
+        base_url = self._card_base_url(response, site_root=True)
+        if base_url == self.site_url:
+            # Nothing adopted: keep the plain one-argument call, so
+            # subclasses overriding that form keep working.
+            return list(self._yield_catalogues_from(response.text))
+        return list(self._yield_catalogues_from_base(response.text, base_url))
+
+    async def _get_homepage_section(
+        self, section_name: str, how_many: int = 1
+    ) -> tuple[str, str]:
         homepage = await get_with_retries(
             self.client, self.site_url, sleep=self._sleep, follow_redirects=True
         )
@@ -714,33 +827,44 @@ class AnimeSama(OwnedClientMixin):
         if homepage.is_error or is_redirect_status(homepage):
             raise error_for_response(homepage)
 
+        base_url = self._card_base_url(homepage)
         sections = homepage.text.split("<!--")
         for index, section in enumerate(sections):
             comment_end_pos = section.find("-->")
             if section_name in section[:comment_end_pos]:
-                return "<!--" + "<!--".join(sections[index : index + how_many])
+                section_html = "<!--" + "<!--".join(sections[index : index + how_many])
+                return section_html, base_url
 
-        return ""
+        return "", base_url
 
     def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
+        yield from self._yield_catalogues_from_base(html, self.site_url)
+
+    def _yield_catalogues_from_base(self, html: str, base: str) -> Generator[Catalogue]:
         parser = _CatalogueCardParser()
         parser.feed(html)
         site = urlparse(self.site_url)
-        site_origin = (site.scheme.lower(), site.netloc.lower())
+        # Relative cards resolve against the base (the final
+        # response URL, site-root form for search); an absolute
+        # card on either the site origin or the base origin is
+        # same-site, anything else is not. Origin identity keeps
+        # the effective port, and root-relative cards keep the
+        # base path prefix.
+        allowed_origins = {_origin_key(site), _origin_key(urlparse(base))}
         for card in parser.cards:
             try:
-                url = urljoin(self.site_url, card["url"])
+                url = _resolve_card_url(base, card["url"])
                 parsed = urlparse(url)
             except ValueError:
                 logger.warning(
                     "search: skipping invalid card %r", _safe_url(card["url"])
                 )
                 continue
-            if (parsed.scheme.lower(), parsed.netloc.lower()) != site_origin:
+            if _origin_key(parsed) not in allowed_origins:
                 logger.warning("search: skipping cross-origin card %r", _safe_url(url))
                 continue
 
-            image_url = _resolved_image_url(self.site_url, card["image_url"])
+            image_url = _resolved_image_url(base, card["image_url"])
             if image_url is None:
                 logger.warning(
                     "search: skipping card with invalid image URL %r",
@@ -767,13 +891,17 @@ class AnimeSama(OwnedClientMixin):
             yield catalogue
 
     def _yield_release_episodes_from(
-        self, html: str, now: datetime | None = None
+        self,
+        html: str,
+        now: datetime | None = None,
+        base_url: str | None = None,
     ) -> Generator[EpisodeRelease]:
         reference = now if now is not None else _paris_now()
         parser = _CatalogueCardParser()
         parser.feed(html)
+        base = base_url or self.site_url
         site = urlparse(self.site_url)
-        site_origin = (site.scheme.lower(), site.netloc.lower())
+        allowed_origins = {_origin_key(site), _origin_key(urlparse(base))}
 
         for card in parser.cards:
             page_href = card["page_url"]
@@ -797,7 +925,7 @@ class AnimeSama(OwnedClientMixin):
                 continue
 
             try:
-                page_url = urljoin(self.site_url, page_href)
+                page_url = _resolve_card_url(base, page_href)
             except ValueError:
                 logger.warning(
                     "new_episodes: skipping invalid homepage card %r",
@@ -805,14 +933,7 @@ class AnimeSama(OwnedClientMixin):
                 )
                 continue
             page_parts = parse_http_url(page_url)
-            if (
-                page_parts is None
-                or (
-                    page_parts.scheme,
-                    page_parts.netloc.lower(),
-                )
-                != site_origin
-            ):
+            if page_parts is None or _origin_key(page_parts) not in allowed_origins:
                 logger.warning(
                     "new_episodes: skipping invalid or cross-origin page URL %r",
                     _safe_url(page_url),
@@ -823,7 +944,7 @@ class AnimeSama(OwnedClientMixin):
             # (page_url#language#episode) unstable, a fragment
             # would make it ambiguous.
             page_url = urlunsplit(page_parts._replace(query="", fragment=""))
-            image_url = _resolved_image_url(self.site_url, card["image_url"])
+            image_url = _resolved_image_url(base, card["image_url"])
             if image_url is None:
                 logger.warning(
                     "new_episodes: skipping card with invalid image URL %r",
@@ -970,27 +1091,49 @@ class AnimeSama(OwnedClientMixin):
         response = await self._fetch_search_page(query)
         last_page = self._last_search_page(response.text)
         if not concurrent:
-            yield list(self._yield_catalogues_from(response.text))
+            yield self._catalogues_from(response)
             for number in range(2, last_page + 1):
                 page_response = await self._fetch_later_search_page(query, number)
                 if page_response is not None:
-                    yield list(self._yield_catalogues_from(page_response.text))
+                    yield self._catalogues_from(page_response)
             return
-        semaphore = asyncio.Semaphore(_SEARCH_PAGE_CONCURRENCY)
+        # Bounded sliding window (audit tour 3, finding 7): at most
+        # _SEARCH_PAGE_CONCURRENCY later pages are in flight or
+        # buffered at once, instead of gathering every response
+        # (500 pages x 10 MiB body cap) before the first yield.
+        # Pages are yielded in order as soon as their turn comes;
+        # consuming one lets the next page into the window.
+        pending: dict[int, asyncio.Task[Response | None]] = {}
+        next_page = 2
 
-        async def fetch_bounded(page: int) -> Response | None:
-            async with semaphore:
-                return await self._fetch_later_search_page(query, page)
+        def fill_window() -> None:
+            nonlocal next_page
+            while len(pending) < _SEARCH_PAGE_CONCURRENCY and next_page <= last_page:
+                pending[next_page] = asyncio.create_task(
+                    self._fetch_later_search_page(query, next_page)
+                )
+                next_page += 1
 
-        responses: list[Response | None] = [response]
-        responses.extend(
-            await asyncio.gather(
-                *(fetch_bounded(num) for num in range(2, last_page + 1))
-            )
-        )
-        for page_response in responses:
-            if page_response is not None:
-                yield list(self._yield_catalogues_from(page_response.text))
+        fill_window()
+        try:
+            first_page = self._catalogues_from(response)
+            del response
+            yield first_page
+            for page in range(2, last_page + 1):
+                page_response = await pending.pop(page)
+                fill_window()
+                if page_response is not None:
+                    catalogues = self._catalogues_from(page_response)
+                    del page_response
+                    yield catalogues
+        finally:
+            # Consumer closed/cancelled or a page raised: cancel the
+            # in-flight window and wait for it to unwind so no fetch
+            # outlives the search.
+            for task in pending.values():
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending.values(), return_exceptions=True)
 
     async def search(self, query: str) -> list[Catalogue]:
         """Search catalogues matching *query* across every result page."""
@@ -1019,6 +1162,8 @@ class AnimeSama(OwnedClientMixin):
         """
         Return the new available episodes on anime-sama using the homepage sorted from oldest to newest.
         """
-        section = await self._get_homepage_section("ajouts animes", 4)
-        release_episodes = list(self._yield_release_episodes_from(section, now=now))
+        section, base_url = await self._get_homepage_section("ajouts animes", 4)
+        release_episodes = list(
+            self._yield_release_episodes_from(section, now=now, base_url=base_url)
+        )
         return release_episodes[::-1]

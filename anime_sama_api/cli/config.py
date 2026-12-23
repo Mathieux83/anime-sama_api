@@ -235,9 +235,28 @@ def _backup_config_file(path: Path) -> Path:
 
 def _write_user_config(path: Path, values: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(_render_user_config(values).encode("utf-8"))
-    os.replace(tmp, path)
+    data = _render_user_config(values).encode("utf-8")
+    while True:
+        # Unique name + exclusive creation, refusing a planted
+        # symlink like _backup_config_file: a fixed ".tmp" name
+        # could be a symlink redirecting the write elsewhere.
+        tmp = path.with_name(f"{path.name}.{os.urandom(8).hex()}.tmp")
+        if tmp.is_symlink():
+            continue
+        try:
+            with tmp.open("xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            continue
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        break
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _validate_user_values(values: dict[str, Any]) -> None:
@@ -315,7 +334,9 @@ def _load_user_config() -> dict[str, Any]:
 
     try:
         parsed = tomllib.loads(system_file.read_bytes().decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
+        # RecursionError: tomllib recurses on deeply nested arrays;
+        # that is an unreadable file, not a crash through the CLI.
         backup = _backup_config_file(system_file)
         values = _default_user_values()
         _write_user_config(system_file, values)
