@@ -35,8 +35,6 @@ from .utils import canonical_host, parse_http_url, remove_some_js_comments
 
 logger = logging.getLogger(__name__)
 
-# Same bound as the AnimeSama.search page fetches: parallel enough to
-# hide latency, low enough to avoid inviting HTTP 429s.
 _LANGUAGE_PAGE_CONCURRENCY = 5
 
 _Rows = dict[LangId, list[DeferredPlayers]]
@@ -95,11 +93,6 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 def _canonical_origin(parts: SplitResult | None) -> tuple[str, str, int] | None:
-    # The one origin spelling identity, votes and adoption compare:
-    # scheme, canonical_host (case, a trailing DNS root dot and IDNA
-    # spelling folded, invalid hosts rejected) and the effective
-    # port, so an explicit default port is the same origin as none
-    # and a non-default port stays part of the origin.
     if parts is None or parts.scheme not in _DEFAULT_PORTS:
         return None
     host = canonical_host(parts.hostname)
@@ -118,21 +111,6 @@ def _origin_netloc(origin: tuple[str, str, int]) -> str:
 
 
 def validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
-    # Validate a catalogue/season page URL on top of the shared
-    # parse_http_url rules (absolute http(s), host, no userinfo, no
-    # whitespace/control/backslash, no dot segments, bracketed IPv6
-    # only, valid port). Construction used to index/split the raw
-    # string, so "" or a short relative path crashed with a bare
-    # IndexError and a host-only URL silently used the host as the
-    # page name. A page URL additionally needs a non-empty path,
-    # without query or fragment (page identity must not carry
-    # tracking parameters); anything else raises a clear ValueError
-    # before any client is created. The origin is canonicalised
-    # (see _canonical_origin) so equivalent spellings -- host case,
-    # a trailing root dot, an explicit default port -- are one URL
-    # for identity, votes and adoption alike; the path is kept as
-    # written. Returns (url with trailing slash, site_url,
-    # segments).
     error = ValueError(
         f"Invalid {owner} URL {safe_url(url)!r}: expected an "
         "absolute http(s) URL with a host and a non-empty page "
@@ -186,7 +164,7 @@ def adopted_page_url(
     candidate, site_url, _segments = moved[0]
     base_parts = parse_http_url(base)
     target_parts = parse_http_url(candidate)
-    if base_parts is None or target_parts is None:  # both validated above
+    if base_parts is None or target_parts is None:
         return None
     same_path = [s for s in base_parts.path.split("/") if s] == [
         s for s in target_parts.path.split("/") if s
@@ -238,10 +216,6 @@ class Season(OwnedClientMixin):
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.url, self.site_url, segments = validated_page_url(url, "Season")
-        # Immutable identity for __eq__/__hash__: ``url`` may later
-        # move on adoption, and a hash that moves with it would
-        # corrupt any set/dict holding this season (revue 5 point
-        # 5, mirroring Catalogue tour 5 vague 2 point 7).
         self._identity_url = self.url
         self.name = name or segments[-1]
         self.series_name = series_name or (segments[-2] if len(segments) > 1 else "")
@@ -252,9 +226,6 @@ class Season(OwnedClientMixin):
 
     def _page_url(self, lang_id: LangId, base_url: str | None = None) -> str:
         base = (base_url or self.url).rstrip("/")
-        # A season URL may itself name a language page
-        # (.../saison1/vf/): language pages hang off its parent,
-        # never off the language segment (.../saison1/vf/vostfr/).
         parent, _, last_segment = base.rpartition("/")
         if parent and last_segment in get_args(LangId):
             base = parent
@@ -385,7 +356,7 @@ class Season(OwnedClientMixin):
             return
         flag = _vostfr_flag(remove_some_js_comments(mapping["vostfr"].html))
         if flag in flagid2lang:
-            targets = lang2ids[flagid2lang[flag]]  # type: ignore[index]
+            targets = lang2ids[flagid2lang[flag]]
             if not any(target in mapping for target in targets):
                 target = targets[0]
                 pages.append(replace(mapping["vostfr"], lang_id=target))
@@ -431,15 +402,8 @@ class Season(OwnedClientMixin):
             return self._pages_cache
 
     async def _fetch_all_pages(self) -> _LoadedPages:
-        # Rows stay local to this fetch; concurrent callers wait on the
-        # lock and share the cached result instead of a shared dict.
         pages: list[SeasonLangPage] = []
         rows: _Rows = {}
-        # Frozen batch base: every language URL is built from the
-        # season URL as it stands now, whatever redirects the batch
-        # itself follows. Adoption is decided after the batch. A
-        # season URL naming a language page (.../saison1/vf/) hangs
-        # its language pages off the parent (.../saison1/).
         lang_ids = get_args(LangId)
         url_segment = self.url.rstrip("/").rsplit("/", 1)[-1]
         first_id = cast(LangId, url_segment) if url_segment in lang_ids else "vostfr"
@@ -452,8 +416,6 @@ class Season(OwnedClientMixin):
         async def fetch_bounded(lang_id: LangId) -> Response | None:
             nonlocal failed
             async with semaphore:
-                # A fatal failure frees its slot before gather
-                # propagates it; never start a new fetch after one.
                 if failed:
                     return None
                 try:
@@ -465,36 +427,16 @@ class Season(OwnedClientMixin):
         async def fetch_many(
             wanted: list[LangId],
         ) -> list[Response | None]:
-            # Fetch with bounded concurrency, like search: at most
-            # _LANGUAGE_PAGE_CONCURRENCY in flight. gather keeps the
-            # wanted order in its results whatever the completion
-            # order. 404s come back as None (tolerated); a persistent
-            # 429 (or any other fetch failure) is fatal: sibling
-            # fetches are cancelled and drained instead of running
-            # detached, then the failure propagates.
             tasks = [asyncio.create_task(fetch_bounded(lang_id)) for lang_id in wanted]
             try:
                 return await asyncio.gather(*tasks)
             except BaseException:
-                # Cancellation included: gather already cancelled the
-                # children when the caller cancelled us, so only
-                # cancel the ones not already cancelling -- a second
-                # cancel would interrupt their cleanup -- then drain
-                # them all before propagating.
                 for task in tasks:
                     if not task.done() and task.cancelling() == 0:
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
 
-        # Fetch one page first and read its languesDispo declaration:
-        # only the declared languages are fetched after it, instead of
-        # probing all nine ids and tolerating the 404s. A first page
-        # answering 404/410, carrying no usable bdd data, or declaring
-        # nothing readable falls back to probing every other id, as
-        # before; the first page itself is never fetched twice. A
-        # fatal failure on the first page propagates before any other
-        # fetch starts.
         first_response = await self._fetch_language_page(first_id, base_url)
         first_data: PageData | None = None
         first_error: LinkError | None = None
@@ -516,10 +458,6 @@ class Season(OwnedClientMixin):
             zip(wanted, await fetch_many(wanted))
         )
         responses[first_id] = first_response
-        # Parse first, adopt afterwards: only a usable page votes
-        # for moving the season URL, in LangId order, so a batch
-        # whose pages are all unusable (or whose redirected pages
-        # are) can never commit the adoption before failing.
         candidates: list[str] = []
         for lang_id in lang_ids:
             response = responses.get(lang_id)
@@ -537,11 +475,6 @@ class Season(OwnedClientMixin):
                 except LinkError as exc:
                     logger.warning("Language page skipped (%s): %s", page_url, exc)
                     continue
-            # The sync bridge resolves through an isolated resolver
-            # with a fresh client: when this season owns its client
-            # (an internal one), the factory rebuilds the same kind;
-            # with an injected client, the resolver falls back to the
-            # internal default instead of cloning the injection.
             client_factory = make_internal_client if self._owns_client else None
             resolver = LinkResolver(
                 self.client,
@@ -574,8 +507,6 @@ class Season(OwnedClientMixin):
         """Literal-eval one call's arguments; None skips the call."""
         if not args_string:
             return ()
-        # Parenthesised so a call split over several lines still
-        # parses as one tuple.
         args = literal_eval(node_or_string="(" + args_string + ",)")
         return args if type(args) is tuple else None
 
@@ -667,10 +598,6 @@ class Season(OwnedClientMixin):
                         raise self._unsupported_episode_format(
                             self._call_label(function, f"{start}, {end}"), page_url
                         )
-                    # Cap the generated names at the episodes still
-                    # missing: names beyond the player rows are
-                    # dropped when merging anyway, so an oversized
-                    # range must not allocate an unbounded list.
                     remaining = max(0, number_of_episodes - names_so_far)
                     stop = min(end + 1, start + remaining)
                     return (
@@ -773,8 +700,6 @@ class Season(OwnedClientMixin):
                 current.append(char)
             elif char == "}":
                 if braces == 0:
-                    # Closing brace of the resetListe block; a '}'
-                    # inside quotes or a comment never reaches here.
                     flush()
                     return calls
                 braces -= 1
@@ -790,10 +715,6 @@ class Season(OwnedClientMixin):
         self, page: SeasonLangPage, number_of_episodes: int, number_of_episodes_max: int
     ) -> list[str]:
         html = remove_some_js_comments(page.html)
-        # Locate resetListe on the masked view (a fake in a //
-        # comment or a string is blanked there, so it cannot win
-        # as the last match); split the calls from the
-        # comment-free view at the same offset.
         clean, masked = page_js_views(html)
         starts = [
             match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", masked)
@@ -805,13 +726,6 @@ class Season(OwnedClientMixin):
             )
         functions_list = self._split_episode_calls(clean[starts[-1] :])
         episodes_name: list[str] = []
-        # Names stop at player rows + 1 (audit tour 4 point 13):
-        # range calls are already capped at the rows still missing,
-        # but each newSP/newSPF call appended one name, so a trapped
-        # page could build tens of thousands. The extra name keeps
-        # the name/player mismatch detectable in episodes(); excess
-        # newSP/newSPF calls are counted, not constructed or
-        # validated, and the counted total is warned below.
         cap = number_of_episodes + 1
         excess = 0
         for function in functions_list:
@@ -854,11 +768,6 @@ class Season(OwnedClientMixin):
         This function is intended to be used with reduce.
         """
         page, names, players_list = new
-        # Index the remaining positions per name (FIFO) so each lookup
-        # is O(1): rescanning and re-slicing ``current`` for every new
-        # name was quadratic at the 10 000-name cap. Positions already
-        # emitted (< curr_done) are dropped lazily on lookup, which
-        # preserves order and duplicate consumption exactly.
         remaining: dict[str, deque[int]] = {}
         for pos, (name_current, _languages) in enumerate(current):
             remaining.setdefault(name_current, deque()).append(pos)
@@ -906,11 +815,6 @@ class Season(OwnedClientMixin):
         number_of_episodes_max = max(
             len(episodes_page) for episodes_page in players_list
         )
-        # A language whose episode names are unreadable (missing,
-        # malformed or empty resetListe block while player rows
-        # exist) is isolated like a page without bdd data: skipped
-        # with a warning while another language can contribute
-        # episodes; its error only propagates when none can.
         usable: list[tuple[SeasonLangPage, list[str], list[DeferredPlayers]]] = []
         failures: list[tuple[SeasonLangPage, EpisodeDataUnavailableError]] = []
         for page, episodes_page in zip(pages, players_list):
@@ -922,10 +826,6 @@ class Season(OwnedClientMixin):
                 failures.append((page, exc))
             else:
                 if not names and episodes_page:
-                    # resetListe present but contributing no call:
-                    # the names are as unreadable as a missing
-                    # block, so isolate the language instead of
-                    # letting zip drop its player rows in silence.
                     failures.append(
                         (
                             page,
@@ -944,8 +844,6 @@ class Season(OwnedClientMixin):
             for page, failure in failures:
                 page_url = self._page_url(page.lang_id)
                 logger.warning("Language page skipped (%s): %s", page_url, failure)
-            # The dropped language must not pad the kept names either:
-            # re-parse them against the survivors' widest player list.
             survivors_max = max(len(players) for _, _, players in usable)
             if survivors_max != number_of_episodes_max:
                 usable = [
@@ -958,11 +856,6 @@ class Season(OwnedClientMixin):
                 ]
         for page, names, players in usable:
             if len(names) != len(players):
-                # zip in _extend_episodes pairs only the shorter
-                # list: say so with both counts instead of dropping
-                # the excess names/rows silently. No names are
-                # invented for extra rows and no player-less
-                # episodes are created for extra names.
                 logger.warning(
                     "Episode name/player count mismatch (%s): %d "
                     "episode names for %d player rows; pairing the "
@@ -992,6 +885,4 @@ class Season(OwnedClientMixin):
         return self._identity_url == value._identity_url
 
     def __hash__(self) -> int:
-        # __eq__ compares construction URLs only, so the hash must
-        # too -- and that URL never moves, unlike ``url``.
         return hash(self._identity_url)

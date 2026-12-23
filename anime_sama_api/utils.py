@@ -126,7 +126,6 @@ def is_literal(
     return False
 
 
-# Compatibility alias: the pre-rename name keeps working.
 is_Literal = is_literal
 
 _MAX_PERCENT_DECODE_ROUNDS = 5
@@ -195,7 +194,6 @@ def canonical_host(hostname: str | None) -> str | None:
             return str(ipaddress.IPv6Address(host))
         except ValueError:
             return None
-    # One trailing root dot, ASCII or a UTS46 label separator.
     if host[-1] in ".\u3002\uff0e\uff61":
         host = host[:-1]
     if not host or "%" in host:
@@ -272,10 +270,6 @@ def parse_http_url(url: object) -> SplitResult | None:
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    # Unique tmp sibling + exclusive creation, refusing a planted
-    # symlink: writing *path* directly would follow a symlink
-    # planted there onto its target, while os.replace replaces
-    # the symlink itself.
     while True:
         tmp = path.with_name(f"{path.name}.{os.urandom(8).hex()}.tmp")
         if tmp.is_symlink():

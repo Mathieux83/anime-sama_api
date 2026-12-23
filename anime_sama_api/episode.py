@@ -18,20 +18,11 @@ from .utils import bounded_int
 logger = logging.getLogger(__name__)
 
 
-# Exact vidmoly hostnames the site itself rewrites to vidmoly.biz
-# (videos.js replaceVidmoly): vidmoly.net only 301-redirects there
-# (live check 23 Dec 2026, 3 embeds), so normalizing straight to
-# vidmoly.biz saves the redirect hop and matches the site.
 _VIDMOLY_LEGACY_HOSTS = frozenset({"vidmoly.to", "vidmoly.net"})
 
 
 def _rewrite_vidmoly_host(url: str) -> str:
     """Rewrite an exact legacy vidmoly hostname to ``vidmoly.biz`` only."""
-    # Replace only the hostname slice of the authority: userinfo, port,
-    # path, query and fragment stay byte for byte, and a vidmoly.to
-    # anywhere else (or inside a longer hostname) is left untouched.
-    # Case and a trailing DNS root dot still count as the exact host:
-    # ``host_key`` normalizes both, like the ban/prefer comparison.
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -89,7 +80,6 @@ class Players(list[str]):
             return
         self[0], self[1] = (self[1], self[0])
 
-    # Compatibility alias: the pre-rename public name keeps working.
     swapPlayers = swap_players
 
     def sort_and_filter(
@@ -151,12 +141,6 @@ def _sort_and_filter(
     return sorted([player for player in valid if not ban_filter(player)], key=key)
 
 
-# Internal per-reference metadata from the page's ``epsMeta`` /
-# ``lecteursInfos`` declarations: (declared host, deleted state or
-# None, player name or None, dead host). It only ever filters and
-# ranks candidates before resolution; the resolved URL still passes
-# validate_url and the ban check, so a lying declaration cannot
-# smuggle a URL past either.
 _RefMeta = tuple[str, int | None, str | None, bool]
 _HostInfos = dict[str, tuple[str | None, bool]]
 
@@ -309,8 +293,6 @@ class Languages(dict[LangId, Players]):
         for lang_id, players in self.items():
             lang = id2lang.get(lang_id)
             if lang is None:
-                # Reachable only by bypassing __setitem__ (e.g.
-                # dict.update): a clear error, not a bare KeyError.
                 raise ValueError(
                     f"Unknown language id {lang_id!r}: "
                     f"expected one of {sorted(id2lang)}."
@@ -344,9 +326,6 @@ class Languages(dict[LangId, Players]):
                 yield from streamed
                 continue
             if prefer_players:
-                # sort_and_filter([], ...) resolves deferred players
-                # and drops banned/invalid URLs in LangId order; the
-                # regrouped list is then ranked as one language.
                 collected = [
                     url
                     for players in groups
@@ -562,11 +541,6 @@ class DeferredPlayers(Players):
         meta: dict[str, tuple[str, int | None]] | None = None,
         host_infos: _HostInfos | None = None,
     ) -> None:
-        # Bypass Players.__init__: deferred references are not player URLs,
-        # so the swap must not apply to them; the vidmoly rewriting
-        # applies to the resolved URLs at the resolution boundary.
-        # ``meta`` is the page's internal epsMeta declaration for
-        # these references (None when the page declared none).
         list.__init__(self, references)
         self._resolver = resolver
         self._meta = dict(meta) if meta is not None else None
@@ -619,8 +593,6 @@ class DeferredPlayers(Players):
 
 
 def _copy_players(players: Players) -> Players:
-    # Order-preserving copy: Players(...) would re-swap the first two
-    # URLs and DeferredPlayers must keep its resolver (shared cache).
     if isinstance(players, DeferredPlayers):
         return DeferredPlayers(
             list(players), players.resolver, players._meta, players._host_infos
@@ -719,7 +691,6 @@ def _resolve_references_sync(
     with ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="deferred-players-resolver"
     ) as pool:
-        # Future.result() re-raises whatever the worker raised.
         return pool.submit(worker).result()
 
 
@@ -796,8 +767,6 @@ async def iter_resolved_players(
     resolver = resolve or resolve_reference
     bans = list(ban_players)
     prefers = list(prefer_players)
-    # Declared-deleted and declared-banned candidates drop out
-    # before any resolution; undeclared ones resolve as before.
     candidates = [
         candidate
         for candidate in candidates_for(episode, prefer_languages)
@@ -827,11 +796,6 @@ async def iter_resolved_players(
         _ref_meta(players, reference) is not None
         for _language, players, reference in candidates
     ):
-        # Every host is declared (or no ranking is asked for):
-        # order candidates first, then resolve lazily in that
-        # order -- the first URL costs one resolution, and a
-        # failed preferred candidate falls back to the next.
-        # Language order still wins over hostname preference.
         if prefers:
             candidates = sorted(
                 candidates,
@@ -851,10 +815,6 @@ async def iter_resolved_players(
         return
 
     seen: set[str] = set()
-    # groupby only merges *consecutive* equal keys: this relies on
-    # candidates_for yielding every candidate of one language
-    # contiguously (its outer loop is over languages), so each
-    # language forms exactly one group, in preference order.
     for _language, group in itertools.groupby(
         candidates, key=lambda candidate: candidate[0]
     ):

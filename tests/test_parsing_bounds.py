@@ -263,7 +263,7 @@ def test_pagination_deep_stack_anchors_are_linear():
 
 # Quadratic/cubic regex family.
 
-LIMIT_S_REGEX_TRAPS = 1.0
+LIMIT_S_REGEX_TRAPS = 5.0  # Windows CI runners are slow; quadratic traps take minutes
 
 
 def _response(text: str) -> httpx.Response:

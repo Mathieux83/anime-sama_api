@@ -126,12 +126,6 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{index}" for index in range(1, 10)),
 }
 
-# Known containers yt-dlp can write as the download itself. Only an
-# empty exact output with one of these extensions may be dropped
-# before a try, and only a non-empty new/changed file with one of
-# these extensions counts as success (allowlist: sidecars and
-# non-media output such as .html/.bin/.exe never do); a
-# pre-existing untouched file never counts either.
 _MEDIA_EXTENSIONS = frozenset(
     {
         ".3g2",
@@ -175,9 +169,6 @@ _MEDIA_EXTENSIONS = frozenset(
     }
 )
 
-# Files kept next to the video (subtitles, description, metadata,
-# thumbnail, notes): they never prove a download succeeded and
-# are never deleted.
 _SIDECAR_EXTENSIONS = frozenset(
     {
         ".ass",
@@ -248,11 +239,7 @@ def sanitize_path_segment(segment: str) -> str:
     """
     traversal = decoded_traversal(segment)
     if traversal is not None:
-        # Clean the decoded form ("../etc" -> "__etc"); dropping any
-        # remaining "%" keeps a too-deeply-encoded name inert.
         segment = traversal.replace("%", "_")
-    # Unicode category Cc covers the C0 controls, DEL and the C1
-    # controls (U+0080-U+009F).
     cleaned = "".join(
         "_" if char in '/\\<>:"|?*' or unicodedata.category(char) == "Cc" else char
         for char in segment
@@ -265,7 +252,6 @@ def sanitize_path_segment(segment: str) -> str:
     if cleaned.split(".")[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
         cleaned = "_" + cleaned
     if len(cleaned.encode()) > 200:
-        # Cap at 200 UTF-8 bytes, stable hash suffix (255 limit).
         stem, dot, ext = cleaned.rpartition(".")
         keep = dot and stem and len(ext.encode()) <= 10 and " " not in ext
         base, extension = (stem, f".{ext}") if keep else (cleaned, "")
@@ -386,18 +372,7 @@ def download(
             logger.error("Could not download %s: %s", episode.name, exception)
             return False
         if _suffix is not None:
-            # Another episode in the batch resolves to the same path:
-            # append the suffix multi_download reserved for this
-            # episode (its final path is unique within the batch)
-            # so each download gets its own file instead of being
-            # skipped (overwrites are off).
             full_path = Path(f"{full_path} ({_suffix})")
-        # The folder the product must resolve into, captured before
-        # any attempt: a later swap of the output folder (or an
-        # ancestor) for a symlink elsewhere must not redirect the
-        # write or the verdict. ``_episode_full_path`` already
-        # refused a stem resolving outside ``path``; re-check the
-        # folder itself here so the captured folder is inside it.
         try:
             download_root = path.expanduser().resolve()
             expected_parent = full_path.parent.resolve()
@@ -415,16 +390,6 @@ def download(
             return False
 
         def output_files() -> dict[Path, tuple[int, int, int, int]]:
-            # Only the exact <stem>.<one extension> output name: an
-            # infix neighbour (Episode 1.sample.mkv) is a user file,
-            # never deleted and never a success, and partial yt-dlp
-            # files never count. The (size, mtime_ns, ctime_ns, inode)
-            # snapshot lets a session tell what it actually produced
-            # or modified, not merely what shares a prefix. A
-            # symlink at the exact output name never counts and is
-            # never deleted (``is_file``/``stat`` would follow it to
-            # its target, possibly outside), and neither does a
-            # file resolving outside the expected output folder.
             prefix = f"{full_path.name}.".casefold()
             parent = full_path.parent
             candidates = parent.iterdir() if parent.is_dir() else []
@@ -451,13 +416,6 @@ def download(
             return files
 
         def symlinked_output() -> Path | None:
-            # The exact output a planted symlink would redirect, or
-            # the output folder when it no longer resolves to the
-            # expected folder. Checked before every attempt (a
-            # previous player/retry may have planted the link):
-            # ``is_symlink`` without following the target -- a
-            # dangling link still reports True -- so the refusal
-            # leaves link and target untouched.
             if full_path.parent.resolve() != expected_parent:
                 return full_path.parent
             parent = full_path.parent
@@ -485,20 +443,12 @@ def download(
             "outtmpl": str(full_path).replace("%", "%%") + ".%(ext)s",
             "concurrent_fragment_downloads": concurrent_fragment_downloads,
             "progress_hooks": [hook],
-            # yt-dlp accepts a stdlib Logger at runtime; the stub protocol
-            # describes yt-dlp's own logger class instead.
             "logger": cast("_LoggerProtocol", logger),
             "format": video_format,
             "format_sort": format_sort.split(","),
             "continuedl": False,
             "overwrites": False,
         }
-        # Snapshot once for the whole download session, not per
-        # attempt or player: a file written by an attempt that then
-        # fails is skipped by yt-dlp on the next try (overwrites
-        # off, exit 0, untouched) and must still count as this
-        # session's output. Files already present here are
-        # pre-existing neighbours: untouched, they never count.
         try:
             before = output_files()
         except OSError as exception:
@@ -525,10 +475,6 @@ def download(
             task.total = None
             retry_time = 1
             success = False
-            # Overwrites off: yt-dlp skips existing files yet
-            # succeeds, so drop an empty exact known-media output
-            # before each try. Sidecars and infix neighbours are
-            # user files: never deleted.
             try:
                 for candidate, (size, *_snapshot) in output_files().items():
                     if size == 0 and candidate.suffix.casefold() in _MEDIA_EXTENSIONS:
@@ -538,9 +484,6 @@ def download(
                 logger.error("Could not download %s: %s", episode.name, exception)
                 continue
             while True:
-                # Refuse before the attempt, never write through a
-                # symlinked exact output: the path issue is the
-                # same for every player, so stop here.
                 try:
                     blocked = symlinked_output()
                 except OSError as exception:
@@ -558,23 +501,6 @@ def download(
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
-                            # Success needs a real output from
-                            # this session: a non-empty media file
-                            # (allowlist above, so sidecars and
-                            # non-media output never count) at the
-                            # exact output name that is
-                            # new or changed since the session
-                            # snapshot (an earlier attempt may have
-                            # written it before failing). An untouched
-                            # pre-existing file, zero output, an
-                            # empty video, sidecars alone and infix
-                            # neighbours are failures. Re-check the
-                            # product itself: it must not be a
-                            # symlink and must resolve into the
-                            # expected output folder, so a link or
-                            # folder planted during the attempt
-                            # cannot turn an outside file into a
-                            # success.
                             success = any(
                                 snapshot[0] > 0
                                 and not candidate.is_symlink()
@@ -614,8 +540,6 @@ def download(
                             )
                             delay = retry_time * random.uniform(0.8, 1.2)
                             if stopped is not None:
-                                # Interruptible backoff: Ctrl+C must not
-                                # wait out a sleep of up to ~512 s.
                                 if stopped.wait(delay):
                                     return False
                             else:
@@ -686,8 +610,6 @@ def multi_download(
     session = _session or _DownloadSession()
     years = list(eps_years or [])
     years += [None] * max(0, len(episodes) - len(years))
-    # Detect output-path collisions before downloading in parallel.
-    # Case-folded: the target filesystem may be case-insensitive.
     base_paths: list[Path | None] = []
     for episode, year in zip(episodes, years):
         try:
@@ -700,11 +622,6 @@ def multi_download(
         for base_path in base_paths
     ]
     counts = Counter(keys)
-    # Reserve every final path in a set until it is unique: paths
-    # unique in the batch are reserved as-is first, then each
-    # duplicate bumps its suffix (from its batch position) past
-    # any final path already reserved -- its own suffixed name
-    # may be another episode's plain name (A, A, "A (1)").
     reserved = {key for key in keys if key and counts[key] == 1}
     suffixes: list[int | None] = []
     for position, (base_path, key) in enumerate(zip(base_paths, keys), start=1):
@@ -749,10 +666,6 @@ def multi_download(
                 episodes, years, suffixes, base_paths
             )
         ]
-        # Collect every outcome before raising: a rate limit (or any
-        # other failure) must not lose the other episodes' results.
-        # An OSError (preflight ``None`` future or raised by the
-        # download) only isolates its episode as ``False``.
         results: list[bool] = []
         errors: list[Exception | None] = []
         for episode, future in zip(episodes, futures):
@@ -768,7 +681,10 @@ def multi_download(
                 logger.error("Could not download %s: %s", episode.name, exception)
                 results.append(False)
                 errors.append(None)
-            except Exception as exc:  # noqa: BLE001 -- re-raised below
+            except Exception as exc:  # noqa: BLE001
+                # Intentionally broad: isolate any per-episode failure so the rest of
+                # the batch still settles, then re-raise collected errors (incl.
+                # RateLimitedError) once every download finishes.
                 results.append(False)
                 errors.append(exc)
     rate_limited = next(
@@ -837,9 +753,6 @@ class LazyEpisode:
         prefer_players: list[str] | None = None,
         ban_players: list[str] | None = None,
     ) -> Generator[str]:
-        # Signature-compatible with Episode.consume_player (keyword
-        # included); preferred hostnames rank the resolved URLs of
-        # each language (see iter_resolved_players).
         stream = iter_resolved_players(
             self._episode,
             prefer_languages,

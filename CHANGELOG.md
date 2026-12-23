@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.2.2] - 2026-12-23
+
 ### Added
 
 - `ConfigError` is now exported from the package root
@@ -31,6 +33,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Internal refactor, no public behaviour change:
+  `link_resolver.py` (1,454 lines) was split by job —
+  season-page parsing moved to `page_data.py` and JS-HTML view
+  handling to `js_views.py` — leaving `link_resolver.py`
+  (337 lines) with network resolution, its errors and
+  `validate_url`. Private compatibility re-exports were
+  dropped; the public API is unchanged.
 - Player resolution now reads the season page's `epsMeta`
   declaration (link id -> host, plus a deleted-video state):
   banned hosts and deleted videos are dropped before any

@@ -9,7 +9,6 @@ from ..link_resolver import LinkError, validate_url
 from ..site_http import safe_url
 from . import config as config_module
 
-# Players known to accept "--" as end-of-options before the URL.
 _DOUBLE_DASH_PLAYERS = {"mpv", "vlc"}
 
 
@@ -55,8 +54,6 @@ def _player_command(target: str, args: list[str] | None) -> list[str]:
     try:
         validate_url(target)
     except (LinkError, ValueError) as exc:
-        # Refuses file:/javascript: and any option-like "-..." target,
-        # whatever the configured player supports.
         raise PlayerLaunchError(
             f"Refusing to play invalid player URL: {safe_url(target)!r}"
         ) from exc
@@ -130,5 +127,5 @@ async def wait_for_player(
             except asyncio.CancelledError:
                 continue
         if not cleanup.cancelled():
-            cleanup.exception()  # retrieved; cancellation wins
+            cleanup.exception()
         raise
