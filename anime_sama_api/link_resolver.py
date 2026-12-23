@@ -75,16 +75,22 @@ def parse_page(html: str) -> PageData:
         r"\b(?:var|let|const)\s+epsJeton\s*=\s*([\"'])(.*?)\1", source, re.DOTALL
     )
     players: dict[int, list[str]] = {}
-    for match in re.finditer(
-        r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*(\[[^;]*?\])\s*;", source, re.DOTALL
-    ):
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*", source):
         digits = match[1].lstrip("0")
         if len(digits) > 9:
             raise LinkError("Invalid episode array")
+        # raw_decode reads the JSON array itself, so ';' or ']' inside
+        # a quoted URL no longer ends it early (the old [^;]*? regex
+        # rejected such arrays). Only a statement terminator may
+        # follow: ';', a newline (ASI), '}' or the end of the script.
         try:
-            values = json.loads(match[2])
+            values, end = decoder.raw_decode(source, match.end())
         except ValueError as exc:
             raise LinkError("Unsupported episode array syntax (expected JSON)") from exc
+        rest = source[end:].lstrip(" \t\r")
+        if rest and not rest.startswith((";", "\n", "}")):
+            raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
         players[int(digits or "0")] = values
