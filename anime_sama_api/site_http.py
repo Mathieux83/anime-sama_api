@@ -218,9 +218,14 @@ def safe_url(url: object) -> str:
 
 
 _URL_IN_TEXT_RE = re.compile(
-    r"https?:[^\s'\"<>]+|//[^\s'\"<>]+|(?<![\w.-])www\.[^\s'\"<>]+",
+    r"https?:[^\s'\"<>]+|//[^\s'\"<>]+|(?<!\w)www\.[^\s'\"<>]+",
     re.IGNORECASE,
 )
+# What may precede a bare ``www.`` host inside its token and still be
+# part of the URL: userinfo, hostname labels before the ``www`` label
+# (``a.www.``, ``user@a.www.``) and a dash before the host
+# (``user@-www.``). Anything else stays outside the redacted URL.
+_WWW_PREFIX_RE = re.compile(r"(?:[^\s'\"<>@/]+@)?(?:[\w-]+\.)*-?")
 
 
 def redact_urls(text: str) -> str:
@@ -233,12 +238,15 @@ def redact_urls(text: str) -> str:
     goes through ``safe_url``; looser forms -- a scheme without
     ``//`` (``https:host/...``, ``https:/host/...``), extra slashes
     and a bare ``www.`` host -- are stripped textually so their
-    written shape survives. Trailing sentence punctuation and
-    enclosing brackets are kept outside the redacted URL.
+    written shape survives. ``www`` as a later hostname label
+    (``a.www.host/...``) or after a dash (``-www.host/...``) is the
+    same bare host, userinfo included; ``www`` glued to a word
+    character (``xwww.host``) is an ordinary word and stays
+    untouched. Trailing sentence punctuation and enclosing
+    brackets are kept outside the redacted URL.
     """
 
-    def replace(match: re.Match[str]) -> str:
-        url = match.group()
+    def replace(url: str) -> str:
         end = len(url)
         while end > 0 and url[end - 1] in ").,;:!?]}`|":
             if end <= 6 and url[:end].lower() in {"http:", "https:"}:
@@ -253,18 +261,39 @@ def redact_urls(text: str) -> str:
         slashes = len(rest) - len(rest.lstrip("/"))
         if slashes == 2:
             return safe_url(trimmed) + trailing
-        authority_path = rest[slashes:]
-        cut = len(authority_path)
-        for mark in "?#":
-            index = authority_path.find(mark)
-            if index != -1:
-                cut = min(cut, index)
-        authority, slash, path = authority_path[:cut].partition("/")
+        authority_path = re.split(r"[?#]", rest[slashes:], maxsplit=1)[0]
+        authority, slash, path = authority_path.partition("/")
         if "@" in authority:
             authority = authority.rsplit("@", 1)[1]
         return f"{prefix}{'/' * slashes}{authority}{slash}{path}{trailing}"
 
-    return _URL_IN_TEXT_RE.sub(replace, text)
+    parts: list[str] = []
+    pos = 0
+    for match in _URL_IN_TEXT_RE.finditer(text):
+        start = match.start()
+        if match.group()[:4].lower() == "www.":
+            # Expand over a userinfo/labels prefix inside the token so
+            # it is stripped or kept as part of the host, not left
+            # behind: ``user@a.www.host``, ``a.www.host@evil``.
+            token_start = start
+            while (
+                token_start > pos
+                and not text[token_start - 1].isspace()
+                and text[token_start - 1] not in "'\"<>()[]{}`|"
+            ):
+                token_start -= 1
+            prefix = text[token_start:start]
+            if (
+                prefix
+                and ("@" in prefix or prefix.endswith("."))
+                and _WWW_PREFIX_RE.fullmatch(prefix)
+            ):
+                start = token_start
+        parts.append(text[pos:start])
+        parts.append(replace(text[start : match.end()]))
+        pos = match.end()
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def error_for_response(response: httpx.Response) -> SiteRequestError:

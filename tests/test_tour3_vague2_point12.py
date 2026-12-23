@@ -45,16 +45,32 @@ def test_prefer_and_ban_hostnames_are_normalised():
 
 
 @pytest.mark.parametrize(
-    ("site_url", "card_url"),
+    ("site_url", "card_url", "canonical_url"),
     [
-        ("https://example.test/", "https://example.test:443/catalogue/x/"),
-        ("http://example.test/", "http://example.test:80/catalogue/x/"),
-        ("https://example.test:443/", "https://example.test/catalogue/x/"),
+        (
+            "https://example.test/",
+            "https://example.test:443/catalogue/x/",
+            "https://example.test/catalogue/x/",
+        ),
+        (
+            "http://example.test/",
+            "http://example.test:80/catalogue/x/",
+            "http://example.test/catalogue/x/",
+        ),
+        (
+            "https://example.test:443/",
+            "https://example.test/catalogue/x/",
+            "https://example.test/catalogue/x/",
+        ),
     ],
 )
-def test_search_card_with_default_port_is_same_origin(site_url, card_url):
+def test_search_card_with_default_port_is_same_origin(
+    site_url, card_url, canonical_url
+):
     found = catalogues(site_url, card(name="X", data_url=card_url))
-    assert [item.url for item in found] == [card_url]
+    # Kept as same-origin; the catalogue URL is canonicalised
+    # (revue 5 point 5), the explicit default port dropped.
+    assert [item.url for item in found] == [canonical_url]
 
 
 def test_new_episode_with_default_port_is_same_origin():

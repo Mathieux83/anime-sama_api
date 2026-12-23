@@ -15,13 +15,14 @@ count as success. A normal download is unchanged.
 """
 
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, Self
 
 import pytest
 
 import anime_sama_api.cli.downloader as downloader_module
 from anime_sama_api.cli.downloader import download
 from anime_sama_api.episode import Episode, Languages, Players
+from tests.helpers import make_fake_youtube_dl
 
 PLAYER_URL = "https://player.example/video-1"
 PAYLOAD = b"fake-video-bytes"
@@ -35,37 +36,6 @@ def make_episode() -> Episode:
         _name="Episode 1",
         index=1,
     )
-
-
-def make_wb_youtube_dl() -> type[Any]:
-    """Fake yt-dlp opening the exact ``.mp4`` output ``wb``.
-
-    Like the real downloader writing through whatever already sits at
-    the output name: a planted symlink is followed to its target.
-    """
-
-    class WbYoutubeDL:
-        instances: ClassVar[list[Any]] = []
-
-        def __init__(self, params: dict[str, Any]) -> None:
-            self.params = params
-            WbYoutubeDL.instances.append(self)
-
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, *exc_info: object) -> bool:
-            return False
-
-        def download(self, urls: list[str]) -> int:
-            stem = self.params["outtmpl"].removesuffix(".%(ext)s")
-            target = Path(stem.replace("%%", "%") + ".mp4")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("wb") as handle:
-                handle.write(PAYLOAD)
-            return 0
-
-    return WbYoutubeDL
 
 
 def plant_symlink(link: Path, target: Path, *, is_dir: bool = False) -> None:
@@ -89,7 +59,7 @@ def test_dangling_symlink_output_is_refused_before_attempt(monkeypatch, layout):
     victim = outside / "victim.mp4"
     link = downloads / "Episode 1.mp4"
     plant_symlink(link, victim)
-    fake = make_wb_youtube_dl()
+    fake = make_fake_youtube_dl(payload=PAYLOAD)
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
 
     assert download(make_episode(), downloads) is False
@@ -106,7 +76,7 @@ def test_symlink_to_existing_outside_file_is_not_truncated(monkeypatch, layout):
     victim.write_bytes(b"original-outside-bytes")
     link = downloads / "Episode 1.mp4"
     plant_symlink(link, victim)
-    fake = make_wb_youtube_dl()
+    fake = make_fake_youtube_dl(payload=PAYLOAD)
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
 
     assert download(make_episode(), downloads) is False
@@ -133,7 +103,7 @@ def test_symlinked_exact_output_names_are_refused(monkeypatch, layout, name):
     downloads, outside = layout
     victim = outside / "victim"
     plant_symlink(downloads / name, victim)
-    fake = make_wb_youtube_dl()
+    fake = make_fake_youtube_dl(payload=PAYLOAD)
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
 
     assert download(make_episode(), downloads) is False
@@ -156,7 +126,7 @@ def test_symlink_logic_without_symlink_privilege(monkeypatch, layout):
         "is_symlink",
         lambda self: self.name == planted.name or real_is_symlink(self),
     )
-    fake = make_wb_youtube_dl()
+    fake = make_fake_youtube_dl(payload=PAYLOAD)
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
 
     assert download(make_episode(), downloads) is False
@@ -226,7 +196,7 @@ def test_normal_download_is_preserved(monkeypatch, layout):
     # it neither blocks nor is touched by the download.
     neighbour = downloads / "Episode 1.sample.mkv"
     plant_symlink(neighbour, downloads / "nowhere.mkv")
-    fake = make_wb_youtube_dl()
+    fake = make_fake_youtube_dl(payload=PAYLOAD)
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
 
     assert download(make_episode(), downloads) is True

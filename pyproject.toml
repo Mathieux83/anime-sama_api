@@ -33,6 +33,7 @@ classifiers = [
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28.1",
+    "idna>=3.10",
     "platformdirs>=4.13.5",
     "tzdata>=2024.1; sys_platform == \"win32\"",
 ]

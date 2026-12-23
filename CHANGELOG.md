@@ -130,6 +130,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A fake `var eps1 = [...]` after a line-start `-->` no longer
+  overwrites the real episode array (revue 5 point 3): `-->` is a
+  JavaScript single-line comment (Annex B HTML-like comment) when
+  only whitespace or comments precede it on the line, the exact
+  counterpart of the `<!--` opener; the bdd tokenizer now blanks
+  it to end of line in both views. A `-->` inside a string,
+  template literal or regex, in an episode URL, or
+  mid-expression (`a --> b`, decrement then greater-than) is
+  preserved.
+- Fake `panneauAnime`/`resetListe` calls in inert or foreign
+  content no longer count as JavaScript (revue 5 point 4):
+  scripts inside `<template>` (nested templates included) or
+  `<noscript>` were read as executable, a self-closing
+  `<svg><script/></svg>` or `<math><script/></math>` swallowed
+  the real script after it, and double-escaped script data
+  (`<!--<script>...</script>` followed by the real call on the
+  next line) lost that call. A non-self-closing SVG script
+  still counts; a MathML script does not.
+- `Season` identity no longer moves with adoption, and page
+  origins are canonical (revue 5 point 5): `Season.__eq__`/
+  `__hash__` followed the mutable `url`, so a season already in a
+  set/dict changed hash when adoption moved it (pure origin
+  change, or a path change two languages agreed on) -- the
+  corruption `Catalogue` fixed in tour 5 vague 2 point 7.
+  Identity is now the immutable construction URL, mirroring
+  `Catalogue`. Adoption and identity also compared the raw
+  netloc, so host case, a trailing DNS root dot or an explicit
+  default port counted as an origin change, twins spelled
+  `EXAMPLE.test.` / `example.test` were not equal, and language
+  votes for `new.test.` / `new.test` disagreed and adopted
+  nothing. Page URLs now canonicalise their origin once in
+  `validated_page_url` (`canonical_host` plus the effective
+  port): equivalent spellings are one URL, a non-default port
+  and the scheme still distinguish origins, invalid hosts stay
+  rejected, and another series/path is still never adopted
+  outside the existing contracts.
 - Card origins and public URLs now share one canonical host
   (tour 5 vague 3 point 9): a same-origin card spelled with the
   DNS root dot (`example.test.`) was skipped as cross-origin
@@ -138,10 +174,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `_`, percent-encoded, alternative IPv4 forms like `127.1` or
   `0x7f000001`) passed the shared public-URL validation. Hosts
   are canonicalised once (lowercase, one trailing root dot
-  dropped, IDNA labels, canonical dotted-quad IPv4 only,
-  compressed IPv6 without zone IDs) and invalid hosts are
-  rejected for site, page, player and image URLs alike;
+  dropped, UTS46 non-transitional IDNA labels -- ``ß.de`` is
+  ``xn--zca.de``, never ``ss.de`` (revue 5 point 1) --, canonical
+  dotted-quad IPv4 only, compressed IPv6 without zone IDs) and
+  invalid hosts are rejected for site, page, player and image
+  URLs alike;
   legitimate hosts, subdomains and ports are unchanged.
+  (Page-URL identity and adoption still compared the raw netloc
+  at that point; revue 5 point 5, above, closed that.)
 - URL redaction in logs and messages now also covers forms
   without `//` (tour 5 vague 3 point 10):
   `https:host/path?token=...`, `https:/host/...` and
@@ -149,6 +189,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fragment; they are now stripped like the `//` form,
   preserving the written shape, the path, trailing sentence
   punctuation and ordinary text.
+- URL redaction now also covers a `www` host preceded by `.`
+  or `-` (revue 5 point 2): `a.www.host/path?token=...`,
+  `see.www.host/...` and `-www.host/...` kept their userinfo,
+  query and fragment; they are stripped like a bare `www.host`,
+  preserving the written prefix, host, path, trailing punctuation
+  and ordinary text (`xwww.host` stays untouched).
 - A final 5xx response after retries now keeps its HTTP status
   on the raised `SiteRequestError.status_code` (tour 5 vague 3
   point 11) instead of `None`, which stays reserved for
@@ -220,7 +266,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `__eq__`/`__hash__` use the construction URL, so even a legitimate
   migration keeps set/dict membership coherent and a twin built at
   the original URL stays equal.
-
 - `LinkResolver` no longer adopts a redirect target verbatim
   (tour 5 vague 2 point 8): a final page URL carrying userinfo
   (`user:password@host`) or a query/fragment token was stored as
@@ -686,7 +731,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   catalogue instead of matching stale markup.
 - `{release_year_parentheses}` now renders `Naruto (2002)`; URL-derived
   names are percent-decoded (`mon anime`, not `mon%20anime`).
-
 - Error messages never show the query string of a `lien.php` URL,
   so its access token cannot leak into logs or bug reports, and a
   definitive link-resolution failure is no longer retried
@@ -725,7 +769,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A season language page answering HTTP 410 Gone is skipped like
   a 404, so one removed language no longer fails the whole
   season; HTTP 403 remains fatal (vague 2 point 8).
-
 - Episode parsing is quote-aware, keeps the last matching call
   when a page repeats it, and decodes `eps` arrays with
   `raw_decode` instead of a fragile split (vague 2 point 9).

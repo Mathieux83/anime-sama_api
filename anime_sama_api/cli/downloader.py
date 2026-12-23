@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import random
 import re
 import threading
@@ -405,9 +404,7 @@ def download(
         except OSError as exception:
             logger.error("Could not download %s: %s", episode.name, exception)
             return False
-        if expected_parent != download_root and not (
-            expected_parent.is_relative_to(download_root)
-        ):
+        if not expected_parent.is_relative_to(download_root):
             logger.error(
                 "Could not download %s: output folder %s resolves "
                 "outside download_path %s",
@@ -458,10 +455,9 @@ def download(
             # the output folder when it no longer resolves to the
             # expected folder. Checked before every attempt (a
             # previous player/retry may have planted the link):
-            # ``lexists`` because a dangling link reports
-            # ``exists()`` False, ``is_symlink`` without following
-            # the target, so the refusal leaves link and target
-            # untouched.
+            # ``is_symlink`` without following the target -- a
+            # dangling link still reports True -- so the refusal
+            # leaves link and target untouched.
             if full_path.parent.resolve() != expected_parent:
                 return full_path.parent
             parent = full_path.parent
@@ -471,7 +467,6 @@ def download(
             for candidate in parent.iterdir():
                 if (
                     _is_exact_output_name(candidate.name.casefold(), stem)
-                    and os.path.lexists(candidate)
                     and candidate.is_symlink()
                 ):
                     return candidate
