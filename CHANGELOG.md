@@ -131,6 +131,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A truncated or trailing-bytes gzip/deflate response body is no
+  longer accepted as a whole page (tour 5 vague 2 point 2): the
+  bounded decoder never checked the stream end, so a cut body was
+  returned as-is and a second gzip member (or any trailing bytes)
+  was silently dropped -- and re-fed to the ended decompressor,
+  looping forever, when the last piece filled the read bound.
+  Chained gzip members now decode as one body, truncated bodies
+  and trailing bytes raise `SiteRequestError`, and a
+  `Content-Encoding` header naming more than five layers is
+  refused instead of recursing once per layer into a
+  `RecursionError`. The 10 MiB decoded-body cap and its bounded
+  decompression memory are unchanged.
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`

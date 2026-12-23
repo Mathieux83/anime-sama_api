@@ -27,6 +27,10 @@ _RETRY_AFTER_MAX_DELAY = 30.0
 # cap plus one piece, however large it decompresses to.
 _MAX_RESPONSE_BODY_BYTES = 10 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
+# Real servers apply one encoding layer, rarely two. The cap
+# refuses a hostile Content-Encoding header naming thousands of
+# layers before a decompressor is built for each of them.
+_MAX_ENCODING_LAYERS = 5
 
 
 class SiteRequestError(httpx.HTTPError):
@@ -320,17 +324,35 @@ class _BoundedInflater:
     ``aiter_bytes()`` nor its ``chunk_size`` (which only slices after
     decoding) bounds decompression memory. ``zlib``'s ``max_length``
     does: each piece yielded here is at most ``_READ_CHUNK_BYTES``.
+    The stream must also end exactly: a truncated body and trailing
+    bytes after the stream end are refused, while chained gzip
+    members decode as one body.
     """
 
     def __init__(self, encoding: str) -> None:
         self._encoding = encoding
         self._first_attempt = True
-        self._decompressor = zlib.decompressobj(
-            zlib.MAX_WBITS | 16 if encoding == "gzip" else zlib.MAX_WBITS
+        self._ended = False
+        self._decompressor = self._new_decompressor()
+
+    def _new_decompressor(self) -> Any:
+        return zlib.decompressobj(
+            zlib.MAX_WBITS | 16 if self._encoding == "gzip" else zlib.MAX_WBITS
         )
 
     def feed(self, data: bytes) -> Iterator[bytes]:
         while True:
+            if self._ended:
+                if not data:
+                    return
+                if self._encoding != "gzip":
+                    raise httpx.DecodingError(
+                        f"trailing data after {self._encoding} response body"
+                    )
+                # A gzip body may chain members (RFC 1952); the
+                # next member starts where the previous one ended.
+                self._decompressor = self._new_decompressor()
+                self._ended = False
             try:
                 chunk = self._decompressor.decompress(data, _READ_CHUNK_BYTES)
             except zlib.error as exc:
@@ -342,9 +364,20 @@ class _BoundedInflater:
                     continue
                 raise httpx.DecodingError(str(exc)) from exc
             self._first_attempt = False
-            data = self._decompressor.unconsumed_tail
             if chunk:
                 yield chunk
+            if self._decompressor.eof:
+                # unused_data is what followed the stream end: the
+                # next gzip member, or trailing bytes the loop above
+                # refuses for deflate. It must not be re-fed to the
+                # ended decompressor (unconsumed_tail aliases it
+                # when the last piece filled the output bound).
+                self._ended = True
+                data = self._decompressor.unused_data
+                if not data:
+                    return
+                continue
+            data = self._decompressor.unconsumed_tail
             if not data and len(chunk) < _READ_CHUNK_BYTES:
                 return
 
@@ -357,26 +390,38 @@ class _BoundedInflater:
             if chunk:
                 yield chunk
             if len(chunk) < _READ_CHUNK_BYTES:
-                return
+                break
+        if not (self._ended or self._decompressor.eof):
+            raise httpx.DecodingError(f"truncated {self._encoding} response body")
+        if self._decompressor.unused_data:
+            raise httpx.DecodingError(
+                f"trailing data after {self._encoding} response body"
+            )
+
+
+def _feed_pieces(
+    inflater: _BoundedInflater, pieces: Iterator[bytes]
+) -> Iterator[bytes]:
+    for piece in pieces:
+        yield from inflater.feed(piece)
 
 
 def _through_inflaters(
     inflaters: list[_BoundedInflater], data: bytes
 ) -> Iterator[bytes]:
-    if not inflaters:
-        if data:
-            yield data
-        return
-    for piece in inflaters[0].feed(data):
-        yield from _through_inflaters(inflaters[1:], piece)
+    # Iterative chaining, pieces pulled lazily through each layer:
+    # no recursion per layer, and the caller's cap still stops the
+    # stream before a bomb is expanded whole.
+    pieces: Iterator[bytes] = iter((data,)) if data else iter(())
+    for inflater in inflaters:
+        pieces = _feed_pieces(inflater, pieces)
+    yield from pieces
 
 
 def _flush_inflaters(inflaters: list[_BoundedInflater]) -> Iterator[bytes]:
-    if not inflaters:
-        return
-    for piece in inflaters[0].flush():
-        yield from _through_inflaters(inflaters[1:], piece)
-    yield from _flush_inflaters(inflaters[1:])
+    for index, inflater in enumerate(inflaters):
+        for piece in inflater.flush():
+            yield from _through_inflaters(inflaters[index + 1 :], piece)
 
 
 async def _decoded_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
@@ -400,16 +445,18 @@ async def _decoded_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
         value.strip().lower()
         for value in response.headers.get_list("content-encoding", split_commas=True)
     ]
-    if any(encoding not in {"gzip", "deflate", "identity"} for encoding in encodings):
+    layers = [encoding for encoding in encodings if encoding != "identity"]
+    if len(layers) > _MAX_ENCODING_LAYERS:
+        raise httpx.DecodingError(
+            f"too many Content-Encoding layers ({len(layers)}); "
+            f"refusing to decode more than {_MAX_ENCODING_LAYERS}"
+        )
+    if any(encoding not in {"gzip", "deflate"} for encoding in layers):
         async for chunk in response.aiter_bytes(chunk_size=_READ_CHUNK_BYTES):
             yield chunk
         return
     # Decode in reverse order of application, like httpx's MultiDecoder.
-    inflaters = [
-        _BoundedInflater(encoding)
-        for encoding in reversed(encodings)
-        if encoding != "identity"
-    ]
+    inflaters = [_BoundedInflater(encoding) for encoding in reversed(layers)]
     async for raw in response.aiter_raw(chunk_size=_READ_CHUNK_BYTES):
         for chunk in _through_inflaters(inflaters, raw):
             yield chunk
