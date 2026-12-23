@@ -9,7 +9,7 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, get_args
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from httpx import AsyncClient, Response
@@ -512,6 +512,22 @@ class EpisodeRelease:
         )
 
 
+def _resolved_image_url(site_url: str, raw_image_url: str) -> str | None:
+    """Resolve a card image against *site_url*, or None when invalid.
+
+    Images are served cross-origin by the real site
+    (raw.githubusercontent.com): public http(s) is required,
+    same-origin is not. A missing image stays "".
+    """
+    if not raw_image_url:
+        return ""
+    try:
+        image_url = urljoin(site_url, raw_image_url)
+    except ValueError:
+        return None
+    return image_url if parse_http_url(image_url) is not None else None
+
+
 class AnimeSama(OwnedClientMixin):
     """Client for one Anime-Sama site origin (see ``find_site_url``).
 
@@ -577,6 +593,14 @@ class AnimeSama(OwnedClientMixin):
                 logger.warning("search: skipping cross-origin card %r", _safe_url(url))
                 continue
 
+            image_url = _resolved_image_url(self.site_url, card["image_url"])
+            if image_url is None:
+                logger.warning(
+                    "search: skipping card with invalid image URL %r",
+                    _safe_url(card["image_url"]),
+                )
+                continue
+
             card_types = set(_checked_types(card["types"], url))
             try:
                 catalogue = Catalogue(
@@ -584,7 +608,7 @@ class AnimeSama(OwnedClientMixin):
                     name=card["name"],
                     types=card_types,
                     languages=set(card["languages"]),
-                    image_url=card["image_url"],
+                    image_url=image_url,
                     client=self.client,
                     sleep=self._sleep,
                 )
@@ -627,11 +651,6 @@ class AnimeSama(OwnedClientMixin):
 
             try:
                 page_url = urljoin(self.site_url, page_href)
-                image_url = (
-                    urljoin(self.site_url, card["image_url"])
-                    if card["image_url"]
-                    else ""
-                )
             except ValueError:
                 logger.warning(
                     "new_episodes: skipping invalid homepage card %r",
@@ -652,13 +671,16 @@ class AnimeSama(OwnedClientMixin):
                     _safe_url(page_url),
                 )
                 continue
-            # Images are served cross-origin by the real homepage
-            # (raw.githubusercontent.com): public http(s) is required,
-            # same-origin is not. A missing image stays "".
-            if image_url and parse_http_url(image_url) is None:
+            # Strip query and fragment: tracking parameters would
+            # pollute the episode link and make the RSS guid
+            # (page_url#language#episode) unstable, a fragment
+            # would make it ambiguous.
+            page_url = urlunsplit(page_parts._replace(query="", fragment=""))
+            image_url = _resolved_image_url(self.site_url, card["image_url"])
+            if image_url is None:
                 logger.warning(
                     "new_episodes: skipping card with invalid image URL %r",
-                    _safe_url(image_url),
+                    _safe_url(card["image_url"]),
                 )
                 continue
 
