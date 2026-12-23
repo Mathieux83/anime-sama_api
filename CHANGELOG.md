@@ -170,6 +170,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   instead of each LangId being ranked separately. Without
   `prefer_players`, URLs still stream one player list at a
   time (tour 5 vague 2 point 5).
+- A deferred player resolving to `vidmoly.to` is now normalized
+  to `vidmoly.net` (tour 5 vague 2 point 6), like a direct
+  player: the rewrite only ran in `Players` construction, so a
+  `lien:` reference resolved to the exact `vidmoly.to` hostname
+  bypassed it on the synchronous and asynchronous consumption
+  paths alike (and a `vidmoly.net` ban/prefer never matched it).
+  Normalization now happens at the resolution boundary, exact
+  hostname only (subdomains, longer hostnames and path/query
+  mentions untouched; case and a trailing root dot still count),
+  before deduplication and ban/prefer; naming either
+  `vidmoly.to` or `vidmoly.net` in `ban_players`/`prefer_players`
+  now bans/prefers that player.
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`

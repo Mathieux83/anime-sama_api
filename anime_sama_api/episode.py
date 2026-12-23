@@ -23,11 +23,13 @@ def _rewrite_vidmoly_host(url: str) -> str:
     # Replace only the hostname slice of the authority: userinfo, port,
     # path, query and fragment stay byte for byte, and a vidmoly.to
     # anywhere else (or inside a longer hostname) is left untouched.
+    # Case and a trailing DNS root dot still count as the exact host:
+    # ``host_key`` normalizes both, like the ban/prefer comparison.
     try:
         parts = urlsplit(url)
     except ValueError:
         return url
-    if parts.hostname != "vidmoly.to":
+    if host_key(url) != "vidmoly.to":
         return url
     authority_start = url.index("//") + 2
     authority_end = authority_start + len(parts.netloc)
@@ -37,6 +39,8 @@ def _rewrite_vidmoly_host(url: str) -> str:
     host_end = host_start + len("vidmoly.to")
     if url[host_start:host_end].lower() != "vidmoly.to":
         return url
+    while host_end < authority_end and url[host_end] == ".":
+        host_end += 1
     return url[:host_start] + "vidmoly.net" + url[host_end:]
 
 
@@ -93,10 +97,14 @@ def _configured_host_key(host: str) -> str:
     ``host_key`` parse one, so case, a trailing root dot and IDNA
     spelling compare equal to the URL side. An entry with no
     parseable hostname keeps its stripped/lowercased form and simply
-    never matches.
+    never matches. An exact ``vidmoly.to`` entry maps to
+    ``vidmoly.net``: player URLs are normalized to the latter
+    (direct and resolved alike), so naming either spelling
+    bans/prefers the same player.
     """
     normalized = host.strip()
-    return host_key(f"//{normalized}") or normalized.lower().rstrip(".")
+    key = host_key(f"//{normalized}") or normalized.lower().rstrip(".")
+    return "vidmoly.net" if key == "vidmoly.to" else key
 
 
 def _sort_and_filter(
@@ -109,7 +117,9 @@ def _sort_and_filter(
     apply the exact same ordering to the URLs they end up with.
     Invalid (non-http(s)) URLs are dropped first, so a ``Players``
     list mutated after construction cannot smuggle one into
-    consumption.
+    consumption; an exact ``vidmoly.to`` hostname is normalized to
+    ``vidmoly.net`` here too, so such a list cannot smuggle the
+    unnormalized spelling past ban/prefer either.
     """
 
     prefer = [_configured_host_key(host) for host in prefer_players]
@@ -127,7 +137,9 @@ def _sort_and_filter(
         except ValueError:
             return 0
 
-    valid = [player for player in urls if _is_valid_player_url(player)]
+    valid = [
+        _rewrite_vidmoly_host(player) for player in urls if _is_valid_player_url(player)
+    ]
     return sorted([player for player in valid if not ban_filter(player)], key=key)
 
 
@@ -353,7 +365,8 @@ class Episode:
 class DeferredPlayers(Players):
     def __init__(self, references: Iterable[str], resolver: LinkResolver) -> None:
         # Bypass Players.__init__: deferred references are not player URLs,
-        # so the swap/vidmoly rewriting must not apply to them.
+        # so the swap must not apply to them; the vidmoly rewriting
+        # applies to the resolved URLs at the resolution boundary.
         list.__init__(self, references)
         self._resolver = resolver
 
@@ -412,7 +425,10 @@ async def _iter_resolved_urls(
     ``LinkError``/``HTTPError`` failures are skipped with an English
     warning naming the candidate through *describe*,
     ``RateLimitedError`` propagates, and falsy or duplicate URLs are
-    dropped, preserving resolution order.
+    dropped, preserving resolution order. An exact ``vidmoly.to``
+    hostname is normalized to ``vidmoly.net`` at this resolution
+    boundary (sync bridge and async alike, like direct ``Players``),
+    before deduplication and before any ban/prefer check downstream.
     """
     seen: set[str] = set()
     for candidate in candidates:
@@ -427,7 +443,10 @@ async def _iter_resolved_urls(
                 type(exc).__name__,
             )
             continue
-        if not url or url in seen:
+        if not url:
+            continue
+        url = _rewrite_vidmoly_host(url)
+        if url in seen:
             continue
         seen.add(url)
         yield url
