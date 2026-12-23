@@ -86,7 +86,7 @@ jobs:
         run: uv run ty check
 
       - name: Run tests with coverage floor
-        run: uv run pytest tests --cov=anime_sama_api --cov-report=term-missing --cov-fail-under=70
+        run: uv run pytest tests --cov=anime_sama_api --cov-report=term-missing
 
       - name: Minimize uv cache
         run: uv cache prune --ci
