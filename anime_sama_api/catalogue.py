@@ -10,13 +10,13 @@ from httpx import AsyncClient
 
 from .langs import Lang, flags
 from .link_resolver import _page_js_views
-from .season import Season, _is_same_host_downgrade, _validated_page_url
+from .season import Season, _validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
     _safe_url,
     error_for_response,
-    get_with_retries,
+    get_without_downgrade,
     is_definitive_failure,
     is_redirect_status,
 )
@@ -305,13 +305,17 @@ class Catalogue(OwnedClientMixin):
             return await self._fetch_page()
 
     async def _fetch_page(self) -> str:
-        # Errors raised by get_with_retries are transient (transport
+        # Errors raised by the fetch seam are transient (transport
         # failures and 5xx after retries): never remember them, so a
-        # later call re-issues a GET and can recover.
+        # later call re-issues a GET and can recover. Redirects are
+        # followed hop by hop and an https->http downgrade to a host
+        # already reached over https is refused before any cleartext
+        # request (see get_without_downgrade); that refusal is not
+        # remembered either.
         self._raise_if_client_closed(self.url)
         try:
-            response = await get_with_retries(
-                self.client, self.url, sleep=self._sleep, follow_redirects=True
+            response = await get_without_downgrade(
+                self.client, self.url, sleep=self._sleep
             )
         except RuntimeError:
             # The owner closed the shared client mid-flight: httpx
@@ -331,18 +335,11 @@ class Catalogue(OwnedClientMixin):
         # resolve against the origin that served the page, when it
         # is still a valid catalogue page URL (no query/fragment);
         # otherwise keep the requested URL and use the page as
-        # fetched. An https->http downgrade to the same host is
-        # refused, never adopted, and not remembered as definitive.
+        # fetched.
         try:
             final_url = str(response.url)
         except RuntimeError:
             final_url = self.url
-        if _is_same_host_downgrade(self.url, final_url):
-            raise SiteRequestError(
-                "Refusing https->http downgrade redirect to "
-                f"{_safe_url(final_url)}; the site may have moved, so "
-                "re-resolve its URL with find_site_url."
-            )
         try:
             self.url, self.site_url, _ = _validated_page_url(final_url, "Catalogue")
         except ValueError:

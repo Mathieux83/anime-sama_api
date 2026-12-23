@@ -4,9 +4,11 @@ A 302 from the link API is a redirect error (redacted Location,
 retried by the resolver loop), not a JSON parse failure. Catalogue
 and season pages adopt the final response URL for later relative
 resolution, except an https->http downgrade to the same host, which
-is refused like in find_site_url (tour 3 vague 1 point 4). Search
-and new-episode cards resolve against the final response URL when
-it is usable, falling back to the site URL otherwise.
+is refused like in find_site_url (tour 3 vague 1 point 4) -- before
+any cleartext request since revue 3 point 2, search and homepage
+included. Search and new-episode cards resolve against the final
+response URL when it is usable, falling back to the site URL
+otherwise.
 """
 
 from datetime import datetime
@@ -136,7 +138,11 @@ async def test_catalogue_downgrade_same_host_is_refused_and_not_cached():
             await catalogue.page()
 
     assert catalogue.url == "https://example.test/catalogue/alpha/"
-    assert len(requests) == 4
+    # Revue 3 point 2: the downgrade is refused before the cleartext
+    # request, so each call issues only its https GET.
+    assert [str(request.url) for request in requests] == [
+        "https://example.test/catalogue/alpha/"
+    ] * 2
 
 
 @pytest.mark.asyncio
@@ -240,10 +246,14 @@ async def test_search_redirect_cross_origin_resolves_cards_against_final_url():
 
 
 @pytest.mark.asyncio
-async def test_search_downgrade_same_host_cards_keep_https_site_url():
+async def test_search_downgrade_same_host_is_refused_before_cleartext():
+    # Revue 3 point 2: search no longer serves the downgraded page
+    # with an https card base; it refuses before the http request.
     _delays, fake_sleep = make_sleep_recorder()
+    requests = []
 
     def handler(request):
+        requests.append(request)
         if request.url.scheme == "https":
             return httpx.Response(
                 302,
@@ -253,13 +263,11 @@ async def test_search_downgrade_same_host_cards_keep_https_site_url():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         anime_sama = AnimeSama("https://example.test/", client=client, sleep=fake_sleep)
-        results = await anime_sama.search("alpha")
+        with pytest.raises(SiteRequestError, match="downgrade"):
+            await anime_sama.search("alpha")
 
-    assert [catalogue.url for catalogue in results] == [
-        "https://example.test/catalogue/alpha/"
-    ]
-    assert [catalogue.image_url for catalogue in results] == [
-        "https://example.test/alpha.jpg"
+    assert [str(request.url) for request in requests] == [
+        "https://example.test/catalogue/?search=alpha"
     ]
 
 
