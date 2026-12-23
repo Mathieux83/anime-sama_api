@@ -173,8 +173,11 @@ def _toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    # JSON string escaping is valid TOML basic-string escaping.
-    return json.dumps(value, ensure_ascii=False)
+    # JSON string escaping is valid TOML basic-string escaping,
+    # except DEL (U+007F): JSON leaves it literal, TOML forbids it
+    # unescaped, and a migrated file holding one would read back as
+    # unreadable and get backed up and reset, losing the settings.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007F")
 
 
 def _render_user_config(values: dict[str, Any]) -> str:
