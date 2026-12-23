@@ -3,8 +3,10 @@
 import asyncio
 import json
 import re
+from array import array
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
@@ -108,10 +110,81 @@ _REGEX_KEYWORDS = {
 }
 
 
-def _js_views(
+# Blanking is recorded as merged (start, end) spans in flat
+# array("I") pairs (8 bytes per span), never as two list(source)
+# copies: those held one 1-char str slot per character per view, and
+# _page_js_views nested them inside two more page-sized lists -- a
+# 1 MiB page peaked near 35 MiB, extrapolating to ~335 MiB at the
+# 10 MiB body cap. Spans arrive in increasing offset order (the
+# tokenizer and the page scanner both move forward), so merging with
+# the last span keeps template literals, blanked character by
+# character, a single span. Views are rebuilt in 64 KiB chunks so
+# even adversarial span density (a tiny string every few characters)
+# retains only a bounded number of piece objects at a time.
+
+
+def _add_span(spans: array[int], start: int, end: int) -> None:
+    if end <= start:
+        return
+    if spans and spans[-1] >= start:
+        spans[-1] = max(spans[-1], end)
+    else:
+        spans.extend((start, end))
+
+
+def _blanked(source: str, spans: array[int]) -> str:
+    """*source* with every span blanked to spaces, newlines kept."""
+    if not spans:
+        return source
+    chunks: list[str] = []
+    parts: list[str] = []
+    parts_len = 0
+
+    def push(piece: str) -> None:
+        nonlocal parts_len
+        if not piece:
+            return
+        parts.append(piece)
+        parts_len += len(piece)
+        if parts_len >= 65_536:
+            chunks.append("".join(parts))
+            parts.clear()
+            parts_len = 0
+
+    def push_source(start: int, end: int) -> None:
+        while start < end:
+            step = min(start + 65_536, end)
+            push(source[start:step])
+            start = step
+
+    def push_blank(start: int, end: int) -> None:
+        while start < end:
+            newline = source.find("\n", start, end)
+            stop = end if newline == -1 else newline
+            while start < stop:
+                step = min(start + 65_536, stop)
+                push(" " * (step - start))
+                start = step
+            if newline == -1:
+                break
+            push("\n")
+            start = newline + 1
+
+    pos = 0
+    for index in range(0, len(spans), 2):
+        start, end = spans[index], spans[index + 1]
+        push_source(pos, start)
+        push_blank(start, end)
+        pos = end
+    push_source(pos, len(source))
+    chunks.append("".join(parts))
+    return "".join(chunks)
+
+
+def _js_blank_spans(
     source: str, *, unterminated_comment_raises: bool = True
-) -> tuple[str, str]:
-    """Return (comment-free, masked) views of JS *source*, same length.
+) -> tuple[array[int], array[int]]:
+    """Return (comment-free, masked) blanking spans for JS *source*.
 
     A small tokenizer walks code, strings, template literals, regex
     literals and comments. Comments are blanked in both views
@@ -125,8 +198,8 @@ def _js_views(
     ``unterminated_comment_raises`` is false (whole-page scripts),
     where it blanks the rest of the source instead.
     """
-    clean = list(source)
-    masked = list(source)
+    clean_spans: array[int] = array("I")
+    masked_spans: array[int] = array("I")
     size = len(source)
     i = 0
     regex_allowed = True
@@ -135,11 +208,9 @@ def _js_views(
     stack: list[str | int] = []
 
     def blank(start: int, end: int, *, both: bool = False) -> None:
-        for j in range(start, end):
-            if source[j] != "\n":
-                masked[j] = " "
-                if both:
-                    clean[j] = " "
+        _add_span(masked_spans, start, end)
+        if both:
+            _add_span(clean_spans, start, end)
 
     while i < size:
         char = source[i]
@@ -263,18 +334,85 @@ def _js_views(
             continue
         i += 1
         regex_allowed = char not in ")]"
-    return "".join(clean), "".join(masked)
+    return clean_spans, masked_spans
+
+
+def _js_views(
+    source: str, *, unterminated_comment_raises: bool = True
+) -> tuple[str, str]:
+    clean_spans, masked_spans = _js_blank_spans(
+        source, unterminated_comment_raises=unterminated_comment_raises
+    )
+    clean = _blanked(source, clean_spans)
+    del clean_spans
+    return clean, _blanked(source, masked_spans)
 
 
 # Linear script extraction: one regex
 # ``<script\b[^>]*>(.*?)(?:</script\s*>|\Z)`` rescans ``[^>]*`` to
 # end of file for every unterminated ``<script `` opening -- O(n^2)
 # on a trapped page. The scanner in ``_page_js_views`` finds the
-# same spans with disjoint searches: opening candidate, first ``>``
-# (none left means no later opening can match either), then first
-# closing tag or end of file.
+# same spans with disjoint searches: opening candidate, quote-aware
+# opening-tag end (a ``>`` inside a quoted attribute value is
+# attribute text, not the tag end -- tour 4 vague 2 point 10; no
+# tag end left means no later opening can match either), then
+# first closing tag or end of file.
 _SCRIPT_OPEN_RE = re.compile(r"<script\b", re.IGNORECASE)
 _SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
+_TAG_SPACE_RE = re.compile(r"[ \t\n\f\r]*")
+_ATTR_NAME_RE = re.compile(r"[^\s/>=]+")
+_UNQUOTED_VALUE_RE = re.compile(r"[^\s>]+")
+
+
+def _skip_tag_space(html: str, pos: int) -> int:
+    match = _TAG_SPACE_RE.match(html, pos)
+    return match.end() if match is not None else pos
+
+
+def _script_tag_end(html: str, pos: int) -> int:
+    """Index of the ``>`` ending an opening script tag, or -1.
+
+    *pos* is just past ``<script``. Attributes are walked one by
+    one so only a quote starting an attribute value (right after
+    ``=``, spaces allowed) opens a quoted span: a ``>`` inside it
+    -- or a whole fake ``panneauAnime``/``resetListe`` call --
+    stays attribute text, while an apostrophe in an unquoted value
+    (``data-x=don't``) opens nothing. Every step consumes input,
+    so the scan stays linear; EOF or an unterminated quoted value
+    means the tag never ends.
+    """
+    size = len(html)
+    while pos < size:
+        pos = _skip_tag_space(html, pos)
+        if pos >= size:
+            break
+        char = html[pos]
+        if char == ">":
+            return pos
+        if char == "/":
+            pos += 1
+            continue
+        name = _ATTR_NAME_RE.match(html, pos)
+        if name is None:  # a stray "=": consume it, keep moving
+            pos += 1
+            continue
+        pos = _skip_tag_space(html, name.end())
+        if pos >= size or html[pos] != "=":
+            continue
+        pos = _skip_tag_space(html, pos + 1)
+        if pos >= size:
+            break
+        char = html[pos]
+        if char in "\"'":
+            end = html.find(char, pos + 1)
+            if end == -1:
+                return -1
+            pos = end + 1
+        elif char != ">":
+            value = _UNQUOTED_VALUE_RE.match(html, pos)
+            pos = value.end() if value is not None else pos + 1
+        # char == ">": the loop top returns it.
+    return -1
 
 
 def _page_js_views(html: str) -> tuple[str, str]:
@@ -290,25 +428,40 @@ def _page_js_views(html: str) -> tuple[str, str]:
     strip ``<!-- -->`` first, so a script inside an HTML comment
     never reaches here.
     """
-    clean = ["\n" if char == "\n" else " " for char in html]
-    masked = list(clean)
+    clean_spans: array[int] = array("I")
+    masked_spans: array[int] = array("I")
     pos = 0
+    gap_start = 0
     while (opening := _SCRIPT_OPEN_RE.search(html, pos)) is not None:
-        tag_end = html.find(">", opening.end())
+        tag_end = _script_tag_end(html, opening.end())
         if tag_end == -1:
             break
         start = tag_end + 1
         closing = _SCRIPT_CLOSE_RE.search(html, start)
         end = closing.start() if closing is not None else len(html)
-        script_clean, script_masked = _js_views(
+        # Everything outside script contents (page text and the tags
+        # themselves) is blanked in both views; script spans are
+        # offset into page coordinates, in increasing order.
+        _add_span(clean_spans, gap_start, start)
+        _add_span(masked_spans, gap_start, start)
+        script_spans = _js_blank_spans(
             html[start:end], unterminated_comment_raises=False
         )
-        clean[start:end] = script_clean
-        masked[start:end] = script_masked
+        for spans, offsets in zip(
+            (clean_spans, masked_spans), script_spans, strict=True
+        ):
+            for index in range(0, len(offsets), 2):
+                _add_span(spans, start + offsets[index], start + offsets[index + 1])
         if closing is None:
+            gap_start = len(html)
             break
+        gap_start = end
         pos = closing.end()
-    return "".join(clean), "".join(masked)
+    _add_span(clean_spans, gap_start, len(html))
+    _add_span(masked_spans, gap_start, len(html))
+    clean = _blanked(html, clean_spans)
+    del clean_spans
+    return clean, _blanked(html, masked_spans)
 
 
 def parse_page(html: str) -> PageData:
@@ -426,6 +579,7 @@ class LinkResolver:
         self.page_url = page_url
         self.data: PageData | None = None
         self.cache: dict[tuple[str, str], str] = {}
+        self._inflight: dict[tuple[str, str], asyncio.Task[str]] = {}
         self._refresh_lock = asyncio.Lock()
         self._sleep = sleep
         self._client_factory = client_factory
@@ -469,8 +623,12 @@ class LinkResolver:
         )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
+        # Parse before committing anything: a failed parse must
+        # leave page_url, data and cache describing the same old
+        # page, not a new URL paired with the old token/cache.
+        data = parse_page(response.text)
         self.page_url = str(response.url)
-        self.data = parse_page(response.text)
+        self.data = data
         self.cache.clear()
         return response.text
 
@@ -554,6 +712,36 @@ class LinkResolver:
             or not identifier.isdecimal()
         ):
             raise LinkError("Invalid lien ID")
+        data = await self._ensure_data()
+        key = (data.token, identifier)
+        if key in self.cache:
+            return self.cache[key]
+        # Single-flight per (token, identifier): concurrent resolves
+        # of the same lien share one API call (and its outcome,
+        # failure included) instead of stampeding the API; distinct
+        # identifiers still run in parallel. No await between the
+        # cache check and registering the task, so exactly one
+        # leader is created. A done entry (its cleanup callback may
+        # not have run yet) is replaced, never reused.
+        task = self._inflight.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._resolve_uncached(identifier))
+            self._inflight[key] = task
+            task.add_done_callback(partial(self._forget_inflight, key))
+        # Shield: cancelling one waiter must not cancel the shared
+        # resolution for the others.
+        return await asyncio.shield(task)
+
+    def _forget_inflight(self, key: tuple[str, str], task: asyncio.Task[str]) -> None:
+        if self._inflight.get(key) is task:
+            del self._inflight[key]
+        if not task.cancelled():
+            # Mark retrieved: waiters still see the exception via
+            # shield, but if every waiter was cancelled the failure
+            # must not surface as an unretrieved-task warning.
+            task.exception()
+
+    async def _resolve_uncached(self, identifier: str) -> str:
         refreshed = False
         for attempt in range(3):
             data = await self._ensure_data()

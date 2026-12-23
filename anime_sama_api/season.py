@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from ast import literal_eval
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -659,7 +660,23 @@ class Season(OwnedClientMixin):
             )
         functions_list = self._split_episode_calls(clean[starts[-1] :])
         episodes_name: list[str] = []
+        # Names stop at player rows + 1 (audit tour 4 point 13):
+        # range calls are already capped at the rows still missing,
+        # but each newSP/newSPF call appended one name, so a trapped
+        # page could build tens of thousands. The extra name keeps
+        # the name/player mismatch detectable in episodes(); excess
+        # newSP/newSPF calls are counted, not constructed or
+        # validated, and the counted total is warned below.
+        cap = number_of_episodes + 1
+        excess = 0
         for function in functions_list:
+            if len(episodes_name) >= cap:
+                name = function.split("(", 1)[0]
+                if name in ("finirListe", "finirListeOP"):
+                    break
+                if name in ("newSP", "newSPF"):
+                    excess += 1
+                continue
             names, finished = self._episode_names_from_call(
                 function,
                 page_url,
@@ -670,6 +687,15 @@ class Season(OwnedClientMixin):
             episodes_name += names
             if finished:
                 break
+        if excess:
+            logger.warning(
+                "Episode names truncated (%s): at least %d episode "
+                "names for %d player rows; keeping the first %d.",
+                page_url,
+                len(episodes_name) + excess,
+                number_of_episodes,
+                cap,
+            )
         return episodes_name
 
     @staticmethod
@@ -683,15 +709,25 @@ class Season(OwnedClientMixin):
         This function is intended to be used with reduce.
         """
         page, names, players_list = new
+        # Index the remaining positions per name (FIFO) so each lookup
+        # is O(1): rescanning and re-slicing ``current`` for every new
+        # name was quadratic at the 10 000-name cap. Positions already
+        # emitted (< curr_done) are dropped lazily on lookup, which
+        # preserves order and duplicate consumption exactly.
+        remaining: dict[str, deque[int]] = {}
+        for pos, (name_current, _languages) in enumerate(current):
+            remaining.setdefault(name_current, deque()).append(pos)
         fusion = []
         curr_done = 0
         for name_new, players in zip(names, players_list):
-            for pos, (name_current, languages) in enumerate(current[curr_done:]):
-                if name_new == name_current:
-                    languages[page.lang_id] = players
-                    fusion.extend(current[curr_done : curr_done + pos + 1])
-                    curr_done += pos + 1
-                    break
+            positions = remaining.get(name_new)
+            while positions and positions[0] < curr_done:
+                positions.popleft()
+            if positions:
+                pos = positions.popleft()
+                current[pos][1][page.lang_id] = players
+                fusion.extend(current[curr_done : pos + 1])
+                curr_done = pos + 1
             else:
                 fusion.append((name_new, Languages({page.lang_id: players})))
         fusion.extend(current[curr_done:])
@@ -706,7 +742,9 @@ class Season(OwnedClientMixin):
         with a warning while another language contributes episodes;
         empty names with player rows isolate it the same way, and a
         name/player count mismatch warns with both counts and pairs
-        only up to the shorter list.
+        only up to the shorter list. Names stop at player rows + 1:
+        excess newSP/newSPF calls are counted and warned with the
+        counted total instead of being constructed.
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``

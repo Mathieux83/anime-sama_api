@@ -1,5 +1,3 @@
-import asyncio
-
 from rich import get_console
 
 from ..episode import Episode, iter_resolved_players
@@ -33,7 +31,7 @@ async def play_episode(episode: Episode) -> bool:
     ):
         resolved_any = True
         command = internal_player.play_url(url)
-        last_exit_code = await asyncio.to_thread(command.wait)
+        last_exit_code = await internal_player.wait_for_player(command)
         if last_exit_code == 0:
             return True
 

@@ -38,6 +38,15 @@ logger = logging.getLogger(__name__)
 _MAX_PANNEAU_ARG = 512
 _MAX_PANNEAU_SPACES = 64
 
+# Season cap (audit tour 4 point 13): a trapped catalogue page
+# could declare tens of thousands of panneauAnime calls. Real
+# catalogues carry at most a few dozen seasons, so the bound sits
+# far above the real markup. Contract, like the search
+# pagination cap: truncation with one warning, never silent --
+# the first calls are kept and the scan stops at the first excess
+# call instead of constructing the rest.
+_MAX_PANNEAU_CALLS = 500
+
 
 def _quoted_arg(page: str, start: int) -> tuple[str, int] | None:
     """Bounded double-quoted argument at *start*, or None.
@@ -71,6 +80,9 @@ def _panneau_anime_calls(clean: str, masked: str) -> list[tuple[str, str]]:
     only moves forward and each argument is bounded, so unclosed
     calls cannot make later calls rescan the whole page. The link
     keeps the old shape: the ``vostfr``/``vf`` suffix is stripped.
+    At most ``_MAX_PANNEAU_CALLS`` calls are kept: the first valid
+    excess call warns once and ends the scan (truncation contract,
+    see the cap comment above).
     """
     marker = 'panneauAnime("'
     calls: list[tuple[str, str]] = []
@@ -104,6 +116,13 @@ def _panneau_anime_calls(clean: str, masked: str) -> list[tuple[str, str]]:
             continue
         if index >= len(clean) or clean[index] != ")":
             continue
+        if len(calls) >= _MAX_PANNEAU_CALLS:
+            logger.warning(
+                "panneauAnime seasons truncated at %d per catalogue; "
+                "excess calls are not parsed",
+                _MAX_PANNEAU_CALLS,
+            )
+            return calls
         calls.append((name, link[: -len(suffix)]))
         pos = index + 1
         if pos < len(clean) and clean[pos] == ";":
@@ -392,7 +411,9 @@ class Catalogue(OwnedClientMixin):
 
         ``refresh=True`` refetches the catalogue page first (see
         ``page(refresh=...)``); the returned seasons share this
-        catalogue's client.
+        catalogue's client. A page declaring more than 500 seasons
+        is truncated to the first 500 with a warning (see
+        ``_MAX_PANNEAU_CALLS``).
         """
         page = remove_some_js_comments(string=await self.page(refresh=refresh))
         # The linear scanner locates calls on the masked view (a

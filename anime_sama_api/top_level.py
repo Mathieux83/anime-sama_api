@@ -44,6 +44,16 @@ logger = logging.getLogger(__name__)
 # firing every page at once invites HTTP 429s.
 _SEARCH_PAGE_CONCURRENCY = 5
 
+# Card caps (audit tour 4 point 13): a trapped page inside the
+# 10 MiB body cap could declare tens of thousands of cards or
+# badges. Real search/homepage pages carry tens of cards and a
+# card carries a handful of type badges, so both bounds sit far
+# above the real markup. Contract, like the 500-page pagination
+# cap below: truncation with one warning, never silent -- the
+# first entries are kept and the excess is not constructed.
+_MAX_CARDS_PER_PAGE = 500
+_MAX_CARD_TYPES = 16
+
 
 class _CatalogueCardParser(HTMLParser):
     def __init__(self) -> None:
@@ -61,12 +71,23 @@ class _CatalogueCardParser(HTMLParser):
         self._episode_text = ""
         self._time_active = False
         self._time_text = ""
+        self._cards_truncated = False
+        self._types_truncated = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
         classes = (attributes.get("class") or "").split()
 
         if tag == "div" and self._card is None and "as-carte" in classes:
+            if len(self.cards) >= _MAX_CARDS_PER_PAGE:
+                if not self._cards_truncated:
+                    self._cards_truncated = True
+                    logger.warning(
+                        "catalogue cards truncated at %d per page; "
+                        "excess cards are not parsed",
+                        _MAX_CARDS_PER_PAGE,
+                    )
+                return
             self._card = {
                 "url": attributes.get("data-url") or "",
                 "name": attributes.get("data-nom") or "",
@@ -148,8 +169,15 @@ class _CatalogueCardParser(HTMLParser):
             self._title_active = False
         elif tag == "span" and self._badge_active:
             badge = self._badge_text.strip()
-            if badge:
+            if badge and len(self._card["types"]) < _MAX_CARD_TYPES:
                 self._card["types"].append(badge)
+            elif badge and not self._types_truncated:
+                self._types_truncated = True
+                logger.warning(
+                    "catalogue card types truncated at %d per card; "
+                    "excess badges are not parsed",
+                    _MAX_CARD_TYPES,
+                )
             self._badge_active = False
         elif tag == "span" and self._time_active:
             self._card["raw_date"] = self._time_text.strip()
@@ -1077,7 +1105,11 @@ class AnimeSama(OwnedClientMixin):
                 await asyncio.gather(*pending.values(), return_exceptions=True)
 
     async def search(self, query: str) -> list[Catalogue]:
-        """Search catalogues matching *query* across every result page."""
+        """Search catalogues matching *query* across every result page.
+
+        A page declaring more than 500 cards is truncated to its
+        first 500 cards with a warning (see ``_MAX_CARDS_PER_PAGE``).
+        """
         return [
             catalogue
             async for page in self._search_catalogues(query, concurrent=True)
@@ -1102,6 +1134,10 @@ class AnimeSama(OwnedClientMixin):
     async def new_episodes(self, now: datetime | None = None) -> list[EpisodeRelease]:
         """
         Return the new available episodes on anime-sama using the homepage sorted from oldest to newest.
+
+        A homepage section declaring more than 500 cards is
+        truncated to its first 500 cards with a warning (see
+        ``_MAX_CARDS_PER_PAGE``).
         """
         section, base_url = await self._get_homepage_section("ajouts animes", 4)
         release_episodes = list(

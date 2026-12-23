@@ -1,6 +1,9 @@
+import asyncio
+import contextlib
 import ntpath
 import os
 import subprocess
+from typing import Protocol
 
 from ..link_resolver import LinkError, validate_url
 from ..site_http import _safe_url
@@ -68,3 +71,64 @@ def _player_command(target: str, args: list[str] | None) -> list[str]:
 def play_url(url: str, args: list[str] | None = None) -> subprocess.Popen[bytes]:
     """Start the configured player on an already-resolved URL."""
     return open_silent_process(_player_command(url, args))
+
+
+class _PlayerProcess(Protocol):
+    """The slice of ``subprocess.Popen`` playback waiting needs."""
+
+    def wait(self) -> int: ...
+
+    def poll(self) -> int | None: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+
+async def _stop_player(
+    process: _PlayerProcess,
+    wait_task: asyncio.Task[int],
+    terminate_timeout: float,
+) -> None:
+    """Terminate the player, kill it after the grace delay, wait it out."""
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(asyncio.shield(wait_task), terminate_timeout)
+            return
+        except TimeoutError:
+            pass
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+    with contextlib.suppress(Exception):
+        await wait_task
+
+
+async def wait_for_player(
+    process: _PlayerProcess, terminate_timeout: float = 5.0
+) -> int:
+    """Wait for the external player and return its exit code.
+
+    Cancelling the wait (Ctrl+C) must not orphan the player: it is
+    terminated, killed after ``terminate_timeout`` seconds if it
+    ignores termination, and waited for before the
+    ``CancelledError`` propagates. A second cancellation during
+    that cleanup is absorbed until the player is actually dead.
+    """
+    wait_task = asyncio.ensure_future(asyncio.to_thread(process.wait))
+    try:
+        return await asyncio.shield(wait_task)
+    except asyncio.CancelledError:
+        cleanup = asyncio.ensure_future(
+            _stop_player(process, wait_task, terminate_timeout)
+        )
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        if not cleanup.cancelled():
+            cleanup.exception()  # retrieved; cancellation wins
+        raise
