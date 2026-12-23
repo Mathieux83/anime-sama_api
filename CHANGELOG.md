@@ -131,6 +131,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `LinkResolver` no longer adopts a redirect target verbatim
+  (tour 5 vague 2 point 8): a final page URL carrying userinfo
+  (`user:password@host`) or a query/fragment token was stored as
+  `page_url` and then leaked into the lien.php API request, as
+  userinfo in the API URL and as the full Referer header. The
+  adopted URL is now validated and stripped of
+  userinfo/query/fragment (origin and page path kept), an unusable
+  final URL fails the load without touching the previous page
+  state, and the API call sanitizes its base/Referer the same way
+  even for a resolver built with a dirty page URL.
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`
