@@ -87,7 +87,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pytest-asyncio 1.5.0 (plus transitive updates). `ty` stays at
   0.0.90 pending a separate decision; `pyproject.toml` floors are
   unchanged.
-
 - **Breaking:** `Catalogue.fancy_name` (and therefore
   `str(catalogue)`) is now plain text: the embedded Rich markup
   (`[bright_black]...`) is gone. Callers that rendered it as Rich
