@@ -1,4 +1,5 @@
 import asyncio
+import sys
 
 from anime_sama_api import AnimeSama, Catalogue, find_site_url
 
@@ -8,7 +9,7 @@ async def scan(catalogue: Catalogue, semaphore: asyncio.Semaphore) -> str:
         return await catalogue.state()
 
 
-async def async_main() -> None:
+async def async_main() -> int:
     url = await find_site_url()
 
     if url is None:
@@ -22,7 +23,10 @@ async def async_main() -> None:
             return_exceptions=True,
         )
     print(results)
+    # Per-catalogue failures are isolated above, but the caller must
+    # still be able to tell a partial scan from a complete one.
+    return int(any(isinstance(result, BaseException) for result in results))
 
 
 if __name__ == "__main__":
-    asyncio.run(async_main())
+    sys.exit(asyncio.run(async_main()))
