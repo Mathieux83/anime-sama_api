@@ -342,8 +342,6 @@ def download(
                             else:
                                 time.sleep(delay)
                             retry_time *= 2
-                        case "crash":
-                            raise
                         case "":
                             logger.fatal(
                                 "The above error wasn't handle. Please report it to the developer with URL: %s",

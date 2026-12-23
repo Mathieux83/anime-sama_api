@@ -25,7 +25,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import filter_literal, parse_http_url
+from .utils import is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -556,7 +556,7 @@ class AnimeSama(OwnedClientMixin):
 
             card_types = cast(
                 set[Type],
-                set(filter_literal(card["types"], Type, not_in_literal)),
+                {t for t in card["types"] if is_literal(t, Type, not_in_literal)},
             )
             try:
                 catalogue = Catalogue(
@@ -611,7 +611,7 @@ class AnimeSama(OwnedClientMixin):
             raw_types = card["types"] or ["Anime"]
             types_checked = cast(
                 tuple[Type, ...],
-                tuple(filter_literal(raw_types, Type, not_in_literal)),
+                tuple(t for t in raw_types if is_literal(t, Type, not_in_literal)),
             )
 
             yield EpisodeRelease(
