@@ -284,7 +284,10 @@ def download(
     Player URLs are tried in preference order until one downloads;
     each attempt retries transient failures with backoff up to
     ``max_retry_time``. Returns False when no player is available
-    or every attempt fails. ``episode_path`` is a format template
+    or every attempt fails, and when an OSError prevents resolving
+    the output path or scanning/removing a pre-existing empty
+    output (that episode is isolated, never the whole batch).
+    ``episode_path`` is a format template
     (``{series}``, ``{season}``, ``{episode}``,
     ``{release_year_parentheses}``) joined under ``path``; the
     substituted segments are sanitized and a template whose final
@@ -312,7 +315,11 @@ def download(
     )
     task = next(t for t in session.downloads.tasks if t.id == me)
     try:
-        full_path = _episode_full_path(episode, path, episode_path, ep_year)
+        try:
+            full_path = _episode_full_path(episode, path, episode_path, ep_year)
+        except OSError as exception:
+            logger.error("Could not download %s: %s", episode.name, exception)
+            return False
         if _suffix is not None:
             # Another episode in the batch resolves to the same path:
             # append the suffix multi_download reserved for this
@@ -395,13 +402,17 @@ def download(
             # succeeds, so drop an empty exact known-media output
             # before each try. Sidecars and infix neighbours are
             # user files: never deleted.
-            for candidate, (size, *_snapshot) in output_files().items():
-                if size == 0 and candidate.suffix.casefold() in _MEDIA_EXTENSIONS:
-                    logger.warning("Removing empty file %s", candidate)
-                    candidate.unlink(missing_ok=True)
+            try:
+                for candidate, (size, *_snapshot) in output_files().items():
+                    if size == 0 and candidate.suffix.casefold() in _MEDIA_EXTENSIONS:
+                        logger.warning("Removing empty file %s", candidate)
+                        candidate.unlink(missing_ok=True)
+            except OSError as exception:
+                logger.error("Could not download %s: %s", episode.name, exception)
+                continue
             while True:
-                before = output_files()
                 try:
+                    before = output_files()
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
@@ -499,7 +510,12 @@ def multi_download(
     keeps it (even ``name (1)``), and each duplicate takes the
     first suffix, starting from its position in the batch, whose
     final path is still free -- so ``name``, ``name``,
-    ``name (1)`` yields three distinct files.
+    ``name (1)`` yields three distinct files. An OSError while
+    resolving one episode's path (or raised by its download)
+    isolates that episode as ``False``: the other episodes still
+    run and the partial bilan keeps the input order. A template
+    escaping ``path`` (ValueError) still refuses the whole batch
+    before anything downloads, as it is a config error.
     """
     if not episodes:
         return []
@@ -513,21 +529,27 @@ def multi_download(
     years += [None] * max(0, len(episodes) - len(years))
     # Detect output-path collisions before downloading in parallel.
     # Case-folded: the target filesystem may be case-insensitive.
-    base_paths = [
-        _episode_full_path(episode, path, episode_path, year)
-        for episode, year in zip(episodes, years)
+    base_paths: list[Path | None] = []
+    for episode, year in zip(episodes, years):
+        try:
+            base_paths.append(_episode_full_path(episode, path, episode_path, year))
+        except OSError as exception:
+            logger.error("Could not download %s: %s", episode.name, exception)
+            base_paths.append(None)
+    keys = [
+        "" if base_path is None else str(base_path).casefold()
+        for base_path in base_paths
     ]
-    keys = [str(base_path).casefold() for base_path in base_paths]
     counts = Counter(keys)
     # Reserve every final path in a set until it is unique: paths
     # unique in the batch are reserved as-is first, then each
     # duplicate bumps its suffix (from its batch position) past
     # any final path already reserved -- its own suffixed name
     # may be another episode's plain name (A, A, "A (1)").
-    reserved = {key for key in keys if counts[key] == 1}
+    reserved = {key for key in keys if key and counts[key] == 1}
     suffixes: list[int | None] = []
     for position, (base_path, key) in enumerate(zip(base_paths, keys), start=1):
-        if counts[key] == 1:
+        if base_path is None or counts[key] == 1:
             suffixes.append(None)
             continue
         suffix = position
@@ -545,7 +567,9 @@ def multi_download(
         ) as executor,
     ):
         futures = [
-            executor.submit(
+            None
+            if base_path is None
+            else executor.submit(
                 download,
                 episode,
                 path,
@@ -562,9 +586,22 @@ def multi_download(
                 _suffix=suffix,
                 _session=session,
             )
-            for episode, year, suffix in zip(episodes, years, suffixes)
+            for episode, year, suffix, base_path in zip(
+                episodes, years, suffixes, base_paths
+            )
         ]
-        return [future.result() for future in futures]
+        results: list[bool] = []
+        for episode, future in zip(episodes, futures):
+            if future is None:
+                session.total.update(batch, advance=1)
+                results.append(False)
+                continue
+            try:
+                results.append(future.result())
+            except OSError as exception:
+                logger.error("Could not download %s: %s", episode.name, exception)
+                results.append(False)
+        return results
 
 
 class LazyEpisode:
