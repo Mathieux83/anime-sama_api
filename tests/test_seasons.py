@@ -393,16 +393,12 @@ async def test_episode_format_error_url_tolerates_missing_trailing_slash():
 
 @pytest.mark.asyncio
 async def test_episodes_without_pages_raise_clear_error():
-    class EmptySeason(Season):
-        async def get_all_pages(self):
-            return []
-
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(404))
     ) as client:
         with pytest.raises(
-            EpisodeDataUnavailableError, match="Could not retrieve episode data"
+            EpisodeDataUnavailableError, match="No page with usable bdd data"
         ):
-            await EmptySeason(
+            await Season(
                 "https://example.test/catalogue/test/saison1/", client=client
             ).episodes()
