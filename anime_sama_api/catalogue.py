@@ -308,16 +308,11 @@ class Catalogue(OwnedClientMixin):
         # Errors raised by get_with_retries are transient (transport
         # failures and 5xx after retries): never remember them, so a
         # later call re-issues a GET and can recover.
-        self._raise_if_client_closed(self.url)
-        try:
-            response = await get_with_retries(
-                self.client, self.url, sleep=self._sleep, follow_redirects=True
-            )
-        except RuntimeError:
-            # The owner closed the shared client mid-flight: httpx
-            # raises RuntimeError, the contract is SiteRequestError.
-            self._raise_if_client_closed(self.url)
-            raise
+        # A closed shared client raises SiteRequestError from the
+        # seam (get_with_retries), like every other child fetch.
+        response = await get_with_retries(
+            self.client, self.url, sleep=self._sleep, follow_redirects=True
+        )
 
         if response.is_error or is_redirect_status(response):
             error = error_for_response(response)

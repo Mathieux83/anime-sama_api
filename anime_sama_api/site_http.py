@@ -55,6 +55,16 @@ def _request_or_none(
         return None
 
 
+def _closed_client_error(url: str) -> SiteRequestError:
+    """The clear error for a fetch on a closed (shared) client."""
+    return SiteRequestError(
+        f"Request to {_safe_url(url)} failed: the HTTP client "
+        "is closed. Keep the owning AnimeSama/Catalogue open "
+        "while using objects that share its client, or create "
+        "a new one."
+    )
+
+
 class OwnedClientMixin:
     """Client lifecycle shared by owners of internally created clients.
 
@@ -66,8 +76,9 @@ class OwnedClientMixin:
     ``Season`` from ``Catalogue.seasons()``) share the owner's
     client without owning it: closing the owner closes that shared
     client, and a later fetch through a child raises
-    :class:`SiteRequestError` (see :meth:`_raise_if_client_closed`)
-    instead of httpx's raw ``RuntimeError``.
+    :class:`SiteRequestError` (converted in :func:`get_with_retries`,
+    the seam every child fetch goes through) instead of httpx's raw
+    ``RuntimeError``.
     """
 
     client: httpx.AsyncClient
@@ -77,22 +88,6 @@ class OwnedClientMixin:
         """Adopt ``client`` or create an owned internal one."""
         self._owns_client = client is None
         self.client = client if client is not None else make_internal_client()
-
-    def _raise_if_client_closed(self, url: str) -> None:
-        """Raise ``SiteRequestError`` if a fetch would use a closed client.
-
-        httpx raises a raw ``RuntimeError`` when sending on a closed
-        client; the site paths promise ``SiteRequestError`` instead,
-        including when the closed client is the shared parent one
-        (see the class docstring).
-        """
-        if self.client.is_closed:
-            raise SiteRequestError(
-                f"Request to {_safe_url(url)} failed: the HTTP client "
-                "is closed. Keep the owning AnimeSama/Catalogue open "
-                "while using objects that share its client, or create "
-                "a new one."
-            )
 
     async def aclose(self) -> None:
         """Close the internally created client; injected clients stay open."""
@@ -369,7 +364,11 @@ async def get_with_retries(
     Returns the response for any status below 500 so callers keep
     their own 4xx handling; a 408/429 that exhausts the retries is
     returned the same way. Raises :class:`SiteRequestError` once the
-    retries are exhausted on a 5xx or a transport error. A redirect
+    retries are exhausted on a 5xx or a transport error. A closed
+    client -- the shared parent one closed by its owner, or closed
+    mid-flight between attempts -- raises :class:`SiteRequestError`
+    too, never httpx's raw ``RuntimeError``; any other
+    ``RuntimeError`` propagates unmasked. A redirect
     loop and any non-transport ``httpx.HTTPError`` fail immediately,
     without retries: they do not heal between attempts.
     Bodies are streamed and capped at 10 MiB decoded
@@ -379,6 +378,10 @@ async def get_with_retries(
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}.")
+    # getattr: duck-typed client doubles without is_closed are
+    # treated as open; their stream() still goes through the guard.
+    if getattr(client, "is_closed", False):
+        raise _closed_client_error(url)
     # httpx reads timeout=None as "no timeout"; the client's own
     # timeout/policy are spelled USE_CLIENT_DEFAULT. Its type is a
     # private httpx API, so it stays unannotated here.
@@ -416,6 +419,13 @@ async def get_with_retries(
                         delay = _backoff_delay(attempt)
         except SiteRequestError:
             raise
+        except RuntimeError as exc:
+            # Closed between the pre-check and the send (or during
+            # the retry sleep): convert httpx's closed-client error
+            # only, mask no other RuntimeError.
+            if "client has been closed" not in str(exc):
+                raise
+            raise _closed_client_error(url) from exc
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)
             last_url = (
