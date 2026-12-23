@@ -165,7 +165,7 @@ def _episode_full_path(
             series=sanitize_path_segment(episode.series_name),
             season=sanitize_path_segment(episode.season_name),
             episode=sanitize_path_segment(episode.name),
-            release_year_parentheses="" if ep_year is None else f" {ep_year}",
+            release_year_parentheses="" if ep_year is None else f" ({ep_year})",
         )
     ).expanduser()
     download_path = path.expanduser().resolve()

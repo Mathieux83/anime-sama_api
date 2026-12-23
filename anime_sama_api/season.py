@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import get_args
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from httpx import AsyncClient, Response
 
@@ -65,7 +65,7 @@ def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
         _port = parts.port
     except ValueError:
         raise error from None
-    segments = [segment for segment in parts.path.split("/") if segment]
+    segments = [unquote(segment) for segment in parts.path.split("/") if segment]
     if (
         parts.scheme not in ("http", "https")
         or not host
