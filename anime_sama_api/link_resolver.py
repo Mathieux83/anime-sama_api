@@ -348,20 +348,38 @@ def _js_views(
     return clean, _blanked(source, masked_spans)
 
 
-# Linear script extraction: one regex
-# ``<script\b[^>]*>(.*?)(?:</script\s*>|\Z)`` rescans ``[^>]*`` to
-# end of file for every unterminated ``<script `` opening -- O(n^2)
-# on a trapped page. The scanner in ``page_js_views`` finds the
-# same spans with disjoint searches: opening candidate, quote-aware
-# opening-tag end (a ``>`` inside a quoted attribute value is
-# attribute text, not the tag end -- tour 4 vague 2 point 10; no
-# tag end left means no later opening can match either), then
-# first closing tag or end of file.
-_SCRIPT_OPEN_RE = re.compile(r"<script\b", re.IGNORECASE)
-_SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
+# Linear HTML-context script extraction (tour 5 vague 2 point 3):
+# searching ``<script\b`` anywhere read fake calls inside
+# ``<script-foo>``, ``<textarea>``/``<style>``/``<title>`` raw text
+# or another tag's quoted attribute as JavaScript, and a fake
+# unterminated ``/*`` could swallow the real script after it, since
+# ``</script-foo>`` never ended the fake span; symmetrically
+# ``</script foo>`` did not close a real script, so following page
+# text was read as JavaScript. The scanner below walks HTML
+# context instead: a tag name is exact (only HTML whitespace, ``/``
+# or ``>`` ends it, so ``script-foo``/``script.foo`` are custom
+# elements whose children are still scanned), every tag end is
+# quote-aware (attribute text is never markup), raw-text/RCDATA
+# elements are skipped to their conforming end tag, and a script
+# end tag may carry attributes or a trailing solidus, as in HTML
+# tokenization. Every search advances past what it scanned -- tag
+# names are only compared up to the longest special name -- so a
+# trapped page stays linear and bounded.
+_TAG_NAME_RE = re.compile(r"[^ \t\n\f\r/>]+")
 _TAG_SPACE_RE = re.compile(r"[ \t\n\f\r]*")
 _ATTR_NAME_RE = re.compile(r"[^\s/>=]+")
 _UNQUOTED_VALUE_RE = re.compile(r"[^\s>]+")
+_RAW_TEXT_ELEMENTS = frozenset(
+    {"iframe", "noembed", "noframes", "style", "textarea", "title", "xmp"}
+)
+_END_TAG_RES = {
+    name: re.compile(rf"</{name}(?=[ \t\n\f\r/>])", re.IGNORECASE)
+    for name in _RAW_TEXT_ELEMENTS | {"script"}
+}
+# Longest name worth distinguishing ("plaintext"); longer names are
+# ordinary elements and are never copied or lowercased whole.
+_MAX_SPECIAL_TAG_NAME = len("plaintext")
+_COMMENT_END_RE = re.compile(r"--!?>")
 
 
 def _skip_tag_space(html: str, pos: int) -> int:
@@ -369,10 +387,10 @@ def _skip_tag_space(html: str, pos: int) -> int:
     return match.end() if match is not None else pos
 
 
-def _script_tag_end(html: str, pos: int) -> int:
-    """Index of the ``>`` ending an opening script tag, or -1.
+def _tag_end(html: str, pos: int) -> int:
+    """Index of the ``>`` ending a tag, or -1.
 
-    *pos* is just past ``<script``. Attributes are walked one by
+    *pos* is just past the tag name. Attributes are walked one by
     one so only a quote starting an attribute value (right after
     ``=``, spaces allowed) opens a quoted span: a ``>`` inside it
     -- or a whole fake ``panneauAnime``/``resetListe`` call --
@@ -415,50 +433,140 @@ def _script_tag_end(html: str, pos: int) -> int:
     return -1
 
 
+def _tag_name(html: str, pos: int) -> tuple[str, int]:
+    """(lowercased name, index just past it) for a tag at *pos*.
+
+    Names longer than any special element return ``""`` (ordinary
+    element) without being copied: a trapped page can carry a
+    megabyte-long tag name.
+    """
+    match = _TAG_NAME_RE.match(html, pos)
+    if match is None:  # caller checked an ASCII letter; defensive
+        return "", pos
+    if match.end() - pos > _MAX_SPECIAL_TAG_NAME:
+        return "", match.end()
+    return html[pos : match.end()].lower(), match.end()
+
+
+def _raw_text_end(html: str, pos: int, name: str) -> tuple[int, int]:
+    """(content end, index past the end tag) of a raw-text element.
+
+    Only a conforming end tag closes it: the exact name followed by
+    HTML whitespace, ``/`` or ``>``, then a quote-aware tag end, so
+    attributes (``</script foo="a>b">``) and a trailing solidus
+    close it while ``</script-foo>`` is content. No conforming end
+    tag -- or one that never ends -- reads to end of file, as an
+    unterminated script did before. The candidate search and the
+    single tag walk are disjoint from the caller's advance, so the
+    scan stays linear even on repeated lookalike end tags.
+    """
+    candidate = _END_TAG_RES[name].search(html, pos)
+    if candidate is None:
+        return len(html), len(html)
+    tag_end = _tag_end(html, candidate.end())
+    if tag_end == -1:
+        return len(html), len(html)
+    return candidate.start(), tag_end + 1
+
+
+def _is_ascii_letter(char: str) -> bool:
+    return "a" <= char <= "z" or "A" <= char <= "Z"
+
+
 def page_js_views(html: str) -> tuple[str, str]:
     """(comment-free, masked) JS views of a whole page, same length.
 
-    Only ``<script>`` contents are JavaScript: they go through
+    Only real ``<script>`` contents are JavaScript: they go through
     ``_js_views`` (an unterminated block comment blanks that
     script's rest), everything else is blanked, newlines kept.
     Page text (``l'anime``, bare URLs) cannot open a string or
     comment hiding a call, and a fake call in a ``//`` comment or
     a string is invisible on the masked view; real arguments are
-    read from the comment-free view at the same offsets. Callers
-    strip ``<!-- -->`` first, so a script inside an HTML comment
-    never reaches here.
+    read from the comment-free view at the same offsets. Fake
+    calls inside raw-text elements, other tags' attributes,
+    custom elements or HTML comments never reach the JS views.
     """
     clean_spans: array[int] = array("I")
     masked_spans: array[int] = array("I")
+    size = len(html)
     pos = 0
     gap_start = 0
-    while (opening := _SCRIPT_OPEN_RE.search(html, pos)) is not None:
-        tag_end = _script_tag_end(html, opening.end())
-        if tag_end == -1:
+    while pos < size:
+        lt = html.find("<", pos)
+        if lt == -1:
+            break
+        pos = lt
+        if html.startswith("<!--", pos):
+            if html.startswith("<!-->", pos):
+                pos += 5
+                continue
+            if html.startswith("<!--->", pos):
+                pos += 6
+                continue
+            comment_end = _COMMENT_END_RE.search(html, pos + 4)
+            if comment_end is None:  # unterminated: rest is comment
+                break
+            pos = comment_end.end()
+            continue
+        if pos + 1 >= size:
+            break
+        char = html[pos + 1]
+        if char in "!?":  # doctype / bogus comment, to the first ">"
+            end = html.find(">", pos + 2)
+            if end == -1:
+                break
+            pos = end + 1
+            continue
+        if char == "/":
+            if pos + 2 < size and _is_ascii_letter(html[pos + 2]):
+                _, name_end = _tag_name(html, pos + 2)
+                tag_end = _tag_end(html, name_end)
+                if tag_end == -1:
+                    break
+                pos = tag_end + 1
+                continue
+            if html.startswith("</>", pos):
+                pos += 3
+                continue
+            end = html.find(">", pos + 2)  # bogus comment
+            if end == -1:
+                break
+            pos = end + 1
+            continue
+        if not _is_ascii_letter(char):  # "<" is page text
+            pos += 1
+            continue
+        name, name_end = _tag_name(html, pos + 1)
+        tag_end = _tag_end(html, name_end)
+        if tag_end == -1:  # unterminated tag: rest is inside it
             break
         start = tag_end + 1
-        closing = _SCRIPT_CLOSE_RE.search(html, start)
-        end = closing.start() if closing is not None else len(html)
-        # Everything outside script contents (page text and the tags
-        # themselves) is blanked in both views; script spans are
-        # offset into page coordinates, in increasing order.
-        _add_span(clean_spans, gap_start, start)
-        _add_span(masked_spans, gap_start, start)
-        script_spans = _js_blank_spans(
-            html[start:end], unterminated_comment_raises=False
-        )
-        for spans, offsets in zip(
-            (clean_spans, masked_spans), script_spans, strict=True
-        ):
-            for index in range(0, len(offsets), 2):
-                _add_span(spans, start + offsets[index], start + offsets[index + 1])
-        if closing is None:
-            gap_start = len(html)
+        if name == "plaintext":  # rest of the page is text
             break
-        gap_start = end
-        pos = closing.end()
-    _add_span(clean_spans, gap_start, len(html))
-    _add_span(masked_spans, gap_start, len(html))
+        if name == "script":
+            end, after = _raw_text_end(html, start, name)
+            # Everything outside script contents (page text and the
+            # tags themselves) is blanked in both views; script
+            # spans are offset into page coordinates, in order.
+            _add_span(clean_spans, gap_start, start)
+            _add_span(masked_spans, gap_start, start)
+            script_spans = _js_blank_spans(
+                html[start:end], unterminated_comment_raises=False
+            )
+            for spans, offsets in zip(
+                (clean_spans, masked_spans), script_spans, strict=True
+            ):
+                for index in range(0, len(offsets), 2):
+                    _add_span(spans, start + offsets[index], start + offsets[index + 1])
+            gap_start = end
+            pos = after
+            continue
+        if name in _RAW_TEXT_ELEMENTS:
+            _, pos = _raw_text_end(html, start, name)
+            continue
+        pos = start
+    _add_span(clean_spans, gap_start, size)
+    _add_span(masked_spans, gap_start, size)
     clean = _blanked(html, clean_spans)
     del clean_spans
     return clean, _blanked(html, masked_spans)
