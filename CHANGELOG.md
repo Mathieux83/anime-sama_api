@@ -122,6 +122,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Local config/cache reads are now bounded (tour 4 vague 3
+  point 14): a 20 MiB `config.toml` or `last_site_url.json`
+  used to be read whole (38-57 MiB peak). Both reads stop at
+  1 MiB; past that the config follows the existing unreadable
+  contract (full streamed `.bak` backup, clean default,
+  warning) and the site-URL cache is ignored. Normal files
+  are unchanged.
 - `ban_players` entries are now normalized (stripped and
   lowercased) on the async streaming path too (tour 4 vague 2
   point 6): `aconsume_player()` without `prefer_players`
