@@ -109,6 +109,7 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
                 max_retry_time=1,
                 format="",
                 format_sort="",
+                show_players=False,
             )
             original = downloader.download
             with (

@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from hashlib import sha1
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlparse
@@ -146,8 +147,6 @@ def sanitize_path_segment(segment: str) -> str:
         cleaned = "_" + cleaned
     if len(cleaned.encode()) > 200:
         # Cap at 200 UTF-8 bytes, stable hash suffix (255 limit).
-        from hashlib import sha1
-
         stem, dot, ext = cleaned.rpartition(".")
         keep = dot and stem and len(ext.encode()) <= 10 and " " not in ext
         base, extension = (stem, f".{ext}") if keep else (cleaned, "")
@@ -310,7 +309,6 @@ def download(
             task.total = None
             retry_time = 1
             success = False
-            session.downloads.update(me, site=urlparse(player).hostname)
             # Overwrites off: yt-dlp skips existing files yet
             # succeeds, so drop empty leftovers before each try.
             for candidate, size in existing_files().items():
@@ -620,8 +618,7 @@ async def download_episodes(
             config.format_sort,
             [year] * len(proxies),
             stopped=stopped,
-            # Duck-typed configs predating show_players default off.
-            _session=_DownloadSession(getattr(config, "show_players", False)),
+            _session=_DownloadSession(config.show_players),
         )
 
     worker = asyncio.create_task(asyncio.to_thread(run))
