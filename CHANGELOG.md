@@ -54,6 +54,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (5 at a time) instead of firing every page at once, which
   invited HTTP 429s; the CLI also refuses an empty anime name
   instead of requesting the whole catalogue.
+- Concurrent catalogue search streams with bounded memory (tour 3
+  vague 2 point 7): later pages are fetched through a sliding
+  window of at most 5 pages in flight or buffered and yielded in
+  page order as soon as their turn comes, instead of gathering
+  every response (up to 500 pages) before the first result.
+  Failed later pages are still skipped, unexpected errors still
+  propagate in page order, and closing or cancelling the consumer
+  cancels the in-flight window.
 - Dead code removed: the `langs.py` `__main__` live-site probe,
   the unused `zip_varlen` helper, and the link resolver's
   `min_interval` throttle (hardcoded to 0, never configurable).
@@ -89,6 +97,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refetches. Failures are never cached, and a failed refresh drops
   the stale cache. `Catalogue.page()` fetches are likewise locked
   so concurrent callers share a single GET (vague 2 point 7).
+- `Catalogue.page()` and `Catalogue.seasons()` accept
+  `refresh=True`, at parity with `Season.episodes(refresh=...)`
+  (tour 3 vague 2 point 13): a refresh refetches and replaces
+  the cached page or the remembered definitive failure (a
+  failed refresh drops the stale cache), while plain calls keep
+  serving the cache without a GET.
 - Configuration loading is no longer silent about mistakes:
   unknown keys in `config.toml` produce a warning naming them, an
   empty `prefer_languages` list is rejected, and `episode_path`
@@ -162,32 +176,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   thousands of levels deep (`prefer_languages = [[[...]]]`) now
   follows the unreadable-file contract -- backup, clean default,
   warning -- instead of raising `RecursionError` through the CLI.
-- Catalogue page lifecycle (tour 3 vague 2 point 13):
-  `Catalogue.page()` and `Catalogue.seasons()` accept
-  `refresh=True`, at parity with `Season.episodes(refresh=...)` — a
-  refresh refetches and replaces the cached page or the remembered
-  definitive failure (a failed refresh drops the stale cache), while
-  plain calls keep serving the cache without a GET. Closing the
-  owning `AnimeSama` no longer makes a search-issued catalogue raise
-  httpx's raw `RuntimeError`: a fetch on the closed shared client
-  raises `SiteRequestError`, and the ownership rule is documented
-  (docstrings and README).
-- Concurrent catalogue search streams with bounded memory (tour 3
-  vague 2 point 7): later pages are fetched through a sliding
-  window of at most 5 pages in flight or buffered and yielded in
-  page order as soon as their turn comes, instead of gathering
-  every response (up to 500 pages) before the first result.
-  Failed later pages are still skipped, unexpected errors still
-  propagate in page order, and closing or cancelling the consumer
-  cancels the in-flight window.
+- Catalogue page lifecycle (tour 3 vague 2 point 13): closing
+  the owning `AnimeSama` no longer makes a search-issued
+  catalogue raise httpx's raw `RuntimeError`: a fetch that needs
+  the closed shared client raises the typed `SiteRequestError`
+  instead, and the ownership rule is documented (docstrings and
+  README). An already cached catalogue page is still served
+  without a request.
 - Redirect semantics are coherent (tour 3 vague 2 point 11): a 3xx
   from the link API now raises `SiteRequestError` with the redacted
   `Location` (and is retried by the resolver loop) instead of a
   misleading "API did not return JSON" `LinkError`. Catalogue and
   season pages adopt the final URL after redirects for later
   relative resolution (season links, the link API origin), and an
-  https->http downgrade redirect to the same host is refused there,
-  like in `find_site_url`. Search and new-episode cards resolve
+  https->http downgrade redirect to the same host is refused there
+  before any cleartext (http) request is made, like in
+  `find_site_url`. Search and new-episode cards resolve
   against the final response URL when it is usable, falling back to
   the site URL when it is unavailable, invalid, or such a downgrade.
   Assumed contract: a catalogue/season final URL that is not a valid
@@ -202,6 +206,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   contracts: a season name/link over 512 characters is skipped
   (the next call still parses), and provider anchor text is read
   up to 1024 characters.
+- Fake season/episode markers are ignored (tour 3 vague 1
+  point 2): `panneauAnime` and `resetListe` occurrences inside
+  comments or strings (including template literals) no longer
+  create seasons or episode names; a page carrying only such
+  fake markers is treated as having none, instead of parsing
+  the commented or quoted text as real data.
+- Search and new-episode card URLs are validated (tour 3
+  vague 1 point 3): a search card whose image URL is invalid
+  (for example a `javascript:` URL) is skipped with a warning,
+  while a valid image URL is kept and resolved absolute;
+  `new_episodes()` page URLs are returned without query or
+  fragment, so card variants differing only there share one
+  `page_url`.
+- `find_site_url()` refuses an https->http downgrade to the
+  same host (tour 3 vague 1 point 4): a provider redirect or
+  link that would drop from https to http on the same host --
+  including an intermediate hop, a cached URL, a trailing-dot
+  hostname, or a hop laundered back to https -- is refused
+  before any cleartext (http) request is made, instead of
+  being followed; a cross-host http target is still allowed.
+- A download that produced its file before a retryable
+  failure is credited (tour 3 vague 1 point 5): when a retry,
+  or the next player, runs after an attempt wrote the output
+  file and then failed, that file counts as the download output
+  instead of being ignored; pre-existing neighbouring files
+  alone do not count.
 - The RSS example only emits an `<enclosure>` when the release image
   is a non-empty absolute http(s) URL; empty, relative or
   other-scheme image URLs are omitted instead of producing an
