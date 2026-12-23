@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import httpx
 
@@ -19,6 +19,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
+from .utils import parse_http_url
 
 
 class LinkError(RuntimeError):
@@ -102,15 +103,17 @@ def parse_page(html: str) -> PageData:
 
 
 def validate_url(value: object) -> str:
+    """Return *value* when it is a usable player URL, else LinkError.
+
+    Applies the shared ``parse_http_url`` rules: absolute http(s)
+    with a host, no userinfo, no whitespace/control/backslash, no
+    ``.``/``..`` path segments, bracketed IPv6 only, valid port.
+    Query and fragment stay allowed (player embeds carry tokens).
+    A non-string value raises ``LinkError`` too.
+    """
     if not isinstance(value, str):
         raise LinkError("API field u must be a string")
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme not in ("https", "http")
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
+    if parse_http_url(value) is None:
         raise LinkError("Invalid player URL")
     return value
 

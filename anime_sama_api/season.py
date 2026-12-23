@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import get_args
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from httpx import AsyncClient, Response
 
@@ -28,7 +28,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import remove_some_js_comments, split_and_strip
+from .utils import parse_http_url, remove_some_js_comments, split_and_strip
 
 logger = logging.getLogger(__name__)
 
@@ -40,41 +40,30 @@ _Rows = dict[LangId, list[DeferredPlayers]]
 
 
 def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
-    # Validate a catalogue/season page URL.
-    #
-    # Construction used to index/split the raw string, so "" or a short
-    # relative path crashed with a bare IndexError and a host-only URL
-    # silently used the host as the page name. A page URL must be
-    # absolute http(s) with a host and a non-empty path, without query
-    # or fragment (page identity must not carry tracking parameters);
-    # anything else raises a clear ValueError before any client is
-    # created. Returns (url with trailing slash, site_url, segments).
+    # Validate a catalogue/season page URL on top of the shared
+    # parse_http_url rules (absolute http(s), host, no userinfo, no
+    # whitespace/control/backslash, no dot segments, bracketed IPv6
+    # only, valid port). Construction used to index/split the raw
+    # string, so "" or a short relative path crashed with a bare
+    # IndexError and a host-only URL silently used the host as the
+    # page name. A page URL additionally needs a non-empty path,
+    # without query or fragment (page identity must not carry
+    # tracking parameters); anything else raises a clear ValueError
+    # before any client is created. Returns (url with trailing
+    # slash, site_url, segments).
     error = ValueError(
         f"Invalid {owner} URL {url!r}: expected an absolute http(s) URL "
-        "with a host and a non-empty page path, without query or "
-        "fragment, e.g. 'https://example.test/catalogue/<series>/'."
+        "with a host and a non-empty page path, without userinfo, dot "
+        "segments, query or fragment, e.g. "
+        "'https://example.test/catalogue/<series>/'.",
     )
-    if (
-        not isinstance(url, str)
-        or not url
-        or "\\" in url
-        or any(char.isspace() or not char.isprintable() for char in url)
-    ):
-        raise error
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-        _port = parts.port
-    except ValueError:
-        raise error from None
-    segments = [unquote(segment) for segment in parts.path.split("/") if segment]
-    if (
-        parts.scheme not in ("http", "https")
-        or not host
-        or not segments
-        or parts.query
-        or parts.fragment
-    ):
+    parts = parse_http_url(url)
+    segments = (
+        [unquote(segment) for segment in parts.path.split("/") if segment]
+        if parts is not None
+        else []
+    )
+    if parts is None or not segments or parts.query or parts.fragment:
         raise error
     normalized = url if url.endswith("/") else url + "/"
     return normalized, f"{parts.scheme}://{parts.netloc}/", segments
@@ -99,7 +88,9 @@ class Season(OwnedClientMixin):
 
     ``episodes()`` fetches every language page and merges them into
     episodes with deferred player references. Construction raises
-    ``ValueError`` when *url* is not an absolute http(s) page URL.
+    ``ValueError`` when *url* is not an absolute http(s) page URL
+    with a host and a non-empty path, without userinfo, whitespace,
+    dot segments, query or fragment (see ``parse_http_url``).
     """
 
     def __init__(
