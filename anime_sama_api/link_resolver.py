@@ -27,6 +27,12 @@ from .utils import parse_http_url
 # are truncated for the same reason: logs stay readable.
 _MAX_LIEN_IDENTIFIER_DIGITS = 20
 _MAX_COPIED_FIELD_CHARS = 200
+# Episode/player caps: a trapped page inside the body cap could
+# otherwise declare millions of refs, extrapolating to hundreds
+# of MB of rows and a quadratic season merge. Real seasons are
+# far below both bounds.
+_MAX_EPISODES = 10_000
+_MAX_REFS_PER_EPISODE = 64
 
 
 def _bounded_field(value: object) -> str:
@@ -301,11 +307,44 @@ def parse_page(html: str) -> PageData:
     decoder = json.JSONDecoder()
     # A declarator may also follow a comma: var eps1 = [...], eps2 = [...];
     declaration = re.compile(r"(?:\b(?:var|let|const)\s+|,\s*)eps(\d+)\s*=\s*")
+    array_punct = re.compile(r"[,\[\]]")
     pos = 0
     while (match := declaration.search(masked, pos)) is not None:
         digits = match[1].lstrip("0")
         if len(digits) > 9:
             raise LinkError("Invalid episode array")
+        episode = int(digits or "0")
+        if episode not in players and len(players) >= _MAX_EPISODES:
+            raise LinkError(f"Too many episodes in page (limit {_MAX_EPISODES})")
+        # Count commas on the masked view before raw_decode builds
+        # the list: string/comment contents are blanked there, so
+        # commas inside URLs do not count, and a flat array of N
+        # refs has N-1 commas. Nested commas count too, which only
+        # makes an invalid array fail earlier. The scan stops at
+        # the cap, so a trapped array is refused without being
+        # built; depth tracking keeps a nested first element from
+        # hiding the commas after it.
+        start = match.end()
+        while start < len(masked) and masked[start] in " \t\r\n":
+            start += 1
+        if start < len(masked) and masked[start] == "[":
+            depth = 0
+            commas = 0
+            for punct in array_punct.finditer(masked, start):
+                char = punct.group()
+                if char == ",":
+                    commas += 1
+                    if commas >= _MAX_REFS_PER_EPISODE:
+                        raise LinkError(
+                            "Too many player references for episode "
+                            f"{episode} (limit {_MAX_REFS_PER_EPISODE})"
+                        )
+                elif char == "[":
+                    depth += 1
+                else:
+                    depth -= 1
+                    if depth == 0:
+                        break
         # raw_decode reads the JSON array itself, so ';' or ']' inside
         # a quoted URL no longer ends it early (the old [^;]*? regex
         # rejected such arrays). Only a statement terminator may
@@ -319,7 +358,12 @@ def parse_page(html: str) -> PageData:
             raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
-        players[int(digits or "0")] = values
+        if len(values) > _MAX_REFS_PER_EPISODE:
+            raise LinkError(
+                "Too many player references for episode "
+                f"{episode} (limit {_MAX_REFS_PER_EPISODE})"
+            )
+        players[episode] = values
         # Resume after the array so a ", epsN =" inside a quoted URL
         # is not mistaken for a comma declarator.
         pos = end
