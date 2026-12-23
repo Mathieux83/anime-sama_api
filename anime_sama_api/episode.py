@@ -152,6 +152,45 @@ def _sort_and_filter(
     return sorted([player for player in valid if not ban_filter(player)], key=key)
 
 
+# Internal per-reference metadata from the page's ``epsMeta``
+# declaration: reference -> (declared host, deleted state or None).
+# It only ever filters/ranks candidates before resolution; the
+# resolved URL still passes validate_url and the ban check, so a
+# lying declaration cannot smuggle a URL past either.
+_RefMeta = tuple[str, int | None]
+
+
+def _ref_meta(players: Players, reference: str) -> _RefMeta | None:
+    """Declared (host, state) for *reference*, or None when unknown.
+
+    A direct URL reference knows its own host; a deferred ``lien:``
+    reference knows only what ``epsMeta`` declared for it.
+    """
+    if isinstance(players, DeferredPlayers) and players._meta is not None:
+        meta = players._meta.get(reference)
+        if meta is not None:
+            return meta
+    if reference.startswith("lien:"):
+        return None
+    host = host_key(reference)
+    return (host, None) if host is not None else None
+
+
+def _meta_rank(meta: _RefMeta | None, prefer_keys: list[str]) -> int:
+    if meta is None:
+        return len(prefer_keys)
+    host = _configured_host_key(meta[0])
+    return prefer_keys.index(host) if host in prefer_keys else len(prefer_keys)
+
+
+def _meta_dropped(meta: _RefMeta | None, ban_keys: set[str]) -> bool:
+    """True when declared metadata drops the candidate pre-resolution:
+    a deleted state (1/2) or a banned declared host."""
+    if meta is None:
+        return False
+    return meta[1] is not None or _configured_host_key(meta[0]) in ban_keys
+
+
 class Languages(dict[LangId, Players]):
     """Player lists keyed by site language ID (``LangId``).
 
@@ -221,6 +260,12 @@ class Languages(dict[LangId, Players]):
         seen_urls: set[str] = set()
         for language in ordered_languages(prefer_languages, available):
             groups = available.get(language, [])
+            streamed = self._consume_declared(
+                groups, prefer_players, ban_players, seen_urls
+            )
+            if streamed is not None:
+                yield from streamed
+                continue
             if prefer_players:
                 # sort_and_filter([], ...) resolves deferred players
                 # and drops banned/invalid URLs in LangId order; the
@@ -243,6 +288,62 @@ class Languages(dict[LangId, Players]):
                 if url not in seen_urls:
                     seen_urls.add(url)
                     yield url
+
+    @staticmethod
+    def _consume_declared(
+        groups: list[Players],
+        prefer_players: list[str],
+        ban_players: list[str],
+        seen_urls: set[str],
+    ) -> Generator[str] | None:
+        """Lazy candidate stream when ``epsMeta`` metadata is present.
+
+        Returns None (historical collect-then-rank path) when no
+        group carries metadata, or when ``prefer_players`` is set
+        but some candidate's host is undeclared -- ranking those
+        honestly requires resolving them first. Otherwise banned
+        and deleted candidates are dropped without a request, the
+        rest resolve one at a time in preferred order, and the
+        resolved URL still faces the ban check.
+        """
+        if not any(
+            isinstance(players, DeferredPlayers) and players._meta is not None
+            for players in groups
+        ):
+            return None
+        ban_keys = {_configured_host_key(host) for host in ban_players}
+        prefer_keys = [_configured_host_key(host) for host in prefer_players]
+        candidates: list[tuple[Players, str, _RefMeta | None]] = []
+        seen_refs: set[tuple[int, str]] = set()
+        for players in groups:
+            for reference in players:
+                key = (id(players), reference)
+                if not reference or key in seen_refs:
+                    continue
+                seen_refs.add(key)
+                meta = _ref_meta(players, reference)
+                if not _meta_dropped(meta, ban_keys):
+                    candidates.append((players, reference, meta))
+        if prefer_keys and any(meta is None for _, _, meta in candidates):
+            return None
+        if prefer_keys:
+            candidates.sort(key=lambda item: _meta_rank(item[2], prefer_keys))
+
+        def stream() -> Generator[str]:
+            for players, reference, _meta in candidates:
+                if isinstance(players, DeferredPlayers):
+                    resolved = _resolve_references_sync(players, [reference])
+                elif _is_valid_player_url(reference):
+                    resolved = [_rewrite_vidmoly_host(reference)]
+                else:
+                    resolved = []
+                for url in resolved:
+                    if host_key(url) in ban_keys or url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    yield url
+
+        return stream()
 
 
 @dataclass(frozen=True)
@@ -372,12 +473,20 @@ class Episode:
 
 
 class DeferredPlayers(Players):
-    def __init__(self, references: Iterable[str], resolver: LinkResolver) -> None:
+    def __init__(
+        self,
+        references: Iterable[str],
+        resolver: LinkResolver,
+        meta: dict[str, _RefMeta] | None = None,
+    ) -> None:
         # Bypass Players.__init__: deferred references are not player URLs,
         # so the swap must not apply to them; the vidmoly rewriting
         # applies to the resolved URLs at the resolution boundary.
+        # ``meta`` is the page's internal epsMeta declaration for
+        # these references (None when the page declared none).
         list.__init__(self, references)
         self._resolver = resolver
+        self._meta = dict(meta) if meta is not None else None
 
     @property
     def resolver(self) -> LinkResolver:
@@ -404,7 +513,22 @@ class DeferredPlayers(Players):
         Duplicate URLs are dropped, preserving resolution order, before
         ``_sort_and_filter`` runs on the resolved URLs.
         """
-        resolved = _resolve_references_sync(self)
+        ban_keys = {_configured_host_key(host) for host in ban_players}
+        prefer_keys = [_configured_host_key(host) for host in prefer_players]
+        references = [
+            reference
+            for reference in self
+            if not _meta_dropped(_ref_meta(self, reference), ban_keys)
+        ]
+        if prefer_keys and all(
+            _ref_meta(self, reference) is not None for reference in references
+        ):
+            references.sort(
+                key=lambda reference: _meta_rank(
+                    _ref_meta(self, reference), prefer_keys
+                )
+            )
+        resolved = _resolve_references_sync(self, references)
         return _sort_and_filter(resolved, prefer_players, ban_players)
 
 
@@ -412,7 +536,7 @@ def _copy_players(players: Players) -> Players:
     # Order-preserving copy: Players(...) would re-swap the first two
     # URLs and DeferredPlayers must keep its resolver (shared cache).
     if isinstance(players, DeferredPlayers):
-        return DeferredPlayers(list(players), players.resolver)
+        return DeferredPlayers(list(players), players.resolver, players._meta)
     clone = Players()
     list.extend(clone, players)
     return clone
@@ -461,7 +585,9 @@ async def _iter_resolved_urls(
         yield url
 
 
-async def _collect_resolved_urls(players: DeferredPlayers) -> list[str]:
+async def _collect_resolved_urls(
+    players: DeferredPlayers, references: list[str] | None = None
+) -> list[str]:
     """Collect *players*' resolved URLs through an isolated resolver.
 
     The isolated resolver's fresh client is created and closed inside
@@ -473,14 +599,16 @@ async def _collect_resolved_urls(players: DeferredPlayers) -> list[str]:
         return [
             url
             async for url in _iter_resolved_urls(
-                list(players),
+                list(players) if references is None else references,
                 isolated.resolve,
                 describe=lambda reference: f"{safe_url(reference)!r}",
             )
         ]
 
 
-def _resolve_references_sync(players: DeferredPlayers) -> list[str]:
+def _resolve_references_sync(
+    players: DeferredPlayers, references: list[str] | None = None
+) -> list[str]:
     """Run deferred resolution to completion from synchronous code.
 
     Resolution always goes through an isolated resolver with a fresh
@@ -495,10 +623,10 @@ def _resolve_references_sync(players: DeferredPlayers) -> list[str]:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(_collect_resolved_urls(players))
+        return asyncio.run(_collect_resolved_urls(players, references))
 
     def worker() -> list[str]:
-        return asyncio.run(_collect_resolved_urls(players))
+        return asyncio.run(_collect_resolved_urls(players, references))
 
     with ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="deferred-players-resolver"
@@ -580,7 +708,13 @@ async def iter_resolved_players(
     resolver = resolve or resolve_reference
     bans = {_configured_host_key(host) for host in ban_players}
     prefers = list(prefer_players)
-    candidates = list(candidates_for(episode, prefer_languages))
+    # Declared-deleted and declared-banned candidates drop out
+    # before any resolution; undeclared ones resolve as before.
+    candidates = [
+        candidate
+        for candidate in candidates_for(episode, prefer_languages)
+        if not _meta_dropped(_ref_meta(candidate[1], candidate[2]), bans)
+    ]
 
     async def resolve_candidate(
         candidate: tuple[Lang, Players, str],
@@ -592,7 +726,24 @@ async def iter_resolved_players(
         language, _players, reference = candidate
         return f"{episode.name} / {language}: {safe_url(reference)!r}"
 
-    if not prefers:
+    prefer_keys = [_configured_host_key(host) for host in prefers]
+    if not prefers or all(
+        _ref_meta(players, reference) is not None
+        for _language, players, reference in candidates
+    ):
+        # Every host is declared (or no ranking is asked for):
+        # order candidates first, then resolve lazily in that
+        # order -- the first URL costs one resolution, and a
+        # failed preferred candidate falls back to the next.
+        # Language order still wins over hostname preference.
+        if prefers:
+            candidates = sorted(
+                candidates,
+                key=lambda candidate: (
+                    ordered_languages(prefer_languages).index(candidate[0]),
+                    _meta_rank(_ref_meta(candidate[1], candidate[2]), prefer_keys),
+                ),
+            )
         async for url in _iter_resolved_urls(
             candidates, resolve_candidate, describe=describe
         ):

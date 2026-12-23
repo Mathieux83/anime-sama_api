@@ -9,7 +9,7 @@ import json
 import re
 from array import array
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from html.parser import HTMLParser
 from typing import Any, cast, get_args
@@ -23,6 +23,7 @@ from .site_http import (
     error_for_response,
     get_with_retries,
     get_without_downgrade,
+    host_key,
     is_definitive_failure,
     is_redirect_status,
     make_internal_client,
@@ -110,6 +111,13 @@ class PageData:
     # declaration order; None when the declaration is absent or
     # unreadable, so the caller falls back to probing every id.
     languages: tuple[LangId, ...] | None = None
+    # Per-link host/state declared by ``epsMeta`` (link id ->
+    # (host, state)), internal ranking metadata only: state 1/2
+    # marks a deleted video. Empty when absent or unreadable, so
+    # resolution falls back to resolving every reference.
+    link_meta: dict[str, tuple[str, int | None]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 _REGEX_KEYWORDS = {
@@ -1065,6 +1073,104 @@ def _declared_languages(source: str, masked: str) -> tuple[LangId, ...] | None:
     return tuple(declared) or None
 
 
+def _declared_object(
+    source: str, masked: str, name: str, max_commas: int
+) -> dict[str, object] | None:
+    """JSON object declared as ``name = {...}``, or None.
+
+    Same bounds as ``_declared_languages``: located on the masked
+    view (decoys in strings/comments are blanked there), commas
+    counted on the masked view before decoding so an oversized
+    object is refused without being built, and only a statement
+    terminator may follow it. Optional metadata never raises.
+    """
+    match = re.search(
+        rf"(?:\b(?:var|let|const)\s+|,\s*){name}\s*=\s*",
+        masked,
+    )
+    if match is None:
+        return None
+    start = match.end()
+    while start < len(masked) and masked[start] in " \t\r\n":
+        start += 1
+    if start >= len(masked) or masked[start] != "{":
+        return None
+    depth = 0
+    commas = 0
+    closed = False
+    for punct in re.compile(r"[,\[\]{}]").finditer(masked, start):
+        char = punct.group()
+        if char == ",":
+            commas += 1
+            if commas > max_commas:
+                return None
+        elif char in "[{":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                closed = True
+                break
+    if not closed:
+        return None
+    try:
+        values, end = json.JSONDecoder().raw_decode(source, match.end())
+    except (ValueError, RecursionError):
+        return None
+    rest = source[end:].lstrip(" \t\r")
+    if rest and not rest.startswith((";", ",", "\n", "}")):
+        return None
+    return values if isinstance(values, dict) else None
+
+
+def _valid_declared_host(value: object) -> str | None:
+    """Canonical host key for a declared bare hostname, or None."""
+    if not isinstance(value, str) or not value or len(value) > 253:
+        return None
+    if any(char in value for char in "/@:?#[]\\ \t\r\n"):
+        return None
+    return host_key(f"//{value}")
+
+
+def _eps_meta(
+    source: str, masked: str, players: dict[int, list[str]]
+) -> dict[str, tuple[str, int | None]]:
+    """Validated ``epsMeta`` entries for the page's own link ids.
+
+    Only ids the eps arrays actually reference are kept, so the
+    result is bounded by the already-capped reference count; the
+    comma cap (two per referenced id: one inside ``[host, state]``,
+    one between entries, plus slack) refuses a hostile object
+    before it is decoded. Entries with an invalid host, a state
+    outside {1, 2} or any other shape are ignored, never fatal:
+    a lying or unreadable declaration only loses the optimisation.
+    """
+    needed = {
+        ref[5:] for refs in players.values() for ref in refs if ref.startswith("lien:")
+    }
+    if not needed:
+        return {}
+    declared = _declared_object(source, masked, "epsMeta", 2 * len(needed) + 64)
+    if declared is None:
+        return {}
+    meta: dict[str, tuple[str, int | None]] = {}
+    for link_id, entry in declared.items():
+        if link_id not in needed or not isinstance(entry, list):
+            continue
+        if len(entry) not in (1, 2):
+            continue
+        host = _valid_declared_host(entry[0])
+        if host is None:
+            continue
+        state = entry[1] if len(entry) == 2 else None
+        if state is not None and (
+            isinstance(state, bool) or not isinstance(state, int) or state not in (1, 2)
+        ):
+            continue
+        meta[link_id] = (host, state)
+    return meta
+
+
 def parse_page(html: str) -> PageData:
     # Locate declarations on the masked view (string/comment/regex
     # contents blanked); read values from source at the same offsets.
@@ -1148,7 +1254,13 @@ def parse_page(html: str) -> PageData:
         else ""
     )
     final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", masked))
-    return PageData(token, players, final, _declared_languages(source, masked))
+    return PageData(
+        token,
+        players,
+        final,
+        _declared_languages(source, masked),
+        _eps_meta(source, masked, players),
+    )
 
 
 def validate_url(value: object) -> str:

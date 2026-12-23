@@ -31,6 +31,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Player resolution now reads the season page's `epsMeta`
+  declaration (link id -> host, plus a deleted-video state):
+  banned hosts and deleted videos are dropped before any
+  `lien.php` request, and preferred hosts are ranked from the
+  declaration so resolution stays lazy in preferred order (the
+  first URL costs one resolution, with fallback to the next
+  candidate). Absent or unreadable metadata keeps the previous
+  resolve-everything behaviour, and a lying declaration can only
+  degrade the ranking: resolved URLs still pass the usual
+  validation and ban check.
+
 - Season loading no longer probes all nine language ids: one page
   is fetched first (the language named by the season URL,
   otherwise vostfr), its `languesDispo` declaration is read from
