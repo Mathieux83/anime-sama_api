@@ -29,9 +29,9 @@ BDD_HTML = (
     "<script>resetListe();\n\tfinirListe(1);</script>"
 )
 CATALOGUE_HTML = '<script>panneauAnime("Saison 1", "saison1/vostfr");</script>'
-SEARCH_CARD = (
-    '<div class="as-carte" data-url="/catalogue/alpha/" '
-    'data-nom="Alpha" data-img="/alpha.jpg"><h3>Alpha</h3></div>'
+SEARCH_PAGE = (
+    '<html><body><div class="as-carte" data-url="/catalogue/alpha/" '
+    'data-nom="Alpha" data-img="/alpha.jpg"><h3>Alpha</h3></div></body></html>'
 )
 HOMEPAGE = (
     "<html><body><!-- ajouts animes -->"
@@ -47,242 +47,201 @@ HOMEPAGE = (
 )
 
 
-@pytest.mark.asyncio
-async def test_api_302_is_redirect_error_with_redacted_location_and_retried():
-    delays, fake_sleep = make_sleep_recorder()
-    api_hits = []
-
-    def handler(request):
-        if request.url.path == "/api/lien.php":
-            api_hits.append(request)
-            return httpx.Response(
-                302,
-                headers={
-                    "Location": "https://new.example.test/api/lien.php?j=secret-token"
-                },
-                text="redirect-body",
-            )
-        return httpx.Response(200, text=BDD_HTML)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        resolver = LinkResolver(
-            client,
-            "https://example.test/catalogue/alpha/saison1/vostfr/",
-            sleep=fake_sleep,
-        )
-        with pytest.raises(SiteRequestError) as excinfo:
-            await resolver.resolve("lien:101")
-
-    message = str(excinfo.value)
-    assert excinfo.value.status_code == 302
-    assert "https://new.example.test/api/lien.php" in message
-    assert "secret-token" not in message
-    assert "did not return JSON" not in message
-    # A residual 3xx is not definitive: the resolver loop retries it.
-    assert len(api_hits) == 3
-    assert delays == [1, 3]
-
-
-@pytest.mark.asyncio
-async def test_catalogue_redirect_cross_origin_adopts_final_url():
-    _delays, fake_sleep = make_sleep_recorder()
-
-    def handler(request):
-        if request.url.host == "old.example.test":
-            return httpx.Response(
-                302,
-                headers={"Location": "https://new.example.test/catalogue/alpha/"},
-            )
-        return httpx.Response(200, text=CATALOGUE_HTML)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        catalogue = Catalogue(
-            "https://old.example.test/catalogue/alpha/",
-            client=client,
-            sleep=fake_sleep,
-        )
-        seasons = await catalogue.seasons()
-
-    assert catalogue.url == "https://new.example.test/catalogue/alpha/"
-    assert catalogue.site_url == "https://new.example.test/"
-    assert [season.url for season in seasons] == [
-        "https://new.example.test/catalogue/alpha/saison1/"
-    ]
-
-
-@pytest.mark.asyncio
-async def test_catalogue_downgrade_same_host_is_refused_and_not_cached():
-    _delays, fake_sleep = make_sleep_recorder()
+# A route is (match, status, payload): match is space-separated
+# key:value httpx.URL attributes (scheme/host/path/path_suffix);
+# payload is the Location for a 302, a dict for JSON, else text.
+# First match wins; no match is a 404. Returns (handler, requests).
+def _handler(routes):
     requests = []
 
     def handler(request):
         requests.append(request)
-        if request.url.scheme == "https":
-            return httpx.Response(
-                302, headers={"Location": "http://example.test/catalogue/alpha/"}
-            )
-        return httpx.Response(200, text=CATALOGUE_HTML)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        catalogue = Catalogue(
-            "https://example.test/catalogue/alpha/",
-            client=client,
-            sleep=fake_sleep,
-        )
-        with pytest.raises(SiteRequestError, match="downgrade"):
-            await catalogue.page()
-        # Not a definitive failure: the next call re-issues a GET.
-        with pytest.raises(SiteRequestError, match="downgrade"):
-            await catalogue.page()
-
-    assert catalogue.url == "https://example.test/catalogue/alpha/"
-    assert len(requests) == 4
-
-
-@pytest.mark.asyncio
-async def test_season_redirect_cross_origin_adopts_final_url():
-    _delays, fake_sleep = make_sleep_recorder()
-    api_hosts = []
-
-    def handler(request):
-        if request.url.path == "/api/lien.php":
-            api_hosts.append(request.url.host)
-            return httpx.Response(200, json={"u": "https://video.test/101"})
-        if request.url.host == "old.example.test" and request.url.path.endswith(
-            "/vostfr/"
-        ):
-            return httpx.Response(
-                302,
-                headers={
-                    "Location": "https://new.example.test"
-                    "/catalogue/alpha/saison1/vostfr/"
-                },
-            )
-        if request.url.host == "new.example.test" and request.url.path.endswith(
-            "/vostfr/"
-        ):
-            return httpx.Response(200, text=BDD_HTML)
+        for match, status, payload in routes:
+            tokens = (token.split(":", 1) for token in match.split())
+            if all(
+                request.url.path.endswith(value)
+                if key == "path_suffix"
+                else getattr(request.url, key) == value
+                for key, value in tokens
+            ):
+                if status == 302:
+                    return httpx.Response(302, headers={"Location": payload})
+                if isinstance(payload, dict):
+                    return httpx.Response(status, json=payload)
+                return httpx.Response(status, text=payload)
         return httpx.Response(404)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        season = Season(
-            "https://old.example.test/catalogue/alpha/saison1/",
-            client=client,
-            sleep=fake_sleep,
-        )
-        episodes = await season.episodes()
-        resolver = episodes[0].languages["vostfr"].resolver
-        assert resolver is not None
-        assert await resolver.resolve("lien:101") == "https://video.test/101"
-
-    assert season.url == "https://new.example.test/catalogue/alpha/saison1/"
-    assert season.site_url == "https://new.example.test/"
-    assert resolver.page_url == (
-        "https://new.example.test/catalogue/alpha/saison1/vostfr/"
-    )
-    assert api_hosts == ["new.example.test"]
+    return handler, requests
 
 
-@pytest.mark.asyncio
-async def test_season_downgrade_same_host_is_refused():
-    _delays, fake_sleep = make_sleep_recorder()
-
-    def handler(request):
-        if request.url.scheme == "https" and request.url.path.endswith("/vostfr/"):
-            return httpx.Response(
+# (kind, routes, start_url, expected_base); expected_base is only
+# used by the search cases, where cards resolve against it.
+CASES = [
+    pytest.param(
+        "api-302",
+        [
+            (
+                "path:/api/lien.php",
                 302,
-                headers={
-                    "Location": "http://example.test/catalogue/alpha/saison1/vostfr/"
-                },
-            )
-        if request.url.scheme == "http" and request.url.path.endswith("/vostfr/"):
-            return httpx.Response(200, text=BDD_HTML)
-        return httpx.Response(404)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        season = Season(
-            "https://example.test/catalogue/alpha/saison1/",
-            client=client,
-            sleep=fake_sleep,
-        )
-        with pytest.raises(SiteRequestError, match="downgrade"):
-            await season.episodes()
-
-    assert season.url == "https://example.test/catalogue/alpha/saison1/"
-
-
-@pytest.mark.asyncio
-async def test_search_redirect_cross_origin_resolves_cards_against_final_url():
-    _delays, fake_sleep = make_sleep_recorder()
-
-    def handler(request):
-        if request.url.host == "old.example.test":
-            return httpx.Response(
+                "https://new.example.test/api/lien.php?j=secret-token",
+            ),
+            ("", 200, BDD_HTML),
+        ],
+        "https://example.test/catalogue/alpha/saison1/vostfr/",
+        None,
+        id="api-302-redirect-error-redacted-location-retried",
+    ),
+    pytest.param(
+        "catalogue-adopt",
+        [
+            ("host:old.example.test", 302, "https://new.example.test/catalogue/alpha/"),
+            ("", 200, CATALOGUE_HTML),
+        ],
+        "https://old.example.test/catalogue/alpha/",
+        None,
+        id="catalogue-redirect-cross-origin-adopts-final-url",
+    ),
+    pytest.param(
+        "catalogue-downgrade",
+        [
+            ("scheme:https", 302, "http://example.test/catalogue/alpha/"),
+            ("", 200, CATALOGUE_HTML),
+        ],
+        "https://example.test/catalogue/alpha/",
+        None,
+        id="catalogue-downgrade-same-host-refused-not-cached",
+    ),
+    pytest.param(
+        "season-adopt",
+        [
+            ("path:/api/lien.php", 200, {"u": "https://video.test/101"}),
+            (
+                "host:old.example.test path_suffix:/vostfr/",
                 302,
-                headers={
-                    "Location": "https://new.example.test/catalogue/?search=alpha"
-                },
-            )
-        return httpx.Response(200, text=f"<html><body>{SEARCH_CARD}</body></html>")
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        anime_sama = AnimeSama(
-            "https://old.example.test/", client=client, sleep=fake_sleep
-        )
-        results = await anime_sama.search("alpha")
-
-    assert [catalogue.url for catalogue in results] == [
-        "https://new.example.test/catalogue/alpha/"
-    ]
-    assert [catalogue.image_url for catalogue in results] == [
-        "https://new.example.test/alpha.jpg"
-    ]
-
-
-@pytest.mark.asyncio
-async def test_search_downgrade_same_host_cards_keep_https_site_url():
-    _delays, fake_sleep = make_sleep_recorder()
-
-    def handler(request):
-        if request.url.scheme == "https":
-            return httpx.Response(
+                "https://new.example.test/catalogue/alpha/saison1/vostfr/",
+            ),
+            ("host:new.example.test path_suffix:/vostfr/", 200, BDD_HTML),
+        ],
+        "https://old.example.test/catalogue/alpha/saison1/",
+        None,
+        id="season-redirect-cross-origin-adopts-final-url",
+    ),
+    pytest.param(
+        "season-downgrade",
+        [
+            (
+                "scheme:https path_suffix:/vostfr/",
                 302,
-                headers={"Location": "http://example.test/catalogue/?search=alpha"},
-            )
-        return httpx.Response(200, text=f"<html><body>{SEARCH_CARD}</body></html>")
+                "http://example.test/catalogue/alpha/saison1/vostfr/",
+            ),
+            ("scheme:http path_suffix:/vostfr/", 200, BDD_HTML),
+        ],
+        "https://example.test/catalogue/alpha/saison1/",
+        None,
+        id="season-downgrade-same-host-refused",
+    ),
+    pytest.param(
+        "search",
+        [
+            (
+                "host:old.example.test",
+                302,
+                "https://new.example.test/catalogue/?search=alpha",
+            ),
+            ("", 200, SEARCH_PAGE),
+        ],
+        "https://old.example.test/",
+        "https://new.example.test",
+        id="search-redirect-cross-origin-resolves-cards-against-final-url",
+    ),
+    pytest.param(
+        "search",
+        [
+            ("scheme:https", 302, "http://example.test/catalogue/?search=alpha"),
+            ("", 200, SEARCH_PAGE),
+        ],
+        "https://example.test/",
+        "https://example.test",
+        id="search-downgrade-same-host-cards-keep-https-site-url",
+    ),
+    pytest.param(
+        "new-episodes",
+        [
+            ("host:old.example.test", 302, "https://new.example.test/"),
+            ("", 200, HOMEPAGE),
+        ],
+        "https://old.example.test/",
+        None,
+        id="new-episodes-redirect-cross-origin-resolves-cards-against-final",
+    ),
+]
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        anime_sama = AnimeSama("https://example.test/", client=client, sleep=fake_sleep)
-        results = await anime_sama.search("alpha")
 
-    assert [catalogue.url for catalogue in results] == [
-        "https://example.test/catalogue/alpha/"
-    ]
-    assert [catalogue.image_url for catalogue in results] == [
-        "https://example.test/alpha.jpg"
-    ]
-
-
+@pytest.mark.parametrize(("kind", "routes", "start_url", "expected_base"), CASES)
 @pytest.mark.asyncio
-async def test_new_episodes_redirect_cross_origin_resolves_cards_against_final():
-    _delays, fake_sleep = make_sleep_recorder()
-
-    def handler(request):
-        if request.url.host == "old.example.test":
-            return httpx.Response(
-                302, headers={"Location": "https://new.example.test/"}
-            )
-        return httpx.Response(200, text=HOMEPAGE)
+async def test_redirect_semantics(kind, routes, start_url, expected_base):
+    delays, fake_sleep = make_sleep_recorder()
+    handler, requests = _handler(routes)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        anime_sama = AnimeSama(
-            "https://old.example.test/", client=client, sleep=fake_sleep
-        )
-        episodes = await anime_sama.new_episodes(now=datetime(2026, 12, 19, 18, 31))
-
-    assert [episode.page_url for episode in episodes] == [
-        "https://new.example.test/catalogue/alpha/saison1/vostfr/"
-    ]
-    assert [episode.image_url for episode in episodes] == [
-        "https://new.example.test/alpha.jpg"
-    ]
+        if kind == "api-302":
+            resolver = LinkResolver(client, start_url, sleep=fake_sleep)
+            with pytest.raises(SiteRequestError) as excinfo:
+                await resolver.resolve("lien:101")
+            message = str(excinfo.value)
+            assert excinfo.value.status_code == 302
+            assert "https://new.example.test/api/lien.php" in message
+            assert "secret-token" not in message
+            assert "did not return JSON" not in message
+            # A residual 3xx is not definitive: the resolver retries it.
+            assert len([r for r in requests if r.url.path == "/api/lien.php"]) == 3
+            assert delays == [1, 3]
+        elif kind == "catalogue-adopt":
+            catalogue = Catalogue(start_url, client=client, sleep=fake_sleep)
+            seasons = await catalogue.seasons()
+            assert catalogue.url == "https://new.example.test/catalogue/alpha/"
+            assert catalogue.site_url == "https://new.example.test/"
+            assert [s.url for s in seasons] == [
+                "https://new.example.test/catalogue/alpha/saison1/"
+            ]
+        elif kind == "catalogue-downgrade":
+            catalogue = Catalogue(start_url, client=client, sleep=fake_sleep)
+            with pytest.raises(SiteRequestError, match="downgrade"):
+                await catalogue.page()
+            # Not definitive: the next call re-issues a GET.
+            with pytest.raises(SiteRequestError, match="downgrade"):
+                await catalogue.page()
+            assert catalogue.url == start_url
+            assert len(requests) == 4
+        elif kind == "season-adopt":
+            season = Season(start_url, client=client, sleep=fake_sleep)
+            episodes = await season.episodes()
+            resolver = episodes[0].languages["vostfr"].resolver
+            assert resolver is not None
+            assert await resolver.resolve("lien:101") == "https://video.test/101"
+            assert season.url == "https://new.example.test/catalogue/alpha/saison1/"
+            assert season.site_url == "https://new.example.test/"
+            assert resolver.page_url == (
+                "https://new.example.test/catalogue/alpha/saison1/vostfr/"
+            )
+            api_hosts = [r.url.host for r in requests if r.url.path == "/api/lien.php"]
+            assert api_hosts == ["new.example.test"]
+        elif kind == "season-downgrade":
+            season = Season(start_url, client=client, sleep=fake_sleep)
+            with pytest.raises(SiteRequestError, match="downgrade"):
+                await season.episodes()
+            assert season.url == start_url
+        elif kind == "search":
+            anime_sama = AnimeSama(start_url, client=client, sleep=fake_sleep)
+            results = await anime_sama.search("alpha")
+            assert [c.url for c in results] == [f"{expected_base}/catalogue/alpha/"]
+            assert [c.image_url for c in results] == [f"{expected_base}/alpha.jpg"]
+        else:  # new-episodes
+            anime_sama = AnimeSama(start_url, client=client, sleep=fake_sleep)
+            episodes = await anime_sama.new_episodes(now=datetime(2026, 12, 19, 18, 31))
+            assert [e.page_url for e in episodes] == [
+                "https://new.example.test/catalogue/alpha/saison1/vostfr/"
+            ]
+            assert [e.image_url for e in episodes] == [
+                "https://new.example.test/alpha.jpg"
+            ]

@@ -4,10 +4,10 @@
 the whole page: a stray ``page=999999`` outside the pagination (script,
 card, footer link) made ``search`` create 999998 fetch tasks. Only links
 inside the real pagination block (``#list_pagination`` on the site) may
-count, and the last page is capped at a sane bound.
+count, and the last page is capped at a sane bound. The concurrency
+window bound itself is covered by ``test_tour3_vague2_point7.py``;
+here the exact fetched pages and results are the proof.
 """
-
-import asyncio
 
 import httpx
 import pytest
@@ -67,30 +67,8 @@ def _make_handler(page1_html: str, fetched: list[int], max_page: int):
     return handler
 
 
-@pytest.fixture
-def gather_sizes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Record asyncio.gather fan-out; fuse against a task explosion.
-
-    If the regression returns, search() would hand gather ~1M coroutines:
-    the fuse fails the test immediately instead of creating them.
-    """
-    sizes: list[int] = []
-    real_gather = asyncio.gather
-
-    def guarded_gather(*aws, **kwargs):
-        sizes.append(len(aws))
-        if len(aws) > 1000:
-            for aw in aws:
-                aw.close()
-            raise AssertionError(f"gather explosion: {len(aws)} fetch tasks")
-        return real_gather(*aws, **kwargs)
-
-    monkeypatch.setattr(asyncio, "gather", guarded_gather)
-    return sizes
-
-
 @pytest.mark.asyncio
-async def test_search_ignores_page_param_outside_pagination(gather_sizes):
+async def test_search_ignores_page_param_outside_pagination():
     fetched: list[int] = []
     handler = _make_handler(_page1_html(2, 3, trap=True), fetched, max_page=3)
 
@@ -98,7 +76,6 @@ async def test_search_ignores_page_param_outside_pagination(gather_sizes):
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert sorted(fetched) == [1, 2, 3]
-    assert all(size <= 5 for size in gather_sizes)  # bounded window
     assert [catalogue.name for catalogue in results] == [
         "Alpha",
         "Page 2",
@@ -128,9 +105,7 @@ async def test_search_iter_ignores_page_param_outside_pagination():
 
 
 @pytest.mark.asyncio
-async def test_search_without_pagination_block_fetches_only_first_page(
-    gather_sizes,
-):
+async def test_search_without_pagination_block_fetches_only_first_page():
     fetched: list[int] = []
     page1 = "<html><body>" + _card_html("alpha", "Alpha") + TRAP + "</body></html>"
     handler = _make_handler(page1, fetched, max_page=1)
@@ -139,12 +114,11 @@ async def test_search_without_pagination_block_fetches_only_first_page(
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert fetched == [1]
-    assert all(size <= 5 for size in gather_sizes)
     assert [catalogue.name for catalogue in results] == ["Alpha"]
 
 
 @pytest.mark.asyncio
-async def test_search_normal_pagination_unchanged(gather_sizes):
+async def test_search_normal_pagination_unchanged():
     fetched: list[int] = []
     handler = _make_handler(_page1_html(2, 3, 4, 5), fetched, max_page=5)
 
@@ -152,14 +126,13 @@ async def test_search_normal_pagination_unchanged(gather_sizes):
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert sorted(fetched) == [1, 2, 3, 4, 5]
-    assert all(size <= 5 for size in gather_sizes)
     assert [catalogue.name for catalogue in results] == ["Alpha"] + [
         f"Page {page}" for page in range(2, 6)
     ]
 
 
 @pytest.mark.asyncio
-async def test_search_caps_last_page_from_pagination_block(gather_sizes):
+async def test_search_caps_last_page_from_pagination_block():
     fetched: list[int] = []
     handler = _make_handler(_page1_html(2, 999999), fetched, max_page=EXPECTED_CAP)
 
@@ -167,7 +140,6 @@ async def test_search_caps_last_page_from_pagination_block(gather_sizes):
         results = await AnimeSama(SITE_URL, client=client).search("test")
 
     assert sorted(fetched) == list(range(1, EXPECTED_CAP + 1))
-    assert all(size <= 5 for size in gather_sizes)
     assert len(results) == EXPECTED_CAP
 
 
