@@ -4,7 +4,8 @@ import asyncio
 import functools
 import re
 import tomllib
-from collections.abc import Awaitable, Callable, Mapping
+import zlib
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from importlib import metadata
@@ -19,9 +20,13 @@ _BACKOFF_DELAYS = (0.5, 1.0, 2.0)
 _RETRYABLE_STATUSES = (408, 429)
 _RETRY_AFTER_MAX_DELAY = 30.0
 # Site pages and API payloads are HTML/JSON far below this; the cap
-# only stops a hostile or broken response (decompression included)
-# from being loaded whole into memory by every fetch in the seam.
+# only stops a hostile or broken response from being loaded whole
+# into memory by every fetch in the seam. Bodies are decoded in
+# _READ_CHUNK_BYTES pieces and the cap is checked before a piece is
+# kept, so refusing an oversized gzip/deflate body peaks near the
+# cap plus one piece, however large it decompresses to.
 _MAX_RESPONSE_BODY_BYTES = 10 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 
 
 class SiteRequestError(httpx.HTTPError):
@@ -310,6 +315,110 @@ def _error_detail(error: httpx.HTTPError) -> str:
     return detail
 
 
+class _BoundedInflater:
+    """One gzip/deflate layer decoded in bounded pieces.
+
+    httpx's decoders expand a whole raw chunk at once, so neither
+    ``aiter_bytes()`` nor its ``chunk_size`` (which only slices after
+    decoding) bounds decompression memory. ``zlib``'s ``max_length``
+    does: each piece yielded here is at most ``_READ_CHUNK_BYTES``.
+    """
+
+    def __init__(self, encoding: str) -> None:
+        self._encoding = encoding
+        self._first_attempt = True
+        self._decompressor = zlib.decompressobj(
+            zlib.MAX_WBITS | 16 if encoding == "gzip" else zlib.MAX_WBITS
+        )
+
+    def feed(self, data: bytes) -> Iterator[bytes]:
+        while True:
+            try:
+                chunk = self._decompressor.decompress(data, _READ_CHUNK_BYTES)
+            except zlib.error as exc:
+                if self._encoding == "deflate" and self._first_attempt:
+                    # Some servers send raw deflate under the deflate
+                    # name; httpx retries without the zlib wrapper.
+                    self._first_attempt = False
+                    self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    continue
+                raise httpx.DecodingError(str(exc)) from exc
+            self._first_attempt = False
+            data = self._decompressor.unconsumed_tail
+            if chunk:
+                yield chunk
+            if not data and len(chunk) < _READ_CHUNK_BYTES:
+                return
+
+    def flush(self) -> Iterator[bytes]:
+        while True:
+            try:
+                chunk = self._decompressor.flush(_READ_CHUNK_BYTES)
+            except zlib.error as exc:
+                raise httpx.DecodingError(str(exc)) from exc
+            if chunk:
+                yield chunk
+            if len(chunk) < _READ_CHUNK_BYTES:
+                return
+
+
+def _through_inflaters(
+    inflaters: list[_BoundedInflater], data: bytes
+) -> Iterator[bytes]:
+    if not inflaters:
+        if data:
+            yield data
+        return
+    for piece in inflaters[0].feed(data):
+        yield from _through_inflaters(inflaters[1:], piece)
+
+
+def _flush_inflaters(inflaters: list[_BoundedInflater]) -> Iterator[bytes]:
+    if not inflaters:
+        return
+    for piece in inflaters[0].flush():
+        yield from _through_inflaters(inflaters[1:], piece)
+    yield from _flush_inflaters(inflaters[1:])
+
+
+async def _decoded_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Yield *response*'s decoded body in bounded pieces.
+
+    gzip/deflate (the encodings httpx advertises with the declared
+    dependencies, identity included) go through
+    :class:`_BoundedInflater` so decompression memory is bounded by
+    the piece size. Any other encoding keeps httpx's own decoder,
+    sliced to the same piece size; those decoders are optional httpx
+    extras, not dependencies of this package.
+    """
+    if response.is_stream_consumed:
+        # Already read (httpx decoded it eagerly, e.g. a test double
+        # built with content=...): slice what is already in memory.
+        content = response.content
+        for start in range(0, len(content), _READ_CHUNK_BYTES):
+            yield content[start : start + _READ_CHUNK_BYTES]
+        return
+    encodings = [
+        value.strip().lower()
+        for value in response.headers.get_list("content-encoding", split_commas=True)
+    ]
+    if any(encoding not in {"gzip", "deflate", "identity"} for encoding in encodings):
+        async for chunk in response.aiter_bytes(chunk_size=_READ_CHUNK_BYTES):
+            yield chunk
+        return
+    # Decode in reverse order of application, like httpx's MultiDecoder.
+    inflaters = [
+        _BoundedInflater(encoding)
+        for encoding in reversed(encodings)
+        if encoding != "identity"
+    ]
+    async for raw in response.aiter_raw(chunk_size=_READ_CHUNK_BYTES):
+        for chunk in _through_inflaters(inflaters, raw):
+            yield chunk
+    for chunk in _flush_inflaters(inflaters):
+        yield chunk
+
+
 async def _read_capped(response: httpx.Response, url: str) -> httpx.Response:
     """Read *response*'s body up to the cap; return a detached response.
 
@@ -322,9 +431,8 @@ async def _read_capped(response: httpx.Response, url: str) -> httpx.Response:
     """
     chunks: list[bytes] = []
     total = 0
-    async for chunk in response.aiter_bytes():
-        total += len(chunk)
-        if total > _MAX_RESPONSE_BODY_BYTES:
+    async for chunk in _decoded_chunks(response):
+        if total + len(chunk) > _MAX_RESPONSE_BODY_BYTES:
             error = SiteRequestError(
                 f"Request to {_safe_url(url)} returned a response body "
                 f"larger than {_MAX_RESPONSE_BODY_BYTES} bytes; "
@@ -333,6 +441,7 @@ async def _read_capped(response: httpx.Response, url: str) -> httpx.Response:
             )
             error.status_code = response.status_code
             raise error
+        total += len(chunk)
         chunks.append(chunk)
     headers = httpx.Headers(response.headers)
     headers.pop("content-length", None)

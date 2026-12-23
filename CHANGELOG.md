@@ -122,6 +122,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The 10 MiB response-body cap now bounds decompression memory
+  (tour 4 vague 1 point 4): gzip/deflate bodies are decoded in
+  64 KiB pieces and the cap is checked before a piece is kept, so
+  a 50 MiB gzip body is refused peaking near the cap (10.3 MiB
+  measured) instead of expanding whole in memory first (116 MiB
+  peak measured before). Normal bodies, including raw deflate and
+  stacked encodings, are unchanged.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the
