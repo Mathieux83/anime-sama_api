@@ -130,6 +130,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A fake `var eps1 = [...]` after a line-start `-->` no longer
+  overwrites the real episode array (revue 5 point 3): `-->` is a
+  JavaScript single-line comment (Annex B HTML-like comment) when
+  only whitespace or comments precede it on the line, the exact
+  counterpart of the `<!--` opener; the bdd tokenizer now blanks
+  it to end of line in both views. A `-->` inside a string,
+  template literal or regex, in an episode URL, or
+  mid-expression (`a --> b`, decrement then greater-than) is
+  preserved.
 - Card origins and public URLs now share one canonical host
   (tour 5 vague 3 point 9): a same-origin card spelled with the
   DNS root dot (`example.test.`) was skipped as cross-origin

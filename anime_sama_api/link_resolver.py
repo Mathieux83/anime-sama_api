@@ -204,6 +204,10 @@ def _js_blank_spans(
     size = len(source)
     i = 0
     regex_allowed = True
+    # True while only whitespace/comments precede on the current
+    # line: a "-->" there is an HTML-like close comment (Annex B),
+    # not the "--" + ">" operator pair.
+    line_clean = True
     # Stack: "template" inside a template literal, or the brace depth
     # of a ${...} interpolation (code mode) as an int.
     stack: list[str | int] = []
@@ -216,6 +220,7 @@ def _js_blank_spans(
     while i < size:
         char = source[i]
         if stack and stack[-1] == "template":
+            line_clean = False
             if char == "\\":
                 blank(i, min(i + 2, size))
                 i += 2
@@ -232,11 +237,16 @@ def _js_blank_spans(
                 i += 1
             continue
         if char.isspace():
+            if char in "\n\r":
+                line_clean = True
             i += 1
             continue
-        # "//" and the JS HTML-like "<!--" both comment to end of
-        # line (the latter does not wait for a closing "-->").
-        if source.startswith(("//", "<!--"), i):
+        # "//", the JS HTML-like "<!--" (which does not wait for a
+        # closing "-->"), and a line-start "-->" all comment to
+        # end of line.
+        if source.startswith(("//", "<!--"), i) or (
+            line_clean and source.startswith("-->", i)
+        ):
             end = source.find("\n", i)
             end = size if end == -1 else end
             blank(i, end, both=True)
@@ -250,8 +260,11 @@ def _js_blank_spans(
                 blank(i, size, both=True)
                 break
             blank(i, end + 2, both=True)
+            if source.find("\n", i, end) != -1 or (source.find("\r", i, end) != -1):
+                line_clean = True
             i = end + 2
             continue
+        line_clean = False
         if char in "\"'":
             j = i + 1
             while j < size:
