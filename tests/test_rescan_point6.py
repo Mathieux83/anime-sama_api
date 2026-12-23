@@ -6,7 +6,9 @@ query, fragment or userinfo, or as part of a longer hostname
 (``vidmoly.to.evil.test``, ``sub.vidmoly.to``), was rewritten
 too, corrupting the URL. Only an exact ``vidmoly.to`` hostname
 becomes ``vidmoly.net`` now; the rest of the URL is preserved
-byte for byte.
+byte for byte. Only valid http(s) player URLs survive ``Players``
+construction (vague 1 point 3), so the cases below are all valid
+URLs; invalid ones are dropped, covered by test_vague1_point3.
 """
 
 import pytest
@@ -23,12 +25,7 @@ from anime_sama_api.episode import Players
             "https://vidmoly.net/embed/vidmoly.to?next=vidmoly.to#vidmoly.to",
         ),
         ("https://vidmoly.to:8443/embed/abc", "https://vidmoly.net:8443/embed/abc"),
-        (
-            "https://vidmoly.to@vidmoly.to/embed/abc",
-            "https://vidmoly.to@vidmoly.net/embed/abc",
-        ),
         ("https://VIDMOLY.TO/embed/abc", "https://vidmoly.net/embed/abc"),
-        ("//vidmoly.to/embed/abc", "//vidmoly.net/embed/abc"),
     ],
 )
 def test_exact_vidmoly_to_hostname_rewritten(url, expected):
@@ -44,10 +41,7 @@ def test_exact_vidmoly_to_hostname_rewritten(url, expected):
         "https://evil.test/vidmoly.to/embed/abc",
         "https://evil.test/?next=https://vidmoly.to/embed/abc",
         "https://evil.test/#vidmoly.to",
-        "https://vidmoly.to@evil.test/embed/abc",
         "https://vidmoly.net/embed/abc",
-        "https://[vidmoly.to/embed/abc",
-        "vidmoly.to/embed/abc",
     ],
 )
 def test_vidmoly_to_outside_exact_hostname_untouched(url):

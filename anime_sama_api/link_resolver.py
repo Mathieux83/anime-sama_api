@@ -12,8 +12,10 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .site_http import (
+    SiteRequestError,
     error_for_response,
     get_with_retries,
+    is_definitive_failure,
     is_redirect_status,
     make_internal_client,
 )
@@ -75,13 +77,16 @@ def parse_page(html: str) -> PageData:
     for match in re.finditer(
         r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*(\[[^;]*?\])\s*;", source, re.DOTALL
     ):
+        digits = match[1].lstrip("0")
+        if len(digits) > 9:
+            raise LinkError("Invalid episode array")
         try:
             values = json.loads(match[2])
         except ValueError as exc:
             raise LinkError("Unsupported episode array syntax (expected JSON)") from exc
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
-        players[int(match[1])] = values
+        players[int(digits or "0")] = values
     if not players:
         raise LinkError(
             "No inline epsN arrays found; page unavailable or format changed"
@@ -277,6 +282,10 @@ class LinkResolver:
                     raise LinkError("API error: " + str(error))
             except LinkError:
                 raise
+            except SiteRequestError as exc:
+                # A definitive failure (e.g. 404) cannot heal: no retry.
+                if attempt == 2 or is_definitive_failure(exc.status_code or 0):
+                    raise
             except Exception:
                 if attempt == 2:
                     raise

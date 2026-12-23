@@ -108,21 +108,36 @@ class Catalogue(OwnedClientMixin):
         """Return the seasons linked from the catalogue page."""
         page_without_comments = remove_some_js_comments(string=await self.page())
 
-        seasons = re.findall(
+        seasons: list[Season] = []
+        for name, link in re.findall(
             r'panneauAnime\("(.+?)", *"(.+?)(?:vostfr|vf)"\);?', page_without_comments
-        )
-
-        seasons = [
-            Season(
-                url=self.url + link,
-                name=name,
-                series_name=self.name,
-                client=self.client,
-                sleep=self._sleep,
-            )
-            for name, link in seasons
-        ]
-
+        ):
+            segments = link.removesuffix("/").split("/")
+            if any(char in link for char in ":\\?#") or any(
+                segment in ("", ".", "..") for segment in segments
+            ):
+                logger.warning(
+                    "seasons: skipping non-relative season link %r on %s",
+                    link,
+                    self.url,
+                )
+                continue
+            try:
+                seasons.append(
+                    Season(
+                        url=self.url + link,
+                        name=name,
+                        series_name=self.name,
+                        client=self.client,
+                        sleep=self._sleep,
+                    )
+                )
+            except ValueError:
+                logger.warning(
+                    "seasons: skipping invalid season link %r on %s",
+                    link,
+                    self.url,
+                )
         return seasons
 
     async def _info_values(self) -> dict[str, list[str]]:
