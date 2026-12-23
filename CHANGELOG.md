@@ -147,8 +147,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   hostile page far above the real structure.
 - Python 3.11/3.12 compatibility restored: `array.clear()`
   (Python 3.13+) in the HTML script scanner is replaced by
-  `del spans[:]`, so the declared `requires-python >= 3.11`
-  holds again (CI was red on every 3.11/3.12 job).
+  `del spans[:]`, and `array[int]` annotations (subscriptable at
+  runtime only from Python 3.12) are postponed with
+  `from __future__ import annotations`, so the declared
+  `requires-python >= 3.11` holds again (CI was red on every
+  3.11/3.12 job).
 - A fake `var eps1 = [...]` after a line-start `-->` no longer
   overwrites the real episode array (revue 5 point 3): `-->` is a
   JavaScript single-line comment (Annex B HTML-like comment) when

@@ -1,5 +1,9 @@
 """Inline episode references and Anime-Sama link API. No JavaScript execution."""
 
+# array[int] annotations: array is only subscriptable at runtime
+# from Python 3.12; postponed evaluation keeps 3.11 working.
+from __future__ import annotations
+
 import asyncio
 import json
 import re
@@ -1129,7 +1133,7 @@ class LinkResolver:
         self._sleep = sleep
         self._client_factory = client_factory
 
-    def isolated(self) -> "LinkResolver":
+    def isolated(self) -> LinkResolver:
         """Return a resolver safe to use from another event loop.
 
         The clone carries the same ``page_url``, parsed page data and
