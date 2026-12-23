@@ -358,7 +358,17 @@ class Season(OwnedClientMixin):
             refs = [a[index] if index < len(a) else "" for a in arrays]
             if not data.final_order and len(refs) > 1:
                 refs[0], refs[1] = (refs[1], refs[0])
-            rows.append(DeferredPlayers([r for r in refs if r], resolver))
+            kept = [r for r in refs if r]
+            meta = (
+                {
+                    ref: data.link_meta[ref[5:]]
+                    for ref in kept
+                    if ref.startswith("lien:") and ref[5:] in data.link_meta
+                }
+                if data.link_meta or data.host_infos
+                else None
+            )
+            rows.append(DeferredPlayers(kept, resolver, meta, data.host_infos or None))
         return rows
 
     def _map_vostfr_flag_to_missing_language(
