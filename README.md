@@ -147,12 +147,22 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`Catalogue.page()` and `Catalogue.seasons()` cache their result,
-like `Season.episodes()`: plain calls serve the cache without a
-new request. Pass `refresh=True` (for example
-`await catalogues[0].seasons(refresh=True)`) to refetch and
-replace the cached page or seasons; a failed refresh drops the
-stale cache instead of serving it.
+`Catalogue.page()` caches the catalogue page HTML: once it is
+fetched, plain `page()` and `seasons()` calls issue no new request.
+`seasons()` itself caches nothing: it reparses the cached page on
+every call and returns a new list of new `Season` objects each time,
+so a returned season's own episode cache does not carry over to the
+next `seasons()` call. `Season.episodes()` likewise caches its
+language pages, not the `Episode` objects it returns. Pass
+`refresh=True` (for example
+`await catalogues[0].seasons(refresh=True)`) to drop the cached page
+(or remembered definitive failure) and refetch it;
+`seasons(refresh=True)` then rebuilds the seasons from the fresh
+page. A failed refresh never serves the stale page: a definitive
+failure (4xx except 408/429) is remembered and re-raised by plain
+calls without a new request until the next refresh, while a failure
+that is not definitive is not remembered, so the next plain call
+retries.
 
 `find_site_url()` resolves the current Anime-Sama domain through the
 provider (`https://anime-sama.pw/` by default), so your code does not
