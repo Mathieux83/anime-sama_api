@@ -108,6 +108,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Season episode names no longer truncate silently (tour 3 vague 2
+  point 6): a `resetListe` block contributing no name while player
+  rows exist now isolates that language with a warning, like an
+  unreadable names block, and raises `EpisodeDataUnavailableError`
+  when no language contributes, instead of returning no episodes.
+  A name/player count mismatch warns naming both counts and pairs
+  only up to the shorter list, without inventing episode names for
+  extra rows or player-less episodes for extra names.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of

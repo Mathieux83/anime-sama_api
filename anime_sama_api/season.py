@@ -562,7 +562,10 @@ class Season(OwnedClientMixin):
         Language pages are cached (see ``get_all_pages``); pass
         ``refresh=True`` to explicitly invalidate and refetch. A
         language whose episode names cannot be parsed is skipped
-        with a warning while another language contributes episodes.
+        with a warning while another language contributes episodes;
+        empty names with player rows isolate it the same way, and a
+        name/player count mismatch warns with both counts and pairs
+        only up to the shorter list.
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``
@@ -579,10 +582,11 @@ class Season(OwnedClientMixin):
         number_of_episodes_max = max(
             len(episodes_page) for episodes_page in players_list
         )
-        # A language whose episode names are unreadable (missing or
-        # malformed resetListe block) is isolated like a page without
-        # bdd data: skipped with a warning while another language can
-        # contribute episodes; its error only propagates when none can.
+        # A language whose episode names are unreadable (missing,
+        # malformed or empty resetListe block while player rows
+        # exist) is isolated like a page without bdd data: skipped
+        # with a warning while another language can contribute
+        # episodes; its error only propagates when none can.
         usable: list[tuple[SeasonLangPage, list[str], list[DeferredPlayers]]] = []
         failures: list[tuple[SeasonLangPage, EpisodeDataUnavailableError]] = []
         for page, episodes_page in zip(pages, players_list):
@@ -593,7 +597,24 @@ class Season(OwnedClientMixin):
             except EpisodeDataUnavailableError as exc:
                 failures.append((page, exc))
             else:
-                usable.append((page, names, episodes_page))
+                if not names and episodes_page:
+                    # resetListe present but contributing no call:
+                    # the names are as unreadable as a missing
+                    # block, so isolate the language instead of
+                    # letting zip drop its player rows in silence.
+                    page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+                    failures.append(
+                        (
+                            page,
+                            EpisodeDataUnavailableError(
+                                f"Could not find episode names for "
+                                f"{self.series_name} - {self.name} "
+                                f"({page_url})."
+                            ),
+                        )
+                    )
+                else:
+                    usable.append((page, names, episodes_page))
         if failures:
             if not any(names and players for _, names, players in usable):
                 raise failures[0][1]
@@ -612,6 +633,23 @@ class Season(OwnedClientMixin):
                     )
                     for page, _names, players in usable
                 ]
+        for page, names, players in usable:
+            if len(names) != len(players):
+                # zip in _extend_episodes pairs only the shorter
+                # list: say so with both counts instead of dropping
+                # the excess names/rows silently. No names are
+                # invented for extra rows and no player-less
+                # episodes are created for extra names.
+                page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
+                logger.warning(
+                    "Episode name/player count mismatch (%s): %d "
+                    "episode names for %d player rows; pairing the "
+                    "first %d.",
+                    page_url,
+                    len(names),
+                    len(players),
+                    min(len(names), len(players)),
+                )
         episodes: list[tuple[str, Languages]] = reduce(
             self._extend_episodes, usable, []
         )
