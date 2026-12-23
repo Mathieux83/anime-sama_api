@@ -129,6 +129,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The legacy catalogue regex fallback is removed: card parsing
   is the live markup, and a page without cards now returns no
   catalogue instead of matching stale markup.
+- `{release_year_parentheses}` now renders `Naruto (2002)`; URL-derived
+  names are percent-decoded (`mon anime`, not `mon%20anime`).
 
 ## [0.4.2.1] - 2026-12-20
 
