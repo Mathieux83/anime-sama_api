@@ -278,6 +278,9 @@ def download(
                         break
                 except _DownloadStopped:
                     return False
+                except OSError as exception:
+                    logger.error("Could not download %s: %s", episode.name, exception)
+                    break
                 except DownloadError as exception:
                     match reaction_to(exception.msg):
                         case "continue":

@@ -105,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         URLError,
         PlayerLaunchError,
         config_module.ConfigError,
+        OSError,
+        ValueError,
     ) as exc:
         console.print("Error: " + str(exc), style="red", markup=False)
         return 1
