@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from ast import literal_eval
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -683,15 +684,25 @@ class Season(OwnedClientMixin):
         This function is intended to be used with reduce.
         """
         page, names, players_list = new
+        # Index the remaining positions per name (FIFO) so each lookup
+        # is O(1): rescanning and re-slicing ``current`` for every new
+        # name was quadratic at the 10 000-name cap. Positions already
+        # emitted (< curr_done) are dropped lazily on lookup, which
+        # preserves order and duplicate consumption exactly.
+        remaining: dict[str, deque[int]] = {}
+        for pos, (name_current, _languages) in enumerate(current):
+            remaining.setdefault(name_current, deque()).append(pos)
         fusion = []
         curr_done = 0
         for name_new, players in zip(names, players_list):
-            for pos, (name_current, languages) in enumerate(current[curr_done:]):
-                if name_new == name_current:
-                    languages[page.lang_id] = players
-                    fusion.extend(current[curr_done : curr_done + pos + 1])
-                    curr_done += pos + 1
-                    break
+            positions = remaining.get(name_new)
+            while positions and positions[0] < curr_done:
+                positions.popleft()
+            if positions:
+                pos = positions.popleft()
+                current[pos][1][page.lang_id] = players
+                fusion.extend(current[curr_done : pos + 1])
+                curr_done = pos + 1
             else:
                 fusion.append((name_new, Languages({page.lang_id: players})))
         fusion.extend(current[curr_done:])

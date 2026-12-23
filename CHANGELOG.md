@@ -122,6 +122,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Merging episode names across languages is now linear (tour 4
+  vague 2 point 9): `Season._extend_episodes` rescanned and
+  re-sliced the remaining episodes for every new name, so 8 000
+  unmatched names took ~2.25 s despite the 10 000-name cap. It now
+  indexes the remaining positions per name, preserving order and
+  duplicate consumption exactly.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
