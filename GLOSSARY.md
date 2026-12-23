@@ -5,9 +5,10 @@ Terms used in this project's code, tests, and changelog.
 ## Provider
 
 The stable entry point used to locate Anime-Sama:
-`https://anime-sama.pw/` by default (the `provider_url` config key).
-The provider page links to the current site, so clients resolve the
-site URL through it instead of hard-coding a domain that may move.
+`https://anime-sama.pw/` by default (the default `provider_url`,
+not a user configuration key). The provider page links to the
+current site, so clients resolve the site URL through it instead
+of hard-coding a domain that may move.
 See `find_site_url` in `anime_sama_api/top_level.py`.
 
 ## Transfer page

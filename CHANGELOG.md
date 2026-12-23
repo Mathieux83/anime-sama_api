@@ -8,20 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The user `config.toml` is now minimal (audit point 11): it only
-  contains `config_version`, `prefer_languages`, `download_path`,
+- The user `config.toml` is now minimal (audit point 11): only
+  `config_version`, `prefer_languages`, `download_path`,
   `episode_path`, `download`, `show_players` and
-  `internal_player_command`. Every other setting lives in the
-  packaged defaults and is applied in memory only, instead of being
-  written to (and kept in sync in) your file. On the first launch
-  after updating, an existing configuration file is migrated once
-  to this format: your values for the settings above are preserved,
-  and the original file is saved first as a dated `.bak` backup. A
-  configuration file that is already up to date is never rewritten.
-  If the file is corrupted (for example, invalid TOML), it is saved
-  as a dated `.bak` backup, the default values are used, and a
-  warning is printed. A minimal default file is still created on
-  first launch.
+  `internal_player_command` remain. Former keys (`max_retry_time`,
+  `format`, `format_sort`, `url`, `provider_url`,
+  `[concurrent_downloads]`, `[players_hostname]`) are dropped and
+  replaced by built-in constants applied in memory only; there is
+  no packaged defaults file. A legacy file is migrated once on
+  first launch after updating (kept values preserved, original
+  saved as a dated `.bak` backup); an up-to-date file is never
+  rewritten, a corrupted one is backed up and replaced by a clean
+  minimal default with a warning, and a minimal default is created
+  on first launch.
 - **Breaking:** the CLI no longer reads a `./config.toml` in the
   current directory; only the system config directory is read. A
   local file could set `internal_player_command` and get an
@@ -96,9 +95,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   site URL passed without one no longer builds a malformed
   search URL such as `https://example.testcatalogue/`
   (rescan point 12).
-- `[players_hostname] prefers` is now honoured when downloading
-  and playing: preferred hostnames rank the resolved URLs of each
-  language instead of being accepted and ignored.
+- The built-in preferred player hostnames now rank resolved URLs
+  when downloading and playing instead of being ignored; the
+  ranking is a constant, not a `[players_hostname]` setting.
 - CLI selections are bounded: out-of-range picks, empty ranges
   and reversed ranges re-prompt instead of being accepted, and
   range selections come back in ascending order.
@@ -112,12 +111,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the in-flight yt-dlp download (aborted at the next progress
   report) and wakes the retry backoff instead of sleeping
   through it for up to ~512 s.
-- Config value types are validated at load: a wrongly typed
-  value (`download = "false"`, `video = "5"`, an unknown
-  `[players_hostname]` key, an `episode_path` with an unknown
-  placeholder) now fails immediately with a `ConfigError` naming
-  the field, instead of misbehaving or crashing later. Existing
-  user values are preserved; see the one-time migration above.
+- Config value types are validated at load: a wrongly typed kept
+  value (`download = "false"`, an `episode_path` with an unknown
+  placeholder) fails immediately with a `ConfigError` naming the
+  field, instead of misbehaving or crashing later. Removed and
+  unknown keys in a legacy file do not fail: migration drops them
+  (see above).
 - Percent signs in episode names are escaped in the yt-dlp
   output template, so a name like `100%` no longer corrupts the
   output path.
