@@ -164,12 +164,13 @@ class Season(OwnedClientMixin):
             remove_some_js_comments(mapping["vostfr"].html),
             re.DOTALL | re.IGNORECASE,
         )
-        if matches and matches[0] in flagid2lang:
-            for target in lang2ids[flagid2lang[matches[0]]]:
-                if target not in mapping:
-                    pages.append(replace(mapping["vostfr"], lang_id=target))
-                    rows[target] = list(rows["vostfr"])
-                    break
+        flag = matches[0].lower() if matches else ""
+        if flag in flagid2lang:
+            targets = lang2ids[flagid2lang[flag]]  # type: ignore[index]
+            if not any(target in mapping for target in targets):
+                target = targets[0]
+                pages.append(replace(mapping["vostfr"], lang_id=target))
+                rows[target] = list(rows["vostfr"])
 
     async def get_all_pages(self, *, refresh: bool = False) -> list[SeasonLangPage]:
         """Fetch every language page that carries usable episode data.
