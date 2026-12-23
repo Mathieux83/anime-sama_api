@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import httpx
 
@@ -19,6 +19,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
+from .utils import parse_http_url
 
 
 class LinkError(RuntimeError):
@@ -74,16 +75,22 @@ def parse_page(html: str) -> PageData:
         r"\b(?:var|let|const)\s+epsJeton\s*=\s*([\"'])(.*?)\1", source, re.DOTALL
     )
     players: dict[int, list[str]] = {}
-    for match in re.finditer(
-        r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*(\[[^;]*?\])\s*;", source, re.DOTALL
-    ):
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*", source):
         digits = match[1].lstrip("0")
         if len(digits) > 9:
             raise LinkError("Invalid episode array")
+        # raw_decode reads the JSON array itself, so ';' or ']' inside
+        # a quoted URL no longer ends it early (the old [^;]*? regex
+        # rejected such arrays). Only a statement terminator may
+        # follow: ';', a newline (ASI), '}' or the end of the script.
         try:
-            values = json.loads(match[2])
+            values, end = decoder.raw_decode(source, match.end())
         except ValueError as exc:
             raise LinkError("Unsupported episode array syntax (expected JSON)") from exc
+        rest = source[end:].lstrip(" \t\r")
+        if rest and not rest.startswith((";", "\n", "}")):
+            raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
         players[int(digits or "0")] = values
@@ -102,15 +109,17 @@ def parse_page(html: str) -> PageData:
 
 
 def validate_url(value: object) -> str:
+    """Return *value* when it is a usable player URL, else LinkError.
+
+    Applies the shared ``parse_http_url`` rules: absolute http(s)
+    with a host, no userinfo, no whitespace/control/backslash, no
+    ``.``/``..`` path segments, bracketed IPv6 only, valid port.
+    Query and fragment stay allowed (player embeds carry tokens).
+    A non-string value raises ``LinkError`` too.
+    """
     if not isinstance(value, str):
         raise LinkError("API field u must be a string")
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme not in ("https", "http")
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
+    if parse_http_url(value) is None:
         raise LinkError("Invalid player URL")
     return value
 

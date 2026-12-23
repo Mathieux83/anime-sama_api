@@ -80,17 +80,17 @@ current directory is ignored, so running the CLI from a folder
 someone else prepared cannot change your settings (for example the
 player command).
 
-Every other setting lives in the defaults packaged with the CLI and
-is applied in memory only; it is not written to your file.
+Every other setting is a built-in constant in the code, applied
+in memory only; there is no packaged defaults file to edit.
 
 If you already have a configuration file from an older version, the
 first launch after updating migrates it once to this minimal
-format: your values for the settings above are kept, and the
-original file is saved next to it as a dated `.bak` backup before
-anything is rewritten. A file that is already up to date is never
-rewritten. If the file is corrupted (for example, invalid TOML), it
-is saved as a dated `.bak` backup, the CLI falls back to the
-default values, and a warning is printed.
+format: your values for the settings above are kept, any other
+keys are dropped, and the original file is saved next to it as a
+dated `.bak` backup before anything is rewritten. A file that is
+already up to date is never rewritten. If the file is corrupted
+(for example, invalid TOML), it is saved as a dated `.bak` backup,
+replaced by a clean minimal default, and a warning is printed.
 
 Main settings in the file:
 

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import get_args
-from urllib.parse import urlsplit
+from urllib.parse import unquote
 
 from httpx import AsyncClient, Response
 
@@ -28,7 +28,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import remove_some_js_comments, split_and_strip
+from .utils import parse_http_url, remove_some_js_comments
 
 logger = logging.getLogger(__name__)
 
@@ -36,43 +36,34 @@ logger = logging.getLogger(__name__)
 # hide latency, low enough to avoid inviting HTTP 429s.
 _LANGUAGE_PAGE_CONCURRENCY = 5
 
+_Rows = dict[LangId, list[DeferredPlayers]]
+
 
 def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
-    # Validate a catalogue/season page URL.
-    #
-    # Construction used to index/split the raw string, so "" or a short
-    # relative path crashed with a bare IndexError and a host-only URL
-    # silently used the host as the page name. A page URL must be
-    # absolute http(s) with a host and a non-empty path, without query
-    # or fragment (page identity must not carry tracking parameters);
-    # anything else raises a clear ValueError before any client is
-    # created. Returns (url with trailing slash, site_url, segments).
+    # Validate a catalogue/season page URL on top of the shared
+    # parse_http_url rules (absolute http(s), host, no userinfo, no
+    # whitespace/control/backslash, no dot segments, bracketed IPv6
+    # only, valid port). Construction used to index/split the raw
+    # string, so "" or a short relative path crashed with a bare
+    # IndexError and a host-only URL silently used the host as the
+    # page name. A page URL additionally needs a non-empty path,
+    # without query or fragment (page identity must not carry
+    # tracking parameters); anything else raises a clear ValueError
+    # before any client is created. Returns (url with trailing
+    # slash, site_url, segments).
     error = ValueError(
         f"Invalid {owner} URL {url!r}: expected an absolute http(s) URL "
-        "with a host and a non-empty page path, without query or "
-        "fragment, e.g. 'https://example.test/catalogue/<series>/'."
+        "with a host and a non-empty page path, without userinfo, dot "
+        "segments, query or fragment, e.g. "
+        "'https://example.test/catalogue/<series>/'.",
     )
-    if (
-        not isinstance(url, str)
-        or not url
-        or "\\" in url
-        or any(char.isspace() or not char.isprintable() for char in url)
-    ):
-        raise error
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-        _port = parts.port
-    except ValueError:
-        raise error from None
-    segments = [segment for segment in parts.path.split("/") if segment]
-    if (
-        parts.scheme not in ("http", "https")
-        or not host
-        or not segments
-        or parts.query
-        or parts.fragment
-    ):
+    parts = parse_http_url(url)
+    segments = (
+        [unquote(segment) for segment in parts.path.split("/") if segment]
+        if parts is not None
+        else []
+    )
+    if parts is None or not segments or parts.query or parts.fragment:
         raise error
     normalized = url if url.endswith("/") else url + "/"
     return normalized, f"{parts.scheme}://{parts.netloc}/", segments
@@ -89,12 +80,17 @@ class SeasonLangPage:
     episodes_js: str = ""
 
 
+_LoadedPages = tuple[list[SeasonLangPage], _Rows]
+
+
 class Season(OwnedClientMixin):
     """One season of a catalogue, identified by its page URL.
 
     ``episodes()`` fetches every language page and merges them into
     episodes with deferred player references. Construction raises
-    ``ValueError`` when *url* is not an absolute http(s) page URL.
+    ``ValueError`` when *url* is not an absolute http(s) page URL
+    with a host and a non-empty path, without userinfo, whitespace,
+    dot segments, query or fragment (see ``parse_http_url``).
     """
 
     def __init__(
@@ -111,7 +107,8 @@ class Season(OwnedClientMixin):
         self.series_name = series_name or (segments[-2] if len(segments) > 1 else "")
         self._init_client(client)
         self._sleep = sleep
-        self._api_rows: dict[LangId, list[DeferredPlayers]] = {}
+        self._load_lock = asyncio.Lock()
+        self._pages_cache: _LoadedPages | None = None
 
     async def _fetch_language_page(self, lang_id: LangId) -> Response | None:
         """Fetch one language page through the seam; None means absent.
@@ -121,12 +118,13 @@ class Season(OwnedClientMixin):
         naming the Retry-After header; any other error status or a
         residual 3xx raises the seam's SiteRequestError. Exhausted
         5xx/transport failures raise SiteRequestError from the seam.
+        A 410 (Gone) is absent like a 404; a 403 stays fatal.
         """
         page_url = self.url.rstrip("/") + "/" + lang_id + "/"
         response = await get_with_retries(
             self.client, page_url, follow_redirects=True, sleep=self._sleep
         )
-        if response.status_code == 404:
+        if response.status_code in (404, 410):
             return None
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "not provided")
@@ -151,7 +149,9 @@ class Season(OwnedClientMixin):
             rows.append(DeferredPlayers([r for r in refs if r], resolver))
         return rows
 
-    def _map_vostfr_flag_to_missing_language(self, pages: list[SeasonLangPage]) -> None:
+    def _map_vostfr_flag_to_missing_language(
+        self, pages: list[SeasonLangPage], rows: _Rows
+    ) -> None:
         """Reuse the vostfr page for the flag language when it is missing.
 
         Some vostfr pages carry another language's flag next to the
@@ -170,20 +170,39 @@ class Season(OwnedClientMixin):
             for target in lang2ids[flagid2lang[matches[0]]]:
                 if target not in mapping:
                     pages.append(replace(mapping["vostfr"], lang_id=target))
-                    self._api_rows[target] = self._api_rows["vostfr"]
+                    rows[target] = rows["vostfr"]
                     break
 
-    async def get_all_pages(self) -> list[SeasonLangPage]:
+    async def get_all_pages(self, *, refresh: bool = False) -> list[SeasonLangPage]:
         """Fetch every language page that carries usable episode data.
 
+        Pages and episode rows are cached under a lock: concurrent and
+        repeat calls share one batch of GETs. ``refresh=True``
+        explicitly invalidates the cache and refetches; a failed fetch
+        is never cached and a failed refresh drops the stale cache.
         Languages answering 404 are skipped, as are pages without a
         bdd script (logged as a warning). Raises
         ``EpisodeDataUnavailableError`` when no language page is
         usable, ``RateLimitedError`` on a persistent 429, and
         ``SiteRequestError`` on other request failures.
+        Languages answering 410 are skipped like 404s.
         """
+        pages, _rows = await self._load_pages(refresh=refresh)
+        return list(pages)
+
+    async def _load_pages(self, *, refresh: bool) -> _LoadedPages:
+        async with self._load_lock:
+            if refresh:
+                self._pages_cache = None
+            if self._pages_cache is None:
+                self._pages_cache = await self._fetch_all_pages()
+            return self._pages_cache
+
+    async def _fetch_all_pages(self) -> _LoadedPages:
+        # Rows stay local to this fetch; concurrent callers wait on the
+        # lock and share the cached result instead of a shared dict.
         pages: list[SeasonLangPage] = []
-        self._api_rows = {}
+        rows: _Rows = {}
         # Fetch the language pages with bounded concurrency, like
         # search: at most _LANGUAGE_PAGE_CONCURRENCY in flight.
         # gather keeps LangId order in its results whatever the
@@ -245,17 +264,19 @@ class Season(OwnedClientMixin):
                 client_factory=client_factory,
             )
             resolver.data = data
-            self._api_rows[lang_id] = self._build_deferred_rows(data, resolver)
+            rows[lang_id] = self._build_deferred_rows(data, resolver)
             pages.append(SeasonLangPage(lang_id=lang_id, html=response.text))
-        self._map_vostfr_flag_to_missing_language(pages)
+        self._map_vostfr_flag_to_missing_language(pages, rows)
         if not pages:
             raise EpisodeDataUnavailableError(
                 "No page with usable bdd data: " + self.url
             )
-        return pages
+        return pages, rows
 
-    def _get_players_from(self, page: SeasonLangPage) -> list[DeferredPlayers]:
-        return self._api_rows[page.lang_id]
+    def _get_players_from(
+        self, page: SeasonLangPage, rows: _Rows
+    ) -> list[DeferredPlayers]:
+        return rows[page.lang_id]
 
     def _unsupported_episode_format(
         self, name: str, page_url: str
@@ -269,7 +290,9 @@ class Season(OwnedClientMixin):
         """Literal-eval one call's arguments; None skips the call."""
         if not args_string:
             return ()
-        args = literal_eval(node_or_string=args_string + ",")
+        # Parenthesised so a call split over several lines still
+        # parses as one tuple.
+        args = literal_eval(node_or_string="(" + args_string + ",)")
         return args if type(args) is tuple else None
 
     @staticmethod
@@ -341,14 +364,16 @@ class Season(OwnedClientMixin):
     ) -> tuple[list[str], bool]:
         """Names one resetListe call contributes; True ends the list."""
         call_start = call.find("(")
+        if call_start == -1 or not call.endswith(")"):
+            raise self._unsupported_episode_format(
+                call if len(call) <= 80 else call[:77] + "...", page_url
+            )
         function, args_string = call[:call_start], call[call_start + 1 : -1]
         try:
             args = self._parse_episode_call_args(args_string)
             if args is None:
                 return [], False
             match function:
-                case "":
-                    return [], False
                 case "creerListe":
                     if len(args) < 2:
                         return [], False
@@ -398,25 +423,100 @@ class Season(OwnedClientMixin):
                 f"Could not parse episode name format '{function}' for {self.series_name} - {self.name} ({page_url}). Anime-Sama's page structure may have changed."
             ) from exc
 
+    @staticmethod
+    def _split_episode_calls(functions: str) -> list[str]:
+        """Split resetListe calls on ';'/newlines outside quoted strings.
+
+        A plain split broke names containing ';' or a newline and the
+        trailing [:-1] drop lost a final call with no terminator.
+        Quotes (backslash escapes included), // comments and
+        parenthesis depth are tracked, so separators inside a string
+        or a multiline call do not split; a raw newline inside quotes
+        is escaped for literal_eval, and the last chunk is kept.
+        """
+        calls: list[str] = []
+        current: list[str] = []
+        quote = ""
+        escaped = comment = False
+        depth = braces = index = 0
+
+        def flush() -> None:
+            nonlocal current
+            if call := "".join(current).strip():
+                calls.append(call)
+            current = []
+
+        while index < len(functions):
+            char = functions[index]
+            index += 1
+            if comment:
+                if char == "\n":
+                    comment = False
+                    if depth == 0:
+                        flush()
+                continue
+            if quote:
+                if escaped:
+                    escaped = False
+                    current.append(char)
+                elif char == "\\":
+                    escaped = True
+                    current.append(char)
+                elif char == quote:
+                    quote = ""
+                    current.append(char)
+                elif char in "\r\n":
+                    current.append("\\n")
+                    if char == "\r" and functions[index : index + 1] == "\n":
+                        index += 1
+                else:
+                    current.append(char)
+                continue
+            if char == "/" and functions[index : index + 1] == "/":
+                comment = True
+                index += 1
+            elif char in "'\"`":
+                quote = char
+                current.append(char)
+            elif char == "(":
+                depth += 1
+                current.append(char)
+            elif char == ")":
+                depth = max(0, depth - 1)
+                current.append(char)
+            elif char == "{":
+                braces += 1
+                current.append(char)
+            elif char == "}":
+                if braces == 0:
+                    # Closing brace of the resetListe block; a '}'
+                    # inside quotes or a comment never reaches here.
+                    flush()
+                    return calls
+                braces -= 1
+                current.append(char)
+            elif char in ";\n\r" and depth == 0:
+                flush()
+            else:
+                current.append(char)
+        flush()
+        return calls
+
     def _get_episodes_names(
         self, page: SeasonLangPage, number_of_episodes: int, number_of_episodes_max: int
     ) -> list[str]:
-        functions = re.findall(
-            "resetListe\\(\\); *[\\n\\r]+\\t*(.*?)}",
-            remove_some_js_comments(page.html),
-            re.DOTALL,
-        )
+        html = remove_some_js_comments(page.html)
+        starts = [
+            match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", html)
+        ]
         page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
-        if not functions:
+        if not starts:
             raise EpisodeDataUnavailableError(
                 f"Could not find episode names for {self.series_name} - {self.name} ({page_url})."
             )
-        functions = functions[-1]
-        functions_list = split_and_strip(functions, (";", "\n"))[:-1]
+        functions_list = self._split_episode_calls(html[starts[-1] :])
         episodes_name: list[str] = []
         for function in functions_list:
-            if function.startswith("//"):
-                continue
             names, finished = self._episode_names_from_call(
                 function,
                 page_url,
@@ -454,20 +554,18 @@ class Season(OwnedClientMixin):
         fusion.extend(current[curr_done:])
         return fusion
 
-    async def episodes(self) -> list[Episode]:
+    async def episodes(self, *, refresh: bool = False) -> list[Episode]:
         """Return the season's episodes, merged across languages.
 
+        Language pages are cached (see ``get_all_pages``); pass
+        ``refresh=True`` to explicitly invalidate and refetch.
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``
         / ``SiteRequestError`` from page fetches.
         """
-        pages = await self.get_all_pages()
-        if not pages:
-            raise EpisodeDataUnavailableError(
-                f"Could not retrieve episode data for {self.series_name} - {self.name} ({self.url}). The season may be unavailable or Anime-Sama's page structure may have changed."
-            )
-        players_list = [self._get_players_from(page) for page in pages]
+        pages, rows = await self._load_pages(refresh=refresh)
+        players_list = [self._get_players_from(page, rows) for page in pages]
         if not any(players_list):
             raise EpisodeDataUnavailableError(
                 f"Could not parse episode players for {self.series_name} - {self.name} ({self.url}). Anime-Sama's page structure may have changed."

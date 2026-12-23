@@ -333,8 +333,9 @@ def test_normalize_languages_maps_vo_and_drops_unknown(caplog):
     assert "XX" in caplog.text
 
 
-def test_normalize_languages_empty_stays_empty():
-    assert config_module._normalize_languages([]) == []
+def test_normalize_languages_empty_is_a_clear_error():
+    with pytest.raises(config_module.ConfigError, match="prefer_languages"):
+        config_module._normalize_languages([])
 
 
 def test_normalize_player_command_none_gives_empty():
@@ -833,10 +834,28 @@ def test_multiline_player_command_survives_migration(
         pytest.param(
             {"prefer_languages": [5]}, "prefer_languages", id="languages-int-item"
         ),
+        pytest.param(
+            {"prefer_languages": []}, "prefer_languages", id="languages-empty"
+        ),
+        pytest.param(
+            {"prefer_languages": ["XX"]},
+            "prefer_languages",
+            id="languages-none-valid",
+        ),
         pytest.param({"download_path": 5}, "download_path", id="download-path-int"),
         pytest.param({"episode_path": 5}, "episode_path", id="episode-path-int"),
         pytest.param(
             {"episode_path": "{ep}"}, "episode_path", id="episode-path-bad-slot"
+        ),
+        pytest.param(
+            {"episode_path": "{series:>100000000}"},
+            "episode_path",
+            id="episode-path-format-spec",
+        ),
+        pytest.param(
+            {"episode_path": "{series!r}"},
+            "episode_path",
+            id="episode-path-conversion",
         ),
         pytest.param(
             {"internal_player_command": 123},
@@ -930,3 +949,18 @@ def test_episode_path_with_all_placeholders_loads(
     config = config_module.load_config()
 
     assert config.episode_path == episode_path
+
+
+def test_unknown_key_in_current_config_warns_and_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    # A typo (prefer_language) must not silently fall back to the
+    # default: the unknown key is named in a warning and ignored.
+    toml_text = current_config_text(tmp_path, monkeypatch, prefer_language=["VF"])
+    system_file = write_system_config(tmp_path, monkeypatch, toml_text)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        config = config_module.load_config()
+    assert "prefer_language" in caplog.text
+    assert config.prefer_languages == ["VOSTFR"]
+    assert system_file.read_bytes() == toml_text.encode("utf-8")

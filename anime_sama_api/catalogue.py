@@ -36,7 +36,8 @@ class Catalogue(OwnedClientMixin):
     GET; transient failures are retried by the seam and never
     remembered. Failures raise ``SiteRequestError``. Construction
     raises ``ValueError`` when *url* is not an absolute http(s)
-    page URL.
+    page URL with a host and a non-empty path, without userinfo,
+    whitespace, dot segments, query or fragment.
     """
 
     def __init__(
@@ -68,6 +69,7 @@ class Catalogue(OwnedClientMixin):
 
         self._page: str | None = None
         self._page_error: SiteRequestError | None = None
+        self._page_lock = asyncio.Lock()
         self._sleep = sleep
         self.alternative_names = alternative_names
         self.genres = genres
@@ -85,7 +87,17 @@ class Catalogue(OwnedClientMixin):
             return self._page
         if self._page_error is not None:
             raise self._page_error
+        async with self._page_lock:
+            # Re-check under the lock: a concurrent caller may have
+            # fetched the page (or definitively failed) while we waited,
+            # so only the first caller issues a GET.
+            if self._page is not None:
+                return self._page
+            if self._page_error is not None:
+                raise self._page_error
+            return await self._fetch_page()
 
+    async def _fetch_page(self) -> str:
         # Errors raised by get_with_retries are transient (transport
         # failures and 5xx after retries): never remember them, so a
         # later call re-issues a GET and can recover.
@@ -165,7 +177,7 @@ class Catalogue(OwnedClientMixin):
         if not search:
             return ""
 
-        return search[0].lstrip()
+        return clean_html(search[0])
 
     async def state(self) -> str:
         """Return the release state (a ``State`` literal), or "" when unknown."""
@@ -262,9 +274,14 @@ class Catalogue(OwnedClientMixin):
 
     async def is_mature(self) -> bool:
         """Return True if the catalogue contain a warning about adult content"""
+        # Bounded to the yellow alert div itself: the phrase must appear
+        # inside it (no crossing its </div>), near its start.
         return (
             re.search(
-                r'<div class=".*?yellow.*?">[\W\w]+?public averti', await self.page()
+                r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\byellow\b[^"']*["'][^>]*>"""
+                r"(?:(?!</div\s*>)[\s\S]){0,1000}?public averti",
+                await self.page(),
+                re.IGNORECASE,
             )
             is not None
         )
@@ -291,9 +308,9 @@ class Catalogue(OwnedClientMixin):
 
     @property
     def fancy_name(self) -> str:
-        """Name with alternative names and language flags, Rich-marked up."""
+        """Name with alternative names and flags, plain text (no markup)."""
         names = [""] + list(self.alternative_names) if self.alternative_names else []
-        return f"{self.name}[bright_black]{' - '.join(names)} {' '.join(flags[lang] for lang in self.languages if lang != 'VOSTFR')}"
+        return f"{self.name}{' - '.join(names)} {' '.join(flags[lang] for lang in self.languages if lang != 'VOSTFR')}".rstrip()
 
     def __repr__(self) -> str:
         return f"Catalogue({self.url!r}, {self.name!r})"
