@@ -1,10 +1,20 @@
 import asyncio
+import re
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
 from anime_sama_api import AnimeSama, find_site_url
+
+# Characters illegal in XML 1.0: C0 controls other than tab/LF/CR,
+# lone surrogates and the non-characters U+FFFE/U+FFFF. escape() alone
+# leaves them in, which makes the whole feed unparseable.
+_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def xml_text(value: str) -> str:
+    return escape(_XML_INVALID.sub("", value))
 
 
 async def main() -> None:
@@ -18,8 +28,8 @@ async def main() -> None:
 
     print(
         f'<rss version="2.0">\n<channel>\n'
-        f"<title>{escape(url)} new episodes</title>\n"
-        f"<link>{escape(url)}/</link>\n"
+        f"<title>{xml_text(url)} new episodes</title>\n"
+        f"<link>{xml_text(url)}/</link>\n"
         f"<lastBuildDate>{format_datetime(datetime.now(UTC))}</lastBuildDate>\n"
     )
 
@@ -31,12 +41,12 @@ async def main() -> None:
         guid = f"{release.page_url}#{release.language}#{release.episode_name}"
         print(
             f"<item>\n"
-            f"<title>New release for {escape(release.series_name)}</title>\n"
-            f"<description>{escape(release.fancy_name)}</description>\n"
-            f"<link>{escape(release.page_url)}</link>\n"
-            f'<guid isPermaLink="false">{escape(guid)}</guid>\n'
+            f"<title>New release for {xml_text(release.series_name)}</title>\n"
+            f"<description>{xml_text(release.fancy_name)}</description>\n"
+            f"<link>{xml_text(release.page_url)}</link>\n"
+            f'<guid isPermaLink="false">{xml_text(guid)}</guid>\n'
             f"<pubDate>{pub_date}</pubDate>\n"
-            f'<enclosure url="{escape(release.image_url)}" length="0" type="image/jpeg"/>\n'
+            f'<enclosure url="{xml_text(release.image_url)}" length="0" type="image/jpeg"/>\n'
             f"</item>"
         )
 
