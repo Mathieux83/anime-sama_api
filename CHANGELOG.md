@@ -122,6 +122,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Parsing collections are now capped (tour 4 vague 2 point 13): a
+  trapped page inside the 10 MiB body cap could build 40 000
+  catalogue cards, 40 000 `panneauAnime` season calls or 80 000
+  `newSPF` episode names. Cards truncate at 500 per page (16 type
+  badges per card) and seasons at 500 per catalogue, each with one
+  warning and the excess not constructed, like the existing
+  500-page pagination cap. Episode names stop at player rows + 1
+  so the name/player mismatch stays detectable; excess
+  `newSP`/`newSPF` calls are counted and warned with the counted
+  total instead of being constructed or validated.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
