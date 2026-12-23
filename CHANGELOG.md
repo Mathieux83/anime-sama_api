@@ -266,7 +266,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `__eq__`/`__hash__` use the construction URL, so even a legitimate
   migration keeps set/dict membership coherent and a twin built at
   the original URL stays equal.
-
 - `LinkResolver` no longer adopts a redirect target verbatim
   (tour 5 vague 2 point 8): a final page URL carrying userinfo
   (`user:password@host`) or a query/fragment token was stored as
@@ -732,7 +731,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   catalogue instead of matching stale markup.
 - `{release_year_parentheses}` now renders `Naruto (2002)`; URL-derived
   names are percent-decoded (`mon anime`, not `mon%20anime`).
-
 - Error messages never show the query string of a `lien.php` URL,
   so its access token cannot leak into logs or bug reports, and a
   definitive link-resolution failure is no longer retried
@@ -771,7 +769,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A season language page answering HTTP 410 Gone is skipped like
   a 404, so one removed language no longer fails the whole
   season; HTTP 403 remains fatal (vague 2 point 8).
-
 - Episode parsing is quote-aware, keeps the last matching call
   when a page repeats it, and decodes `eps` arrays with
   `raw_decode` instead of a fragile split (vague 2 point 9).
