@@ -69,31 +69,82 @@ class PageData:
     final_order: bool
 
 
+def _strip_js_comments(source: str) -> str:
+    """Blank out ``//`` and ``/* */`` comments, strings left intact.
+
+    Comment characters become spaces (newlines kept), so offsets and
+    ASI line breaks survive: a fake ``var epsN`` inside a comment is
+    no longer parsed as a declaration, while ``//`` inside a quoted
+    URL is preserved. An unterminated block comment is invalid JS.
+    """
+    out = list(source)
+    i = 0
+    quote: str | None = None
+    while i < len(source):
+        char = source[i]
+        if quote is not None:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = None
+            i += 1
+            continue
+        if char in "\"'`":
+            quote = char
+            i += 1
+            continue
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            end = len(source) if end == -1 else end
+            out[i:end] = " " * (end - i)
+            i = end
+            continue
+        if source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            if end == -1:
+                raise LinkError("Unterminated comment in bdd script")
+            end += 2
+            out[i:end] = ["\n" if c == "\n" else " " for c in source[i:end]]
+            i = end
+            continue
+        i += 1
+    return "".join(out)
+
+
 def parse_page(html: str) -> PageData:
-    source = extract_bdd_script(html)
+    source = _strip_js_comments(extract_bdd_script(html))
     token_match = re.search(
-        r"\b(?:var|let|const)\s+epsJeton\s*=\s*([\"'])(.*?)\1", source, re.DOTALL
+        r"(?:\b(?:var|let|const)\s+|,\s*)epsJeton\s*=\s*([\"'])(.*?)\1",
+        source,
+        re.DOTALL,
     )
     players: dict[int, list[str]] = {}
     decoder = json.JSONDecoder()
-    for match in re.finditer(r"\b(?:var|let|const)\s+eps(\d+)\s*=\s*", source):
+    # A declarator may also follow a comma: var eps1 = [...], eps2 = [...];
+    declaration = re.compile(r"(?:\b(?:var|let|const)\s+|,\s*)eps(\d+)\s*=\s*")
+    pos = 0
+    while (match := declaration.search(source, pos)) is not None:
         digits = match[1].lstrip("0")
         if len(digits) > 9:
             raise LinkError("Invalid episode array")
         # raw_decode reads the JSON array itself, so ';' or ']' inside
         # a quoted URL no longer ends it early (the old [^;]*? regex
         # rejected such arrays). Only a statement terminator may
-        # follow: ';', a newline (ASI), '}' or the end of the script.
+        # follow: ';', ',' (next declarator), a newline (ASI), '}' or EOF.
         try:
             values, end = decoder.raw_decode(source, match.end())
         except ValueError as exc:
             raise LinkError("Unsupported episode array syntax (expected JSON)") from exc
         rest = source[end:].lstrip(" \t\r")
-        if rest and not rest.startswith((";", "\n", "}")):
+        if rest and not rest.startswith((";", ",", "\n", "}")):
             raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
         players[int(digits or "0")] = values
+        # Resume after the array so a ", epsN =" inside a quoted URL
+        # is not mistaken for a comma declarator.
+        pos = end
     if not players:
         raise LinkError(
             "No inline epsN arrays found; page unavailable or format changed"

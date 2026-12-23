@@ -406,10 +406,17 @@ def _validate_episode_path(episode_path: str) -> None:
         fields = list(Formatter().parse(episode_path))
     except ValueError as exc:
         raise ConfigError(f"Invalid episode_path {episode_path!r}: {exc}") from exc
-    if any(spec or conversion for _, _, spec, conversion in fields):
+    # Attribute/index access ({series.__class__}, {series[0]}) resolves
+    # against the substituted string in str.format, so a plain field
+    # name is the only accepted form, like conversion/format spec.
+    if any(
+        spec or conversion or (field and ("." in field or "[" in field))
+        for _, field, spec, conversion in fields
+    ):
         raise ConfigError(
             f"Invalid episode_path {episode_path!r}: placeholders must be "
-            "plain, without conversion ('!r') or format spec (':...')"
+            "plain names, without attribute or index access, conversion "
+            "('!r') or format spec (':...')"
         )
     segments = re.split(r"[/\\]", episode_path)
     if (
