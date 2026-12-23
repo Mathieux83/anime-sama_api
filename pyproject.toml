@@ -76,6 +76,6 @@ target-version = "py311"
 packages = ["anime_sama_api"]
 
 [tool.coverage.report]
-# Measured 88.8% locally (win32, Python 3.15, live tests deselected as in
+# Measured 91.88% locally (win32, Python 3.15, live tests deselected as in
 # CI); 85 leaves margin for the ubuntu/Python 3.13 coverage job.
 fail_under = 85
