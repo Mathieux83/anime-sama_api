@@ -68,6 +68,7 @@ class Catalogue(OwnedClientMixin):
 
         self._page: str | None = None
         self._page_error: SiteRequestError | None = None
+        self._page_lock = asyncio.Lock()
         self._sleep = sleep
         self.alternative_names = alternative_names
         self.genres = genres
@@ -85,7 +86,17 @@ class Catalogue(OwnedClientMixin):
             return self._page
         if self._page_error is not None:
             raise self._page_error
+        async with self._page_lock:
+            # Re-check under the lock: a concurrent caller may have
+            # fetched the page (or definitively failed) while we waited,
+            # so only the first caller issues a GET.
+            if self._page is not None:
+                return self._page
+            if self._page_error is not None:
+                raise self._page_error
+            return await self._fetch_page()
 
+    async def _fetch_page(self) -> str:
         # Errors raised by get_with_retries are transient (transport
         # failures and 5xx after retries): never remember them, so a
         # later call re-issues a GET and can recover.

@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 # hide latency, low enough to avoid inviting HTTP 429s.
 _LANGUAGE_PAGE_CONCURRENCY = 5
 
+_Rows = dict[LangId, list[DeferredPlayers]]
+
 
 def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # Validate a catalogue/season page URL.
@@ -89,6 +91,9 @@ class SeasonLangPage:
     episodes_js: str = ""
 
 
+_LoadedPages = tuple[list[SeasonLangPage], _Rows]
+
+
 class Season(OwnedClientMixin):
     """One season of a catalogue, identified by its page URL.
 
@@ -111,7 +116,8 @@ class Season(OwnedClientMixin):
         self.series_name = series_name or (segments[-2] if len(segments) > 1 else "")
         self._init_client(client)
         self._sleep = sleep
-        self._api_rows: dict[LangId, list[DeferredPlayers]] = {}
+        self._load_lock = asyncio.Lock()
+        self._pages_cache: _LoadedPages | None = None
 
     async def _fetch_language_page(self, lang_id: LangId) -> Response | None:
         """Fetch one language page through the seam; None means absent.
@@ -151,7 +157,9 @@ class Season(OwnedClientMixin):
             rows.append(DeferredPlayers([r for r in refs if r], resolver))
         return rows
 
-    def _map_vostfr_flag_to_missing_language(self, pages: list[SeasonLangPage]) -> None:
+    def _map_vostfr_flag_to_missing_language(
+        self, pages: list[SeasonLangPage], rows: _Rows
+    ) -> None:
         """Reuse the vostfr page for the flag language when it is missing.
 
         Some vostfr pages carry another language's flag next to the
@@ -170,20 +178,38 @@ class Season(OwnedClientMixin):
             for target in lang2ids[flagid2lang[matches[0]]]:
                 if target not in mapping:
                     pages.append(replace(mapping["vostfr"], lang_id=target))
-                    self._api_rows[target] = self._api_rows["vostfr"]
+                    rows[target] = rows["vostfr"]
                     break
 
-    async def get_all_pages(self) -> list[SeasonLangPage]:
+    async def get_all_pages(self, *, refresh: bool = False) -> list[SeasonLangPage]:
         """Fetch every language page that carries usable episode data.
 
+        Pages and episode rows are cached under a lock: concurrent and
+        repeat calls share one batch of GETs. ``refresh=True``
+        explicitly invalidates the cache and refetches; a failed fetch
+        is never cached and a failed refresh drops the stale cache.
         Languages answering 404 are skipped, as are pages without a
         bdd script (logged as a warning). Raises
         ``EpisodeDataUnavailableError`` when no language page is
         usable, ``RateLimitedError`` on a persistent 429, and
         ``SiteRequestError`` on other request failures.
         """
+        pages, _rows = await self._load_pages(refresh=refresh)
+        return list(pages)
+
+    async def _load_pages(self, *, refresh: bool) -> _LoadedPages:
+        async with self._load_lock:
+            if refresh:
+                self._pages_cache = None
+            if self._pages_cache is None:
+                self._pages_cache = await self._fetch_all_pages()
+            return self._pages_cache
+
+    async def _fetch_all_pages(self) -> _LoadedPages:
+        # Rows stay local to this fetch; concurrent callers wait on the
+        # lock and share the cached result instead of a shared dict.
         pages: list[SeasonLangPage] = []
-        self._api_rows = {}
+        rows: _Rows = {}
         # Fetch the language pages with bounded concurrency, like
         # search: at most _LANGUAGE_PAGE_CONCURRENCY in flight.
         # gather keeps LangId order in its results whatever the
@@ -245,17 +271,19 @@ class Season(OwnedClientMixin):
                 client_factory=client_factory,
             )
             resolver.data = data
-            self._api_rows[lang_id] = self._build_deferred_rows(data, resolver)
+            rows[lang_id] = self._build_deferred_rows(data, resolver)
             pages.append(SeasonLangPage(lang_id=lang_id, html=response.text))
-        self._map_vostfr_flag_to_missing_language(pages)
+        self._map_vostfr_flag_to_missing_language(pages, rows)
         if not pages:
             raise EpisodeDataUnavailableError(
                 "No page with usable bdd data: " + self.url
             )
-        return pages
+        return pages, rows
 
-    def _get_players_from(self, page: SeasonLangPage) -> list[DeferredPlayers]:
-        return self._api_rows[page.lang_id]
+    def _get_players_from(
+        self, page: SeasonLangPage, rows: _Rows
+    ) -> list[DeferredPlayers]:
+        return rows[page.lang_id]
 
     def _unsupported_episode_format(
         self, name: str, page_url: str
@@ -454,20 +482,18 @@ class Season(OwnedClientMixin):
         fusion.extend(current[curr_done:])
         return fusion
 
-    async def episodes(self) -> list[Episode]:
+    async def episodes(self, *, refresh: bool = False) -> list[Episode]:
         """Return the season's episodes, merged across languages.
 
+        Language pages are cached (see ``get_all_pages``); pass
+        ``refresh=True`` to explicitly invalidate and refetch.
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``
         / ``SiteRequestError`` from page fetches.
         """
-        pages = await self.get_all_pages()
-        if not pages:
-            raise EpisodeDataUnavailableError(
-                f"Could not retrieve episode data for {self.series_name} - {self.name} ({self.url}). The season may be unavailable or Anime-Sama's page structure may have changed."
-            )
-        players_list = [self._get_players_from(page) for page in pages]
+        pages, rows = await self._load_pages(refresh=refresh)
+        players_list = [self._get_players_from(page, rows) for page in pages]
         if not any(players_list):
             raise EpisodeDataUnavailableError(
                 f"Could not parse episode players for {self.series_name} - {self.name} ({self.url}). Anime-Sama's page structure may have changed."
