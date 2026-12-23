@@ -23,7 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   at parity with the synchronous `consume_player()`: preferred
   hostnames rank first within each language. It is keyword-only so
   the existing positional `ban_players` argument keeps its meaning
-  (tour 2 vague 3 point 17).
+  (tour 2 vague 3 point 17). Assumed contract: with
+  `prefer_players` set, every candidate of a language is resolved
+  before any of its URLs is yielded (language order still wins over
+  hostname preference), so that language is no longer streamed
+  lazily.
 
 ### Changed
 
@@ -109,13 +113,99 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   other-scheme image URLs are omitted instead of producing an
   unusable enclosure. The downloader's fatal message now reads
   "wasn't handled" (revue 2 point 5).
+- Percent-encoded traversal is refused, not just literal `..`:
+  a segment that percent-decodes (repeatedly, failing closed past
+  5 rounds) to `.`/`..` or contains an encoded `/` or `\` is
+  rejected in public URLs, skipped in catalogue season links, and
+  rejected in `episode_path` templates (`ConfigError` at config
+  load, `ValueError` in the downloader); in site-provided download
+  names it is neutralized instead of being written as-is. Assumed
+  contract: an encoded separator is never a literal name character
+  here, while legitimate escapes decoding to neither (`100%25`,
+  `50%2e5`) stay accepted (tour 2 vague 1 point 3).
+- `new_episodes()` validates homepage card URLs: the page URL must
+  be a public http(s) URL on the site origin (scheme and
+  host/port), and the image URL, when present, must be a public
+  http(s) URL but may be cross-origin; it is returned absolute
+  (a relative href is resolved against the site, a missing image
+  stays `""`). A card failing either check is skipped with a
+  warning instead of being yielded or failing the whole listing.
+  Assumed contract: a cross-origin page link is treated as
+  trapped/invalid even if it were a legitimate mirror, while a
+  cross-origin image is accepted (tour 2 vague 1 point 4).
+- A season language whose episode names cannot be parsed is
+  skipped with a warning while another language contributes
+  episodes, instead of failing the whole season; when no language
+  contributes, the first such `EpisodeDataUnavailableError` still
+  raises. Kept names are re-parsed against the survivors' widest
+  player list, so the dropped language does not pad them
+  (tour 2 vague 2 point 5).
+- Episode-page parsing ignores fake `epsJeton`, `epsN` and
+  `epsOrdreFinal` declarations inside JavaScript strings, comments
+  and regex literals: declarations are located on a masked view
+  (string/comment/regex contents blanked) and real values are read
+  from the source. A page carrying only a fake token or array
+  still raises `LinkError` as missing (tour 2 vague 2 point 6).
+- Comment stripping before season/episode name parsing is
+  quote-aware: `/* ... */` and `<!-- ... -->` inside a quoted
+  season or episode name are preserved, real comments are still
+  removed, and an apostrophe in page text does not shelter a
+  following real comment (tour 2 vague 2 point 7).
 - Response bodies fetched through the HTTP seam are streamed and
   capped at 10 MiB decoded: a larger body raises a clear
   `SiteRequestError` instead of being loaded whole into memory,
   and bodies of responses that will be retried are not read.
   `lien:` identifiers are bounded to 20 ASCII digits, and server
   fields copied into error messages (API `erreur`, `Retry-After`)
-  are truncated to 200 characters (tour 2 point 8).
+  are truncated after 200 characters. Assumed contract: the cap
+  is a hard refusal, not a truncation -- an oversized body raises
+  without retry, and a `lien:` ID over 20 digits is an invalid
+  `LinkError`; the cap covers the site GET seam only, not player
+  or yt-dlp downloads (tour 2 point 8).
+- Public collections are copied defensively instead of aliased:
+  `Catalogue` collection arguments, `Languages` player lists (at
+  construction and on assignment), `Episode.languages`, the pages
+  returned by `Season.get_all_pages()`, and the fresh episodes
+  (with copied player lists) from each `Season.episodes()` call,
+  so mutating the caller's or a returned collection does not
+  corrupt the object or the cached rows. Assumed contract: the
+  copies cover those collections, not every reachable object, and
+  the public attributes stay mutable. An unknown language is now
+  a clear `ValueError` -- `Catalogue` construction and
+  `fancy_name` for an unknown `Lang`, `Languages` assignment,
+  `availables` and candidate resolution for an unknown `LangId` --
+  instead of a bare `KeyError`. `Episode` hashing uses only
+  series/season/name/index, so it stays stable when player lists
+  mutate; equality still compares every field
+  (tour 2 vague 2 point 9).
+- Config rendering escapes DEL (U+007F) as `\u007F` in TOML
+  strings, so a legacy config carrying a DEL migrates to a file
+  that reads back instead of one that is backed up and reset,
+  losing the kept settings (tour 2 point 10).
+- A download preflight `OSError` is isolated per episode: failing
+  to resolve one episode's output path, to scan/remove a
+  pre-existing empty exact output, or an `OSError` raised by its
+  download marks only that episode `False`; the other episodes
+  still run and the partial results keep the input order.
+  Assumed distinction: an `episode_path` escaping
+  `download_path` (`ValueError`) still refuses the whole batch
+  before anything downloads, as a config error
+  (tour 2 vague 2 point 11).
+- A rate limit no longer loses the partial summary:
+  `multi_download` lets in-flight downloads settle, prints which
+  episodes downloaded and which did not, then re-raises
+  `RateLimitedError` instead of returning a partial list; the
+  play menu stops at the rate-limited episode, prints what
+  played, failed and never ran, and re-raises
+  (tour 2 vague 2 point 12).
+- CI and release are bounded and lock-faithful: test and quality
+  jobs install with `uv sync --locked`, the lowest-direct job
+  first asserts the committed lock with `uv lock --check` (it
+  cannot combine `--locked` with the lowest-direct resolution),
+  every job has a timeout (20 minutes, 10 for publishing), and
+  the publish tag/version check runs `uv run --no-sync` so it
+  does not sync the project and dev dependencies
+  (tour 2 point 13).
 - Search reads the result page count from the pagination block
   only, capped at 500 pages with a warning: a stray `page=`
   elsewhere in the page (script, card, footer) no longer sizes
@@ -201,7 +291,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so its access token cannot leak into logs or bug reports, and a
   definitive link-resolution failure is no longer retried
   (vague 1 point 1).
-- URL redaction (revue 1 point 2, completed tour 2 point 2):
+- URL redaction is extended to more display paths (revue 1
+  point 2, tour 2 point 2):
   `_safe_url` strips userinfo, query and fragment and turns a
   malformed URL into a placeholder instead of raising; player
   URLs in downloader/player/episode logs and errors, constructor
@@ -209,8 +300,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   synchronous episode resolution warning go through it. The
   resolved site origin and its cache are rebuilt from
   hostname/port only (a pre-existing cache is rewritten clean),
-  and yt-dlp retry messages have embedded URLs redacted before
-  logging.
+  and yt-dlp retry messages have embedded http(s) URLs redacted
+  before logging. Kept yt-dlp log records (from `YoutubeDL.py`)
+  likewise have embedded http(s) or protocol-relative URLs in
+  their message and arguments redacted, and `new_episodes()`
+  skip warnings show card page/image URLs through `_safe_url`
+  (revue 2 point 1). This covers the paths listed here; it is
+  not a promise that every URL-shaped string in every log line
+  is redacted.
 - Search and catalogue parsing skip trapped cards, and season
   links that are not relative are ignored instead of being
   followed (vague 1 point 2).
@@ -257,8 +354,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   exact output name, produced or changed by the current attempt:
   an untouched pre-existing file, an empty video, sidecars alone
   and infix neighbours (for example `Episode 1.sample.mkv`) are
-  failures, and sidecars and neighbours are never deleted
-  (revue 1 point 1, completed tour 2 vague 1 point 1).
+  failures, and sidecars and neighbours are never deleted.
+  Assumed contract: a valid file already at the exact output
+  name does not count as downloaded by this call and is left
+  untouched, while an empty exact known-media output is removed
+  before a try (revue 1 point 1, completed tour 2 vague 1
+  point 1).
 - Catalogue and episode counters are bounded at 9 digits:
   `episode_count` and `chapter_count` return `None`, and
   `season_number` falls back to 0, when the site serves a longer
