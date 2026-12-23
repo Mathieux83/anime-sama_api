@@ -170,10 +170,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so its access token cannot leak into logs or bug reports, and a
   definitive link-resolution failure is no longer retried
   (vague 1 point 1).
-- URL redaction completed (tour 2 point 2): constructor errors,
-  `find_site_url`, search and season-link logs, and the synchronous
-  episode resolution warning strip userinfo, query and fragment;
-  the resolved site origin and its cache are rebuilt from
+- URL redaction (revue 1 point 2, completed tour 2 point 2):
+  `_safe_url` strips userinfo, query and fragment and turns a
+  malformed URL into a placeholder instead of raising; player
+  URLs in downloader/player/episode logs and errors, constructor
+  errors, `find_site_url`, search and season-link logs, and the
+  synchronous episode resolution warning go through it. The
+  resolved site origin and its cache are rebuilt from
   hostname/port only (a pre-existing cache is rewritten clean),
   and yt-dlp retry messages have embedded URLs redacted before
   logging.
@@ -188,10 +191,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (vague 1 point 4).
 - The CLI reports ordinary errors as a clean message without a
   Python traceback (vague 1 point 5).
-- Download path segments are capped at 200 bytes, the reserved
+- Download path segments are capped at 200 bytes, and the reserved
   Windows names `CONIN$` and `CONOUT$` are avoided like the other
-  reserved device names, and an already-existing file is verified
-  before a download is treated as complete (vague 1 point 6).
+  reserved device names (vague 1 point 6).
 - A season language page answering HTTP 410 Gone is skipped like
   a 404, so one removed language no longer fails the whole
   season; HTTP 403 remains fatal (vague 2 point 8).
@@ -209,9 +211,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - New-episode cards are kept when language flags repeat or the
   relative time is in the future, instead of being dropped
   (vague 2 point 14).
-- The RSS example escapes its XML, emits a stable `guid` and
-  RFC 822 dates, caps its scan at 5 items with per-item failures
-  isolated, and propagates the CLI exit code (vague 2 point 15).
+- The examples are corrected (vague 2 point 15): the RSS example
+  escapes its XML text, emits a stable `guid` and RFC 822 dates;
+  `scan_catalogue.py` caps catalogue scans at 5 concurrent fetches
+  and isolates per-catalogue failures; `run_cli_(for_debugging).py`
+  propagates the CLI exit code.
+- Download success requires a non-empty, non-sidecar file at the
+  exact output name, produced or changed by the current attempt:
+  an untouched pre-existing file, an empty video, sidecars alone
+  and infix neighbours (for example `Episode 1.sample.mkv`) are
+  failures, and sidecars and neighbours are never deleted
+  (revue 1 point 1, completed tour 2 vague 1 point 1).
+- Catalogue and episode counters are bounded at 9 digits:
+  `episode_count` and `chapter_count` return `None`, and
+  `season_number` falls back to 0, when the site serves a longer
+  digit run, instead of feeding it unbounded to `int()`
+  (revue 1 point 3).
+- Episode-page parsing ignores JavaScript comments (a fake
+  `var epsN` inside a comment is not parsed, while `//` inside a
+  quoted URL is preserved) and accepts comma declarators
+  (`var eps1 = [...], eps2 = [...];`); `episode_path` placeholders
+  with attribute or index access (`{series.__class__}`,
+  `{series[0]}`) are rejected like conversions and format specs
+  (revue 1 point 5).
 
 ### Removed
 
