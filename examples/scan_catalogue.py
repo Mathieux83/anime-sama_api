@@ -1,11 +1,9 @@
 import asyncio
 
-from anime_sama_api import AnimeSama, find_site_url
-
-semaphore = asyncio.Semaphore(100)
+from anime_sama_api import AnimeSama, Catalogue, find_site_url
 
 
-async def scan(catalogue):
+async def scan(catalogue: Catalogue, semaphore: asyncio.Semaphore) -> str:
     async with semaphore:
         return await catalogue.state()
 
@@ -16,9 +14,15 @@ async def async_main() -> None:
     if url is None:
         raise RuntimeError
 
-    catalogues = await AnimeSama(url).all_catalogues()
-    a = await asyncio.gather(*(scan(catalogue) for catalogue in catalogues))
-    print(a)
+    semaphore = asyncio.Semaphore(5)
+    async with AnimeSama(url) as anime_sama:
+        catalogues = await anime_sama.all_catalogues()
+        results = await asyncio.gather(
+            *(scan(catalogue, semaphore) for catalogue in catalogues),
+            return_exceptions=True,
+        )
+    print(results)
 
 
-asyncio.run(async_main())
+if __name__ == "__main__":
+    asyncio.run(async_main())
