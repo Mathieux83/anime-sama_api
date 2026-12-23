@@ -222,7 +222,12 @@ def make_fake_youtube_dl(
             for url in self.urls:
                 if url in failing:
                     raise DownloadError(f"Unsupported URL: {url}")
-            target = Path(self.params["outtmpl"].replace("%(ext)s", "mp4"))
+            # Like real yt-dlp: %(ext)s becomes the container and
+            # %% unescapes to a literal %.
+            target = Path(
+                self.params["outtmpl"].removesuffix(".%(ext)s").replace("%%", "%")
+                + ".mp4"
+            )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
             for hook in self.params.get("progress_hooks", []):
