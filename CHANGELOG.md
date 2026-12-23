@@ -131,6 +131,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Card origins and public URLs now share one canonical host
+  (tour 5 vague 3 point 9): a same-origin card spelled with the
+  DNS root dot (`example.test.`) was skipped as cross-origin
+  because `_origin_key` compared the raw hostname while
+  `host_key` normalised it, and manifestly invalid hosts (`...`,
+  `_`, percent-encoded, alternative IPv4 forms like `127.1` or
+  `0x7f000001`) passed the shared public-URL validation. Hosts
+  are canonicalised once (lowercase, one trailing root dot
+  dropped, IDNA labels, canonical dotted-quad IPv4 only,
+  compressed IPv6 without zone IDs) and invalid hosts are
+  rejected for site, page, player and image URLs alike;
+  legitimate hosts, subdomains and ports are unchanged.
 - A truncated or trailing-bytes gzip/deflate response body is no
   longer accepted as a whole page (tour 5 vague 2 point 2): the
   bounded decoder never checked the stream end, so a cut body was

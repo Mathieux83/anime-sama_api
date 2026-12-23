@@ -36,7 +36,7 @@ from .site_http import (
     safe_netloc,
     safe_url,
 )
-from .utils import atomic_write_bytes, is_literal, parse_http_url
+from .utils import atomic_write_bytes, canonical_host, is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -373,9 +373,10 @@ def _origin(url: str) -> str | None:
     # A malformed IPv6 host or bad port yields None, not a raise.
     try:
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or parsed.hostname is None:
+        host = canonical_host(parsed.hostname)
+        if parsed.scheme not in ("http", "https") or host is None:
             return None
-        return f"{parsed.scheme}://{safe_netloc(parsed.hostname, parsed.port)}/"
+        return f"{parsed.scheme}://{safe_netloc(host, parsed.port)}/"
     except ValueError:
         return None
 
@@ -671,24 +672,30 @@ class EpisodeRelease:
         ).rstrip()
 
 
-_OriginKey = tuple[str, str | None, int | None] | None
+_OriginKey = tuple[str, str, int | None] | None
 
 
 def _origin_key(parts: ParseResult | SplitResult) -> _OriginKey:
-    """Origin identity: scheme, hostname and effective port.
+    """Origin identity: scheme, canonical host and effective port.
 
-    An explicit default port (``:443``/``:80``) is the same origin
-    as no port; an invalid port yields ``None``, which matches no
-    site origin, so the card is skipped instead of crashing.
+    The host goes through ``canonical_host`` like ``host_key``, so
+    a trailing root dot, case or IDNA spelling is the same origin;
+    an explicit default port (``:443``/``:80``) is the same origin
+    as no port. An invalid host or port yields ``None``, which
+    matches no site origin, so the card is skipped instead of
+    crashing.
     """
     try:
         port = parts.port
     except ValueError:
         return None
+    host = canonical_host(parts.hostname)
+    if host is None:
+        return None
     scheme = parts.scheme.lower()
     if port is None:
         port = {"http": 80, "https": 443}.get(scheme)
-    return (scheme, parts.hostname, port)
+    return (scheme, host, port)
 
 
 def _resolve_card_url(site_url: str, raw_url: str) -> str:

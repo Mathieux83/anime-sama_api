@@ -8,7 +8,9 @@ names are private to their own module and must not be imported by
 a sibling (see "Package-internal interface" in GLOSSARY.md).
 """
 
+import ipaddress
 import os
+import re
 from collections.abc import Callable
 from html import unescape
 from pathlib import Path
@@ -156,13 +158,87 @@ def decoded_traversal(segment: str) -> str | None:
     return None
 
 
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+
+def canonical_host(hostname: str | None) -> str | None:
+    """Return the canonical form of *hostname*, or None when invalid.
+
+    The one host spelling every origin/host comparison and the
+    public-URL validation share: lowercased, a single trailing DNS
+    root dot dropped (``example.test.`` is ``example.test``; two
+    dots are an empty label and invalid), Unicode labels
+    IDNA-encoded with the stdlib codec (as ``host_key`` already
+    did, so ``münchen.de`` is ``xn--mnchen-3ya.de``) and then held
+    to LDH labels (no ``_``, no leading/trailing hyphen, no empty
+    label, percent-encoding never decoded). An IP-like host (last
+    label numeric or ``0x``-hex) is accepted only as a canonical
+    dotted-quad IPv4: alternative forms (``127.1``,
+    ``2130706433``, ``0x7f000001``, ``0177.0.0.1``) are rejected,
+    never rewritten. A bracketed IPv6 host (``hostname`` strips
+    the brackets) canonicalises compressed via ``ipaddress``;
+    zone IDs are not public hosts and are rejected.
+    """
+    if not hostname:
+        return None
+    host = hostname.lower()
+    if ":" in host:
+        if "%" in host:
+            return None
+        try:
+            return str(ipaddress.IPv6Address(host))
+        except ValueError:
+            return None
+    host = host.removesuffix(".")
+    if not host or "%" in host:
+        return None
+    labels = host.split(".")
+    if any(not label for label in labels):
+        return None
+    last = labels[-1]
+    if last.isascii() and (
+        last.isdigit()
+        or (last.startswith("0x") and all(c in "0123456789abcdef" for c in last[2:]))
+    ):
+        if len(labels) != 4 or any(
+            not label.isascii()
+            or not label.isdigit()
+            or (len(label) > 1 and label[0] == "0")
+            or len(label) > 3
+            or int(label) > 255
+            for label in labels
+        ):
+            return None
+        return host
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    labels = ascii_host.split(".")
+    if len(ascii_host) > 253 or any(
+        _HOST_LABEL_RE.fullmatch(label) is None for label in labels
+    ):
+        return None
+    for label in labels:
+        if label.startswith("xn--"):
+            try:
+                round_trip = label.encode("ascii").decode("idna")
+                if round_trip.encode("idna").decode("ascii") != label:
+                    return None
+            except UnicodeError:
+                return None
+    return ascii_host
+
+
 def parse_http_url(url: object) -> SplitResult | None:
     """Parse *url* as a public absolute http(s) URL, or return None.
 
     Shared by every public URL entry point (``AnimeSama`` site URL,
     ``Catalogue``/``Season`` page URLs, player URLs): the URL must be
     a non-empty ``str`` without whitespace, control characters or
-    backslashes, with an http(s) scheme and a host, without userinfo
+    backslashes, with an http(s) scheme and a valid host (see
+    ``canonical_host``: no ``...``/``_``/percent-encoded host, no
+    alternative IPv4 form), without userinfo
     (``user@host``, even empty), without a bare (unbracketed) IPv6
     host, with a valid port when present, and without ``.``/``..``
     path segments or encoded separators (percent-encoded forms
@@ -187,7 +263,7 @@ def parse_http_url(url: object) -> SplitResult | None:
     hostport = parts.netloc.rpartition("@")[2]
     if (
         parts.scheme not in ("http", "https")
-        or not host
+        or canonical_host(host) is None
         or "@" in parts.netloc
         or (not hostport.startswith("[") and hostport.count(":") > 1)
         or any(

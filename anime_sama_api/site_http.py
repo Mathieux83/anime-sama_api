@@ -16,6 +16,8 @@ from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
 
 import httpx
 
+from .utils import canonical_host
+
 _BACKOFF_DELAYS = (0.5, 1.0, 2.0)
 _RETRYABLE_STATUSES = (408, 429)
 _RETRY_AFTER_MAX_DELAY = 30.0
@@ -629,19 +631,15 @@ async def get_with_retries(
 
 
 def host_key(url: str) -> str | None:
-    # Compare hosts as DNS sees them: case, a trailing root dot and
-    # IDNA spelling must not disguise the same host.
+    # Compare hosts as DNS sees them, through the one canonical
+    # spelling (see utils.canonical_host): case, a trailing root
+    # dot and IDNA spelling must not disguise the same host, and a
+    # manifestly invalid host matches nothing.
     try:
         hostname = urlsplit(url).hostname
     except ValueError:
         return None
-    if hostname is None:
-        return None
-    hostname = hostname.rstrip(".").lower()
-    try:
-        return hostname.encode("idna").decode("ascii")
-    except UnicodeError:
-        return hostname
+    return canonical_host(hostname)
 
 
 def is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
