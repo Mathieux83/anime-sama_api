@@ -309,6 +309,29 @@ async def test_resolve_recovers_after_api_500_via_resolver_retry():
 
 
 @pytest.mark.asyncio
+async def test_resolve_definitive_404_is_single_attempt_without_token_in_error():
+    delays, fake_sleep = make_sleep_recorder()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(404, text="not found")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolver = make_resolver(client, fake_sleep)
+        with pytest.raises(SiteRequestError, match="404") as excinfo:
+            await resolver.resolve("lien:12")
+
+    # The epsJeton travels as ?j=...: it must never reach the message.
+    assert "fresh-token" not in str(excinfo.value)
+    assert "j=" not in str(excinfo.value)
+    assert "/api/lien.php" in str(excinfo.value)
+    # A definitive failure cannot heal: no resolver retry, no sleep.
+    assert len(requests) == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
 async def test_resolve_refreshes_token_on_expire():
     _delays, fake_sleep = make_sleep_recorder()
     api_requests = []

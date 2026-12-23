@@ -712,6 +712,28 @@ async def test_get_with_retries_raises_site_error_when_transport_error_has_no_re
             )
 
 
+def test_error_for_response_never_shows_query_string():
+    request = httpx.Request(
+        "GET", "https://example.test/api/lien.php?j=secret-token&l=12"
+    )
+    error = site_http.error_for_response(
+        httpx.Response(404, text="not found", request=request)
+    )
+    redirect = site_http.error_for_response(
+        httpx.Response(
+            302,
+            headers={"Location": "https://example.test/api/lien.php?j=secret-token"},
+            text="redirect-body",
+            request=request,
+        )
+    )
+
+    for message in (str(error), str(redirect)):
+        assert "secret-token" not in message
+        assert "j=" not in message
+        assert "https://example.test/api/lien.php" in message
+
+
 def test_error_for_response_without_request_does_not_crash():
     error = site_http.error_for_response(httpx.Response(404, text="not found"))
 

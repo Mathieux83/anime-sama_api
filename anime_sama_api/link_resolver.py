@@ -12,8 +12,10 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .site_http import (
+    SiteRequestError,
     error_for_response,
     get_with_retries,
+    is_definitive_failure,
     is_redirect_status,
     make_internal_client,
 )
@@ -277,6 +279,10 @@ class LinkResolver:
                     raise LinkError("API error: " + str(error))
             except LinkError:
                 raise
+            except SiteRequestError as exc:
+                # A definitive failure (e.g. 404) cannot heal: no retry.
+                if attempt == 2 or is_definitive_failure(exc.status_code or 0):
+                    raise
             except Exception:
                 if attempt == 2:
                     raise
