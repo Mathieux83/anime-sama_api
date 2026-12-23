@@ -48,6 +48,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   0.0.90 pending a separate decision; `pyproject.toml` floors are
   unchanged.
 
+- **Breaking:** `Catalogue.fancy_name` (and therefore
+  `str(catalogue)`) is now plain text: the embedded Rich markup
+  (`[bright_black]...`) is gone. Callers that rendered it as Rich
+  markup must apply their own styling (and escape the name) instead
+  of relying on the markup being present (vague 2 point 11).
+- **Breaking:** `get_with_retries` in `anime_sama_api.site_http`
+  now takes `follow_redirects: bool | None = None`, where `None`
+  (the default) keeps the HTTP client's own redirect policy. The
+  previous `httpx.USE_CLIENT_DEFAULT` sentinel (a private httpx
+  type) is no longer part of the signature: pass `None`, `True` or
+  `False` (vague 3 point 17).
+- `Season.episodes()` and `Season.get_all_pages()` cache their
+  page/episode fetches: repeat and concurrent calls share one
+  batch of GETs under a lock instead of refetching, and the new
+  keyword-only `refresh=True` explicitly invalidates the cache and
+  refetches. Failures are never cached, and a failed refresh drops
+  the stale cache. `Catalogue.page()` fetches are likewise locked
+  so concurrent callers share a single GET (vague 2 point 7).
+- Configuration loading is no longer silent about mistakes:
+  unknown keys in `config.toml` produce a warning naming them, an
+  empty `prefer_languages` list is rejected, and `episode_path`
+  placeholders carrying a format spec are rejected with a
+  `ConfigError` instead of being accepted and misbehaving later
+  (vague 2 point 12).
+- CI and release: the test matrix now includes macOS alongside
+  Ubuntu and Windows, a lowest-direct job proves the declared
+  dependency floors on Python 3.11, and publishing to PyPI is
+  gated on the quality job (ruff, mypy, ty, coverage). The
+  coverage floor is 85 %, declared once as `fail_under` in
+  `pyproject.toml`; the release workflow no longer overrides it
+  with a lower `--cov-fail-under` value (vague 3 points 17, 20).
+- Downloads run with a per-call download session instead of shared
+  module-level state, so concurrent or repeated download calls no
+  longer leak state into each other (vague 3 point 18).
+
 ### Fixed
 
 - Search reads the result page count from the pagination block
@@ -130,6 +165,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   catalogue instead of matching stale markup.
 - `{release_year_parentheses}` now renders `Naruto (2002)`; URL-derived
   names are percent-decoded (`mon anime`, not `mon%20anime`).
+
+- Error messages never show the query string of a `lien.php` URL,
+  so its access token cannot leak into logs or bug reports, and a
+  definitive link-resolution failure is no longer retried
+  (vague 1 point 1).
+- Search and catalogue parsing skip trapped cards, and season
+  links that are not relative are ignored instead of being
+  followed (vague 1 point 2).
+- Direct player URLs are validated before they are consumed by
+  the player or downloader (vague 1 point 3).
+- Giant integers embedded in site HTML are bounded before `int()`
+  conversion, so a hostile or broken page cannot force an
+  arbitrarily large integer parse in search or link handling
+  (vague 1 point 4).
+- The CLI reports ordinary errors as a clean message without a
+  Python traceback (vague 1 point 5).
+- Download path segments are capped at 200 bytes, the reserved
+  Windows names `CONIN$` and `CONOUT$` are avoided like the other
+  reserved device names, and an already-existing file is verified
+  before a download is treated as complete (vague 1 point 6).
+- A season language page answering HTTP 410 Gone is skipped like
+  a 404, so one removed language no longer fails the whole
+  season; HTTP 403 remains fatal (vague 2 point 8).
+
+- Episode parsing is quote-aware, keeps the last matching call
+  when a page repeats it, and decodes `eps` arrays with
+  `raw_decode` instead of a fragile split (vague 2 point 9).
+- Public URLs go through one shared validator: userinfo, dot
+  segments, embedded spaces and bare (unbracketed) IPv6 hosts are
+  refused with a clear error wherever a catalogue, season or
+  player URL is accepted (vague 2 point 10).
+- Catalogue news text is HTML-entity decoded, and the mature
+  (`public averti`) warning is only matched inside its own alert
+  block, bounded in length (vague 2 point 11).
+- New-episode cards are kept when language flags repeat or the
+  relative time is in the future, instead of being dropped
+  (vague 2 point 14).
+- The RSS example escapes its XML, emits a stable `guid` and
+  RFC 822 dates, caps its scan at 5 items with per-item failures
+  isolated, and propagates the CLI exit code (vague 2 point 15).
+
+### Removed
+
+- **Breaking:** dead helpers were removed (vague 3 point 19):
+  `play_episode` and its `PlayableEpisode` protocol from
+  `anime_sama_api.cli.internal_player` (use `play_url` on a
+  resolved URL; the CLI play menu keeps its own sequencing), and
+  `filter_literal` and `split_and_strip` from
+  `anime_sama_api.utils`. Code importing any of these names must
+  drop the import.
+- **Breaking:** `"pal"` was removed from the `FlagId` literal in
+  `anime_sama_api.langs` (and from `flagid2lang`): it mapped to no
+  language the site serves. Code annotating or constructing
+  `FlagId` values must not use `"pal"` (vague 3 point 19).
 
 ## [0.4.2.1] - 2026-12-20
 
