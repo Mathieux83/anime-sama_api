@@ -7,8 +7,8 @@ public-URL validation also accepted manifestly invalid hosts
 (``...``, ``_``, percent-encoded, alternative IPv4 forms).
 
 Decision: one canonical host everywhere -- lowercased, a single
-trailing root dot dropped, Unicode labels IDNA-encoded (stdlib
-codec, as ``host_key`` already did) and then held to LDH labels;
+trailing root dot dropped, Unicode labels IDNA-encoded (UTS46
+non-transitional since revue 5 point 1) and then held to LDH labels;
 canonical dotted-quad IPv4 only (alternative forms rejected, not
 rewritten); bracketed IPv6 canonicalised compressed, zone IDs
 rejected. Invalid hosts are rejected by ``parse_http_url`` (hence

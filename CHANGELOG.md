@@ -138,9 +138,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `_`, percent-encoded, alternative IPv4 forms like `127.1` or
   `0x7f000001`) passed the shared public-URL validation. Hosts
   are canonicalised once (lowercase, one trailing root dot
-  dropped, IDNA labels, canonical dotted-quad IPv4 only,
-  compressed IPv6 without zone IDs) and invalid hosts are
-  rejected for site, page, player and image URLs alike;
+  dropped, UTS46 non-transitional IDNA labels -- ``ß.de`` is
+  ``xn--zca.de``, never ``ss.de`` (revue 5 point 1) --, canonical
+  dotted-quad IPv4 only, compressed IPv6 without zone IDs) and
+  invalid hosts are rejected for site, page, player and image
+  URLs alike;
   legitimate hosts, subdomains and ports are unchanged.
 - URL redaction in logs and messages now also covers forms
   without `//` (tour 5 vague 3 point 10):
