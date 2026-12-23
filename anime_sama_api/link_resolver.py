@@ -233,7 +233,9 @@ def _js_blank_spans(
         if char.isspace():
             i += 1
             continue
-        if source.startswith("//", i):
+        # "//" and the JS HTML-like "<!--" both comment to end of
+        # line (the latter does not wait for a closing "-->").
+        if source.startswith(("//", "<!--"), i):
             end = source.find("\n", i)
             end = size if end == -1 else end
             blank(i, end, both=True)
