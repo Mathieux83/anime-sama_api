@@ -1037,21 +1037,43 @@ class AnimeSama(OwnedClientMixin):
                 if page_response is not None:
                     yield list(self._yield_catalogues_from(page_response.text))
             return
-        semaphore = asyncio.Semaphore(_SEARCH_PAGE_CONCURRENCY)
+        # Bounded sliding window (audit tour 3, finding 7): at most
+        # _SEARCH_PAGE_CONCURRENCY later pages are in flight or
+        # buffered at once, instead of gathering every response
+        # (500 pages x 10 MiB body cap) before the first yield.
+        # Pages are yielded in order as soon as their turn comes;
+        # consuming one lets the next page into the window.
+        pending: dict[int, asyncio.Task[Response | None]] = {}
+        next_page = 2
 
-        async def fetch_bounded(page: int) -> Response | None:
-            async with semaphore:
-                return await self._fetch_later_search_page(query, page)
+        def fill_window() -> None:
+            nonlocal next_page
+            while len(pending) < _SEARCH_PAGE_CONCURRENCY and next_page <= last_page:
+                pending[next_page] = asyncio.create_task(
+                    self._fetch_later_search_page(query, next_page)
+                )
+                next_page += 1
 
-        responses: list[Response | None] = [response]
-        responses.extend(
-            await asyncio.gather(
-                *(fetch_bounded(num) for num in range(2, last_page + 1))
-            )
-        )
-        for page_response in responses:
-            if page_response is not None:
-                yield list(self._yield_catalogues_from(page_response.text))
+        fill_window()
+        try:
+            first_page = list(self._yield_catalogues_from(response.text))
+            del response
+            yield first_page
+            for page in range(2, last_page + 1):
+                page_response = await pending.pop(page)
+                fill_window()
+                if page_response is not None:
+                    catalogues = list(self._yield_catalogues_from(page_response.text))
+                    del page_response
+                    yield catalogues
+        finally:
+            # Consumer closed/cancelled or a page raised: cancel the
+            # in-flight window and wait for it to unwind so no fetch
+            # outlives the search.
+            for task in pending.values():
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending.values(), return_exceptions=True)
 
     async def search(self, query: str) -> list[Catalogue]:
         """Search catalogues matching *query* across every result page."""

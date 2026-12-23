@@ -163,6 +163,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   httpx's raw `RuntimeError`: a fetch on the closed shared client
   raises `SiteRequestError`, and the ownership rule is documented
   (docstrings and README).
+- Concurrent catalogue search streams with bounded memory (tour 3
+  vague 2 point 7): later pages are fetched through a sliding
+  window of at most 5 pages in flight or buffered and yielded in
+  page order as soon as their turn comes, instead of gathering
+  every response (up to 500 pages) before the first result.
+  Failed later pages are still skipped, unexpected errors still
+  propagate in page order, and closing or cancelling the consumer
+  cancels the in-flight window.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of
