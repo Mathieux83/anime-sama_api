@@ -47,6 +47,11 @@ def open_silent_process(command: list[str]) -> subprocess.Popen[bytes]:
             f"Player not found: {command[0]}. "
             "Check the internal_player_command setting."
         ) from exc
+    except OSError as exc:
+        raise PlayerLaunchError(
+            f"Could not start player {command[0]}: {exc}. "
+            "Check the internal_player_command setting."
+        ) from exc
 
 
 def _player_command(target: str, args: list[str] | None) -> list[str]:

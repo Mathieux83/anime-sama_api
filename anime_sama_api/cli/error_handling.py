@@ -46,18 +46,19 @@ def reaction_to(msg: str | None) -> Reaction:
 def ydl_log_filter(record: LogRecord) -> bool:
     if record.filename != "YoutubeDL.py":
         return True
+    text = str(record.msg)
 
     match record.levelname:
         case "WARNING":
             return all(
-                msg not in record.msg
+                msg not in text
                 for msg in (
                     "Falling back on generic information extractor",
                     "Live HLS streams are not supported by the native downloader.",
                 )
             )
         case "ERROR":
-            return not reaction_to(record.msg)
+            return not reaction_to(text)
         case _:
             return True
 
