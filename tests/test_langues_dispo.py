@@ -1,9 +1,11 @@
 """``languesDispo``: fetch only the languages a season page declares.
 
-The bdd script of a real season page declares the available
-languages (``var languesDispo = ["vostfr","vf"];`` on the measured
-DBZ saison 1 page). ``Season`` fetches one page first -- the
-language named by the season URL when it ends with a language id,
+A real season page declares the available languages in a plain
+inline script after the bdd script (``var languesDispo =
+["vostfr","vf"];`` on the measured DBZ saison 1 page, outside
+``<script data-source="bdd">``). ``Season`` fetches one page
+first -- the language named by the season URL when it ends with
+a language id,
 otherwise vostfr -- reads that declaration without executing any
 JavaScript, and fetches only the declared languages instead of
 probing all nine language ids and tolerating seven 404s. A missing
@@ -33,14 +35,18 @@ def make_html(ref="lien:101", langues=None, *, prefix="", extra=""):
         'var epsJeton = "fixture-token";',
         "var epsOrdreFinal = true;",
     ]
+    # Real structure: languesDispo lives in its own plain inline
+    # script after the bdd script, not inside it.
+    langues_script = ""
     if langues is not None:
-        declarations.append(f"var languesDispo = {langues};")
+        langues_script = f"<script>\nvar languesDispo = {langues};\n</script>"
     return (
         '<script data-source="bdd">'
         + prefix
         + "".join(declarations)
         + "</script>"
         + extra
+        + langues_script
         + "<script>resetListe();\n\tfinirListe(1);\n}</script>"
     )
 
@@ -259,3 +265,43 @@ def test_parse_page_reads_langues_dispo():
 )
 def test_parse_page_unreadable_langues_dispo_is_none(langues):
     assert parse_page(make_html(langues=langues)).languages is None
+
+
+def test_parse_page_langues_dispo_decoys_outside_scripts_ignored():
+    # Only executable inline <script> contents are searched: a
+    # declaration in visible text, an attribute, an HTML comment,
+    # inert template content or a raw-text element is a decoy, as
+    # is one inside a string/comment of an inline script.
+    decoys = (
+        '<p>var languesDispo = ["va"];</p>'
+        '<div data-x="var languesDispo = ["va"];"></div>'
+        '<!-- var languesDispo = ["va"]; -->'
+        '<template><script>var languesDispo = ["va"];</script></template>'
+        '<textarea>var languesDispo = ["va"];</textarea>'
+        "<script>var s = 'var languesDispo = [\"va\"];';"
+        '/* var languesDispo = ["va"]; */</script>'
+    )
+    data = parse_page(make_html(langues='["vostfr", "vf"]', extra=decoys))
+    assert data.languages == ("vostfr", "vf")
+    data = parse_page(make_html(extra=decoys))
+    assert data.languages is None
+
+
+def test_parse_page_duplicate_langues_dispo_first_in_document_wins():
+    # Deterministic duplicate rule: the first declaration in
+    # document order wins, whether it sits in the bdd script or in
+    # a plain inline script; later duplicates are ignored.
+    bdd_first = (
+        '<script data-source="bdd">var eps1 = ["lien:101"];'
+        'var epsJeton = "fixture-token";'
+        'var languesDispo = ["va"];</script>'
+        '<script>var languesDispo = ["vostfr", "vf"];</script>'
+    )
+    assert parse_page(bdd_first).languages == ("va",)
+    inline_first = (
+        '<script>var languesDispo = ["vostfr", "vf"];</script>'
+        '<script data-source="bdd">var eps1 = ["lien:101"];'
+        'var epsJeton = "fixture-token";'
+        'var languesDispo = ["va"];</script>'
+    )
+    assert parse_page(inline_first).languages == ("vostfr", "vf")

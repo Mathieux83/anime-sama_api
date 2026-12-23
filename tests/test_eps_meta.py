@@ -1,9 +1,11 @@
 """``epsMeta`` / ``lecteursInfos``: filter and rank before resolving.
 
-A real season page declares, next to the epsN arrays, ``epsMeta``
-(link id -> [host] or [host, state], state 1/2 = deleted video) and
-``lecteursInfos`` (host -> {nom, pub, hd, mort}). Reading that
-metadata without executing JavaScript lets banned/deleted/dead
+A real season page declares ``epsMeta`` in the bdd script, next
+to the epsN arrays (link id -> [host] or [host, state], state 1/2
+= deleted video), and ``lecteursInfos`` (host -> {nom, pub, hd,
+mort}) in a separate plain inline script after it, next to
+``languesDispo``. Reading that metadata without executing
+JavaScript lets banned/deleted/dead
 players be dropped and preferred players ranked *before* any
 lien.php request, instead of resolving every reference first. The
 metadata is untrusted server data: bounded, validated, and a lying
@@ -32,16 +34,20 @@ def make_html(players, *, eps_meta=None, infos=None, prefix=""):
     ]
     declarations.append('var epsJeton = "fixture-token";')
     declarations.append("var epsOrdreFinal = true;")
-    declarations.append('var languesDispo = ["vostfr"];')
     if eps_meta is not None:
         declarations.append(f"var epsMeta = {eps_meta};")
+    # Real structure: languesDispo then lecteursInfos in their own
+    # plain inline script after the bdd script, not inside it.
+    infos_script = '<script>\nvar languesDispo = ["vostfr"];\n'
     if infos is not None:
-        declarations.append(f"var lecteursInfos = {infos};")
+        infos_script += f"var lecteursInfos = {infos};\n"
+    infos_script += "</script>"
     return (
         '<script data-source="bdd">'
         + prefix
         + "".join(declarations)
         + "</script>"
+        + infos_script
         + "<script>resetListe();\n\tfinirListe(1);\n}</script>"
     )
 
@@ -345,3 +351,35 @@ def test_parse_page_reads_lecteurs_infos_bounded():
     for bad in ('"text"', "[1,2]", "{"):
         data = parse_page(make_html(PLAYERS, infos=bad))
         assert data.host_infos == {}
+
+
+def test_parse_page_lecteurs_infos_decoys_outside_scripts_ignored():
+    # Same search perimeter as languesDispo: only executable inline
+    # <script> contents; text/attribute/comment/template/raw-text
+    # and string/comment decoys never reach the parser.
+    decoys = (
+        '<p>var lecteursInfos = {"decoy.example": {"mort": true}};</p>'
+        '<!-- var lecteursInfos = {"decoy.example": {"mort": true}}; -->'
+        "<template><script>var lecteursInfos = "
+        '{"decoy.example": {"mort": true}};</script></template>'
+        "<script>/* var lecteursInfos = "
+        '{"decoy.example": {"mort": true}}; */</script>'
+    )
+    infos = json.dumps({"ansembed.net": {"nom": "Vidmoly", "mort": False}})
+    html = make_html(PLAYERS, eps_meta=EPS_META, infos=infos)
+    data = parse_page(html.replace("</script>", "</script>" + decoys, 1))
+    assert data.host_infos == {"ansembed.net": ("Vidmoly", False)}
+    data = parse_page(make_html(PLAYERS, eps_meta=EPS_META) + decoys)
+    assert data.host_infos == {}
+
+
+def test_parse_page_duplicate_lecteurs_infos_first_in_document_wins():
+    # First declaration in document order wins (bdd or inline
+    # script); later duplicates are ignored.
+    bdd_first = (
+        '<script data-source="bdd">var eps1 = ["lien:11"];'
+        'var epsJeton = "fixture-token";'
+        'var lecteursInfos = {"uqload.vc": {"nom": "First"}};</script>'
+        '<script>var lecteursInfos = {"uqload.vc": {"nom": "Second"}};</script>'
+    )
+    assert parse_page(bdd_first).host_infos == {"uqload.vc": ("First", False)}
