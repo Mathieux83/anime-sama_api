@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import re
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from importlib import metadata
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from httpx._client import UseClientDefault
@@ -31,6 +33,8 @@ class SiteRequestError(httpx.HTTPError):
     ``httpx.HTTPStatusError`` is no longer raised by the catalogue,
     search, or homepage paths (since 0.4.1.4).
     """
+
+    status_code: int | None = None
 
     def __init__(self, message: str, *, request: httpx.Request | None = None) -> None:
         super().__init__(message)
@@ -142,16 +146,21 @@ def is_definitive_failure(status_code: int) -> bool:
     return 400 <= status_code < 500 and status_code not in _RETRYABLE_STATUSES
 
 
+def _safe_url(url: object) -> str:
+    """URL safe for error messages: the query may carry a token (lien.php?j=)."""
+    return urlunsplit(urlsplit(str(url))._replace(query="", fragment=""))
+
+
 def error_for_response(response: httpx.Response) -> SiteRequestError:
     """Build the clear error for a returned error or redirect status."""
     request = _request_or_none(response)
-    target = f"Request to {request.url}" if request is not None else "Request"
+    target = f"Request to {_safe_url(request.url)}" if request else "Request"
     if is_redirect_status(response):
         location = response.headers.get("location")
         if location:
             message = (
                 f"{target} returned status {response.status_code} with a "
-                f"Location header pointing to {location}, which cannot be "
+                f"Location header pointing to {_safe_url(location)}, which cannot be "
                 "used as a page; the site may have moved, so re-resolve "
                 "its URL with find_site_url."
             )
@@ -170,7 +179,9 @@ def error_for_response(response: httpx.Response) -> SiteRequestError:
             f"{target} failed with status {response.status_code}; "
             "please try again later."
         )
-    return SiteRequestError(message, request=request)
+    error = SiteRequestError(message, request=request)
+    error.status_code = response.status_code
+    return error
 
 
 def _retry_after_delay(
@@ -215,7 +226,7 @@ def _retry_delay(
 
 
 def _error_detail(error: httpx.HTTPError) -> str:
-    detail = str(error).strip()
+    detail = re.sub(r"\?[^\s'\"]*", "", str(error)).strip()  # drop any query (token)
     if not detail:
         # Some transport errors stringify to ""; the class name still
         # tells the user what happened (e.g. a ReadTimeout).
@@ -274,9 +285,9 @@ async def get_with_retries(
             )
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)
-            last_url = f" (last at {request.url})" if request is not None else ""
+            last_url = f" (last at {_safe_url(request.url)})" if request else ""
             raise SiteRequestError(
-                f"Request to {url} hit a redirect loop{last_url}; "
+                f"Request to {_safe_url(url)} hit a redirect loop{last_url}; "
                 "the site may have moved, so re-resolve its URL with "
                 "find_site_url.",
                 request=request,
@@ -288,7 +299,7 @@ async def get_with_retries(
                 await sleep(_backoff_delay(attempt))
         except httpx.HTTPError as exc:
             raise SiteRequestError(
-                f"Request to {url} failed ({_error_detail(exc)}); "
+                f"Request to {_safe_url(url)} failed ({_error_detail(exc)}); "
                 "please try again later.",
                 request=_request_or_none(exc),
             ) from exc
@@ -308,12 +319,12 @@ async def get_with_retries(
                     await sleep(_backoff_delay(attempt))
     if last_response is not None:
         raise SiteRequestError(
-            f"Request to {url} failed with status {last_response.status_code} "
+            f"Request to {_safe_url(url)} failed with status {last_response.status_code} "
             f"after {attempts} attempts; please try again later.",
             request=_request_or_none(last_response),
         )
     raise SiteRequestError(
-        f"Request to {url} failed after {attempts} attempts "
+        f"Request to {_safe_url(url)} failed after {attempts} attempts "
         f"({_error_detail(last_error) if last_error is not None else 'unknown error'}); "
         "please try again later.",
         request=_request_or_none(last_error) if last_error is not None else None,
