@@ -125,16 +125,11 @@ class Catalogue(OwnedClientMixin):
             r'panneauAnime\("(.+?)", *"(.+?)(?:vostfr|vf)"\);?', page_without_comments
         ):
             segments = link.removesuffix("/").split("/")
-            if any(char in link for char in ":\\?#") or any(
-                segment in ("", ".", "..") for segment in segments
-            ):
-                logger.warning(
-                    "seasons: skipping non-relative season link %r on %s",
-                    link,
-                    self.url,
-                )
-                continue
             try:
+                if any(char in link for char in ":\\?#") or any(
+                    segment in ("", ".", "..") for segment in segments
+                ):
+                    raise ValueError(link)
                 seasons.append(
                     Season(
                         url=self.url + link,
@@ -146,9 +141,7 @@ class Catalogue(OwnedClientMixin):
                 )
             except ValueError:
                 logger.warning(
-                    "seasons: skipping invalid season link %r on %s",
-                    link,
-                    self.url,
+                    "seasons: skipping invalid season link %r on %s", link, self.url
                 )
         return seasons
 
@@ -189,7 +182,7 @@ class Catalogue(OwnedClientMixin):
 
     async def news(self) -> str:
         """Return the catalogue's news line, or "" when absent."""
-        return await self._page_text(r"Actualit\u00e9.+?>(.+?)<")
+        return await self._page_text(r"Actualité.+?>(.+?)<")
 
     async def state(self) -> str:
         """Return the release state (a ``State`` literal), or "" when unknown."""
@@ -203,12 +196,12 @@ class Catalogue(OwnedClientMixin):
 
     async def year(self) -> int | None:
         """Return the release year from the info block, or None."""
-        labels = ("diffusion", "ann\u00e9e", "ann\u00e9e de sortie", "d\u00e9but")
+        labels = ("diffusion", "année", "année de sortie", "début")
         return await self._info_int(labels, r"\b(?:19|20)\d{2}\b")
 
     async def episode_count(self) -> int | None:
         """Return the announced episode count, or None."""
-        return await self._info_int(("\u00e9pisodes",), r"\d+")
+        return await self._info_int(("épisodes",), r"\d+")
 
     async def chapter_count(self) -> int | None:
         """Deprecated: Anime-Sama no longer provides chapter counts."""
@@ -237,7 +230,7 @@ class Catalogue(OwnedClientMixin):
     async def synopsis(self) -> str:
         """Return the synopsis text, or "" when absent."""
         return await self._page_text(
-            r"<p\b[^>]*id=[\"\x27][^\"\x27]*\bsynopsisText\b[^\"\x27]*[\"\x27][^>]*>(.*?)</p\s*>",
+            r"<p\b[^>]*id=[\"'][^\"']*\bsynopsisText\b[^\"']*[\"'][^>]*>(.*?)</p\s*>",
             re.IGNORECASE | re.DOTALL,
         )
 

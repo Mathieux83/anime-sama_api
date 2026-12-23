@@ -249,11 +249,6 @@ def _validate_user_values(values: dict[str, Any]) -> None:
                 )
 
     check_string_list("prefer_languages", values["prefer_languages"])
-    if not values["prefer_languages"]:
-        raise ConfigError(
-            "Invalid prefer_languages: it must not be empty; "
-            'list at least one language, e.g. ["VOSTFR"]'
-        )
     for name in ("download_path", "episode_path"):
         if not isinstance(values[name], str):
             raise invalid(name, "a string", values[name])

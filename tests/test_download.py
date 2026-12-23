@@ -528,6 +528,7 @@ def test_download_episodes_cancellation_interrupts_retry_wait(monkeypatch, tmp_p
         max_retry_time=1024,
         format="",
         format_sort="",
+        show_players=False,
     )
 
     async def cancel_during_backoff():

@@ -270,11 +270,6 @@ class Season(OwnedClientMixin):
             )
         return pages, rows
 
-    def _get_players_from(
-        self, page: SeasonLangPage, rows: _Rows
-    ) -> list[DeferredPlayers]:
-        return rows[page.lang_id]
-
     def _unsupported_episode_format(
         self, name: str, page_url: str
     ) -> EpisodeDataUnavailableError:
@@ -562,7 +557,7 @@ class Season(OwnedClientMixin):
         / ``SiteRequestError`` from page fetches.
         """
         pages, rows = await self._load_pages(refresh=refresh)
-        players_list = [self._get_players_from(page, rows) for page in pages]
+        players_list = [rows[page.lang_id] for page in pages]
         if not any(players_list):
             raise EpisodeDataUnavailableError(
                 f"Could not parse episode players for {self.series_name} - {self.name} ({self.url}). Anime-Sama's page structure may have changed."
