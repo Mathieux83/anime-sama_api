@@ -45,7 +45,7 @@ from anime_sama_api.episode import (
 )
 from anime_sama_api.langs import Lang
 
-from ..link_resolver import RateLimitedError
+from ..link_resolver import LinkError, RateLimitedError, validate_url
 
 logger = logging.getLogger(__name__)
 logger.addFilter(ydl_log_filter)
@@ -252,6 +252,11 @@ def download(
         ):
             if stopped is not None and stopped.is_set():
                 break
+            try:
+                validate_url(player)
+            except (LinkError, ValueError):
+                logger.warning("Skipping invalid player URL %r", player)
+                continue
             download_progress.reset(
                 me,
                 start=False,
