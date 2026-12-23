@@ -99,18 +99,21 @@ def _sort_and_filter(
     consumption.
     """
 
+    prefer = [host.strip().lower() for host in prefer_players]
+    ban = {host.strip().lower() for host in ban_players}
+
     def ban_filter(player: str) -> bool:
         player_hostname = urlparse(player).hostname
         if player_hostname is None:
             return False
-        return player_hostname in ban_players
+        return player_hostname in ban
 
     def key(player: str) -> int:
         player_hostname = urlparse(player).hostname
         if player_hostname is None:
             return 0
         try:
-            return prefer_players.index(player_hostname) - len(prefer_players)
+            return prefer.index(player_hostname) - len(prefer)
         except ValueError:
             return 0
 

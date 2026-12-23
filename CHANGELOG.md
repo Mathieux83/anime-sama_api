@@ -124,6 +124,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A name/player count mismatch warns naming both counts and pairs
   only up to the shorter list, without inventing episode names for
   extra rows or player-less episodes for extra names.
+- Host/origin normalisation (tour 3 vague 2 point 12):
+  `prefer_players`/`ban_players` hostnames are stripped and
+  lowercased before matching, so `B.TEST` bans `b.test`; catalogue
+  and new-episode cards are compared to the site on scheme,
+  hostname and effective port, so an explicit default port
+  (`:443`/`:80`) is same-origin while a non-default port stays
+  cross-origin; and root-relative card URLs keep a `site_url`
+  path prefix (`https://example.test/prefix/` +
+  `/catalogue/...`), with absolute card URLs unchanged.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of
