@@ -3,6 +3,7 @@ import logging
 import re
 import warnings
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from html.parser import HTMLParser
 from typing import Literal, get_args
 
 from httpx import AsyncClient
@@ -29,6 +30,173 @@ Type = Literal["Anime", "Film", "Scans", "Webtoon", "Autres"]
 State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
 
 logger = logging.getLogger(__name__)
+
+# Season names and links are short; bounding each panneauAnime
+# argument keeps the scan linear on a trapped page (audit tour 3,
+# finding 1: the old regex took 34 s on 20 KiB of unclosed calls).
+_MAX_PANNEAU_ARG = 512
+_MAX_PANNEAU_SPACES = 64
+
+
+def _quoted_arg(page: str, start: int) -> tuple[str, int] | None:
+    """Bounded double-quoted argument at *start*, or None.
+
+    Returns the raw value (escapes kept, as the old regex returned
+    them) and the index just past the closing quote. A newline or
+    an argument longer than the bound fails the call.
+    """
+    limit = min(len(page), start + _MAX_PANNEAU_ARG + 1)
+    close = page.find('"', start, limit)
+    if close == -1:
+        return None
+    value = page[start:close]
+    if "\\" not in value:
+        if "\n" in value or "\r" in value:
+            return None
+        return value, close + 1
+    index = start
+    while index < limit:
+        char = page[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == '"':
+            return page[start:index], index + 1
+        if char in "\r\n":
+            return None
+        index += 1
+    return None
+
+
+def _panneau_anime_calls(page: str) -> list[tuple[str, str]]:
+    """(name, link) of each panneauAnime call, in page order.
+
+    Linear scan replacing the old regex: the search position only
+    moves forward and each argument is bounded, so unclosed calls
+    cannot make later calls rescan the whole page. The link keeps
+    the old shape: the ``vostfr``/``vf`` suffix is stripped.
+    """
+    marker = 'panneauAnime("'
+    calls: list[tuple[str, str]] = []
+    pos = 0
+    while True:
+        start = page.find(marker, pos)
+        if start == -1:
+            return calls
+        pos = start + len(marker)
+        name_arg = _quoted_arg(page, pos)
+        if name_arg is None or not name_arg[0]:
+            continue
+        name, index = name_arg
+        if index >= len(page) or page[index] != ",":
+            continue
+        index += 1
+        spaces = 0
+        while index < len(page) and page[index] == " " and spaces < _MAX_PANNEAU_SPACES:
+            index += 1
+            spaces += 1
+        if index >= len(page) or page[index] != '"':
+            continue
+        link_arg = _quoted_arg(page, index + 1)
+        if link_arg is None:
+            continue
+        link, index = link_arg
+        suffix = next((lang for lang in ("vostfr", "vf") if link.endswith(lang)), None)
+        if suffix is None or len(link) <= len(suffix):
+            continue
+        if index >= len(page) or page[index] != ")":
+            continue
+        calls.append((name, link[: -len(suffix)]))
+        pos = index + 1
+        if pos < len(page) and page[pos] == ";":
+            pos += 1
+
+
+class _CataloguePageParser(HTMLParser):
+    """Linear scan for the oe-infos pairs and the synopsis text.
+
+    Replaces the ``<dl ...>(.*?)</dl>`` / ``<p id=synopsisText>``
+    regexes, quadratic on unclosed blocks. Captured text is plain
+    (entities decoded by the parser, tags become a space, as
+    ``clean_html`` did on the captured HTML), whitespace-collapsed.
+    Unclosed dt/dd/p elements yield nothing, as before.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.values: dict[str, list[str]] = {}
+        self.synopsis = ""
+        self._synopsis_done = False
+        self._info_depth = 0
+        self._capture: str | None = None
+        self._parts: list[str] = []
+        self._label: str | None = None
+
+    def _clean_parts(self) -> str:
+        return " ".join("".join(self._parts).split())
+
+    def _start_capture(self, kind: str) -> None:
+        self._capture = kind
+        self._parts = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "dl" and (
+            self._info_depth
+            or re.search(r"\boe-infos\b", attributes.get("class") or "", re.IGNORECASE)
+        ):
+            self._info_depth += 1
+        if self._capture is not None:
+            self._parts.append(" ")
+        elif (
+            tag == "p"
+            and not self._synopsis_done
+            and re.search(
+                r"\bsynopsisText\b", attributes.get("id") or "", re.IGNORECASE
+            )
+        ):
+            self._start_capture("synopsis")
+        elif self._info_depth and tag == "dt":
+            self._label = None
+            self._start_capture("dt")
+        elif self._info_depth and tag == "dd" and self._label is not None:
+            self._start_capture("dd")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "dl" and self._info_depth:
+            self._info_depth -= 1
+            if not self._info_depth:
+                self._label = None
+                if self._capture in ("dt", "dd"):
+                    self._capture = None
+            return
+        if self._capture == tag or (self._capture == "synopsis" and tag == "p"):
+            cleaned = self._clean_parts()
+            if self._capture == "dt":
+                self._label = cleaned.casefold()
+            elif self._capture == "dd" and self._label is not None:
+                self.values.setdefault(self._label, []).append(cleaned)
+                self._label = None
+            elif self._capture == "synopsis":
+                self.synopsis = cleaned
+                self._synopsis_done = True
+            self._capture = None
+        elif self._capture is not None:
+            self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._capture is not None:
+            self._parts.append(data)
+        elif self._label is not None and data.strip():
+            # Only whitespace may sit between </dt> and <dd>.
+            self._label = None
+
+
+def _parse_catalogue_page(page: str) -> _CataloguePageParser:
+    parser = _CataloguePageParser()
+    parser.feed(page)
+    parser.close()
+    return parser
 
 
 def _raise_for_unknown_languages(languages: Iterable[str]) -> None:
@@ -138,9 +306,7 @@ class Catalogue(OwnedClientMixin):
         page_without_comments = remove_some_js_comments(string=await self.page())
 
         seasons: list[Season] = []
-        for name, link in re.findall(
-            r'panneauAnime\("(.+?)", *"(.+?)(?:vostfr|vf)"\);?', page_without_comments
-        ):
+        for name, link in _panneau_anime_calls(page_without_comments):
             segments = link.removesuffix("/").split("/")
             try:
                 if any(char in link for char in ":\\?#") or any(
@@ -166,22 +332,7 @@ class Catalogue(OwnedClientMixin):
         return seasons
 
     async def _info_values(self) -> dict[str, list[str]]:
-        values: dict[str, list[str]] = {}
-        page = await self.page()
-        info_blocks = re.findall(
-            r"""<dl\b[^>]*class=["'][^"']*\boe-infos\b[^"']*["'][^>]*>(.*?)</dl\s*>""",
-            page,
-            re.IGNORECASE | re.DOTALL,
-        )
-        for block in info_blocks:
-            for label, value in re.findall(
-                r"<dt\b[^>]*>(.*?)</dt\s*>\s*<dd\b[^>]*>(.*?)</dd\s*>",
-                block,
-                re.IGNORECASE | re.DOTALL,
-            ):
-                clean_label = clean_html(label).casefold()
-                values.setdefault(clean_label, []).append(clean_html(value))
-        return values
+        return _parse_catalogue_page(await self.page()).values
 
     async def _info_text(self, label: str) -> str | None:
         values = (await self._info_values()).get(label, [])
@@ -251,10 +402,7 @@ class Catalogue(OwnedClientMixin):
 
     async def synopsis(self) -> str:
         """Return the synopsis text, or "" when absent."""
-        return await self._page_text(
-            r"<p\b[^>]*id=[\"'][^\"']*\bsynopsisText\b[^\"']*[\"'][^>]*>(.*?)</p\s*>",
-            re.IGNORECASE | re.DOTALL,
-        )
+        return _parse_catalogue_page(await self.page()).synopsis
 
     async def is_mature(self) -> bool:
         """Return True if the catalogue contain a warning about adult content"""

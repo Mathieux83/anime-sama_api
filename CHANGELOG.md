@@ -108,6 +108,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Catalogue/provider parsing is linear on trapped pages (tour 3
+  vague 1 point 1): `panneauAnime` season calls are scanned with
+  bounded arguments instead of a regex that took 34 s on 20 KiB of
+  unclosed calls, the `oe-infos` block, the synopsis paragraph and
+  provider anchors are read with `HTMLParser`, and the pagination
+  stack no longer rescans itself on orphan end tags. Assumed
+  contracts: a season name/link over 512 characters is skipped
+  (the next call still parses), and provider anchor text is read
+  up to 1024 characters.
 - The RSS example only emits an `<enclosure>` when the release image
   is a non-empty absolute http(s) URL; empty, relative or
   other-scheme image URLs are omitted instead of producing an

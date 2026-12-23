@@ -26,7 +26,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import clean_html, is_literal, parse_http_url
+from .utils import is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -221,10 +221,65 @@ def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
     return None
 
 
-_ANCHOR_RE = re.compile(
-    r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
+class _AnchorParser(HTMLParser):
+    """Collect (href, inner text) anchors in one linear pass.
+
+    Replaces the ``<a ...>(.*?)</a>`` regex, quadratic on unclosed
+    anchors (audit tour 3, finding 1). Inner text is plain
+    (entities decoded, tags become a space) and capped: the only
+    reader looks for a short provider label. A new ``<a>`` closes
+    the previous one, as in HTML; a final unclosed anchor is
+    dropped, as the regex dropped it.
+    """
+
+    _MAX_INNER = 1024
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.anchors: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._parts: list[str] = []
+        self._inner_len = 0
+
+    def _append(self, text: str) -> None:
+        room = self._MAX_INNER - self._inner_len
+        if room > 0:
+            self._parts.append(text[:room])
+            self._inner_len += min(len(text), room)
+
+    def _finish(self) -> None:
+        if self._href:
+            inner = " ".join("".join(self._parts).split())
+            self.anchors.append((self._href, inner))
+        self._href = None
+        self._parts = []
+        self._inner_len = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._finish()
+            self._href = dict(attrs).get("href") or None
+        elif self._href is not None:
+            self._append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._finish()
+        elif self._href is not None:
+            self._append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._append(data)
+
+
+def _anchors(text: str) -> list[tuple[str, str]]:
+    parser = _AnchorParser()
+    parser.feed(text)
+    parser.close()
+    return parser.anchors
+
+
 _META_REFRESH_RE = re.compile(
     r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
     r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
@@ -305,10 +360,11 @@ def _next_url(response) -> str | None:
     current_url = str(response.url)
 
     # 1. Provider page: the "Accéder à Anime-Sama" link.
-    for href, inner in _ANCHOR_RE.findall(text):
-        cleaned = clean_html(inner).casefold()
+    anchors = _anchors(text)
+    for href, inner in anchors:
+        cleaned = inner.casefold()
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
-            return urljoin(current_url, unescape(href))
+            return urljoin(current_url, href)
 
     # 2. HTML meta refresh interstitial.
     meta = _META_REFRESH_RE.search(text)
@@ -336,8 +392,8 @@ def _next_url(response) -> str | None:
     # 5. Last resort on a transfer page: a link to another anime-sama host.
     if _is_transfer_page(text, current_url):
         current_host = urlparse(current_url).netloc
-        for href, _inner in _ANCHOR_RE.findall(text):
-            candidate = urljoin(current_url, unescape(href))
+        for href, _inner in anchors:
+            candidate = urljoin(current_url, href)
             parsed = urlparse(candidate)
             if parsed.netloc != current_host and "anime-sama" in parsed.netloc:
                 return candidate
@@ -727,8 +783,13 @@ class AnimeSama(OwnedClientMixin):
         def __init__(self) -> None:
             super().__init__(convert_charrefs=True)
             self.pages: list[int] = []
-            # (tag, opens the pagination block) for each open element.
+            # (tag, opens the pagination block) for each open element,
+            # plus tag -> open positions and the open-block count, so
+            # end tags and anchor checks stay O(1) amortized instead
+            # of rescanning the whole stack (audit tour 3, finding 1).
             self._stack: list[tuple[str, bool]] = []
+            self._positions: dict[str, list[int]] = {}
+            self._block_depth = 0
 
         def handle_starttag(
             self, tag: str, attrs: list[tuple[str, str | None]]
@@ -738,7 +799,7 @@ class AnimeSama(OwnedClientMixin):
                 attributes.get(name) or "" for name in ("id", "class", "aria-label")
             ).lower()
             opens_block = "pagination" in marker
-            if tag == "a" and (opens_block or any(flag for _, flag in self._stack)):
+            if tag == "a" and (opens_block or self._block_depth):
                 match = re.search(r"(?:^|[?&])page=(\d+)", attributes.get("href") or "")
                 if match:
                     digits = match.group(1).lstrip("0")
@@ -747,13 +808,19 @@ class AnimeSama(OwnedClientMixin):
                     else:
                         self.pages.append(int(digits or "0"))
             if tag not in self._VOID_TAGS:
+                self._positions.setdefault(tag, []).append(len(self._stack))
                 self._stack.append((tag, opens_block))
+                self._block_depth += opens_block
 
         def handle_endtag(self, tag: str) -> None:
-            for index in range(len(self._stack) - 1, -1, -1):
-                if self._stack[index][0] == tag:
-                    del self._stack[index:]
-                    break
+            positions = self._positions.get(tag)
+            if not positions:
+                return
+            index = positions[-1]
+            while len(self._stack) > index:
+                popped_tag, opens_block = self._stack.pop()
+                self._positions[popped_tag].pop()
+                self._block_depth -= opens_block
 
     @staticmethod
     def _last_search_page(html: str) -> int:
