@@ -18,6 +18,7 @@ from .link_resolver import (
     PageData,
     RateLimitedError,
     _bounded_field,
+    _page_js_views,
     parse_page,
 )
 from .site_http import (
@@ -502,15 +503,20 @@ class Season(OwnedClientMixin):
         self, page: SeasonLangPage, number_of_episodes: int, number_of_episodes_max: int
     ) -> list[str]:
         html = remove_some_js_comments(page.html)
+        # Locate resetListe on the masked view (a fake in a //
+        # comment or a string is blanked there, so it cannot win
+        # as the last match); split the calls from the
+        # comment-free view at the same offset.
+        clean, masked = _page_js_views(html)
         starts = [
-            match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", html)
+            match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", masked)
         ]
         page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
         if not starts:
             raise EpisodeDataUnavailableError(
                 f"Could not find episode names for {self.series_name} - {self.name} ({page_url})."
             )
-        functions_list = self._split_episode_calls(html[starts[-1] :])
+        functions_list = self._split_episode_calls(clean[starts[-1] :])
         episodes_name: list[str] = []
         for function in functions_list:
             names, finished = self._episode_names_from_call(
