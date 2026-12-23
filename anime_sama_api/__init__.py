@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import NoReturn, cast
 
 from .catalogue import Catalogue
+from .cli.config import ConfigError
 from .episode import Episode, Languages, Players
 from .langs import Lang, LangId, flags, id2lang, lang2ids
 from .link_resolver import LinkError, RateLimitedError
@@ -57,6 +58,7 @@ __all__ = [
     "AnimeSama",
     "Catalogue",
     "CliExtraMissingError",
+    "ConfigError",
     "Episode",
     "EpisodeDataUnavailableError",
     "EpisodeRelease",

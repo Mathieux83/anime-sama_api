@@ -214,13 +214,23 @@ def _render_user_config(values: dict[str, Any]) -> str:
 def _backup_config_file(path: Path) -> Path:
     """Copy ``path`` to a dated ``.bak`` sibling; return the backup."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.name}.bak-{stamp}")
-    counter = 1
-    while backup.exists():
-        backup = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+    data = path.read_bytes()
+    counter = 0
+    while True:
+        suffix = f"-{counter}" if counter else ""
+        backup = path.with_name(f"{path.name}.bak-{stamp}{suffix}")
         counter += 1
-    backup.write_bytes(path.read_bytes())
-    return backup
+        # Never write through a symlink: a dangling one reports
+        # exists() False and exclusive creation follows it on Windows.
+        if backup.is_symlink():
+            continue
+        try:
+            # "xb": a same-second backup is never overwritten.
+            with backup.open("xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            continue
+        return backup
 
 
 def _write_user_config(path: Path, values: dict[str, Any]) -> None:
