@@ -31,6 +31,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Test suite reorganised by topic: the 91 generically named audit
+  test files (rescan/revue/tour/vague) are merged into 11 thematic
+  files (redaction, URL safety, HTTP redirects and bodies, catalogue
+  and season lifecycle, HTML/JS parsing, parsing bounds, download
+  safety, players and languages, search and catalogue, CLI/config
+  examples, public API surface). No test was added, removed or
+  changed: 1603 tests before and after.
 - Internal helpers shared between package modules no longer carry
   a leading underscore (`safe_url`, `redact_urls`, `page_js_views`,
   `validated_page_url`, `bounded_int`, `decoded_traversal`,
