@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeVar
 from urllib.parse import urlparse, urlsplit
 
@@ -122,7 +122,11 @@ class Languages(dict[LangId, Players]):
     """Player lists keyed by site language ID (``LangId``).
 
     Unknown language IDs are dropped at construction, with a warning
-    naming the ID. An empty mapping logs a "No player available" warning.
+    naming the ID. An empty mapping logs a "No player available"
+    warning. Player lists are copied on the way in (construction and
+    item assignment), so mutating the caller's ``Players`` afterwards
+    does not change this mapping, and the reverse. Assigning an
+    unknown language ID raises ``ValueError``.
     """
 
     def __init__(self, *args: dict[LangId, Players], **kargs: Players) -> None:
@@ -131,17 +135,37 @@ class Languages(dict[LangId, Players]):
             if lang_id not in id2lang:
                 logger.warning("Unknown lang_id %r, dropping players", lang_id)
                 del self[lang_id]
+            else:
+                dict.__setitem__(self, lang_id, _copy_players(self[lang_id]))
         if not self:
             logger.warning("No player available for %s", self)
+
+    def __setitem__(self, lang_id: LangId, players: Players) -> None:
+        if lang_id not in id2lang:
+            raise ValueError(
+                f"Unknown language id {lang_id!r}: expected one of {sorted(id2lang)}."
+            )
+        dict.__setitem__(self, lang_id, _copy_players(players))
+
+    def _defensive_copy(self) -> "Languages":
+        clone = Languages.__new__(Languages)
+        dict.__init__(clone, {lang_id: _copy_players(p) for lang_id, p in self.items()})
+        return clone
 
     @property
     def availables(self) -> dict[Lang, list[Players]]:
         """The same player lists regrouped by display language (``Lang``)."""
         availables: dict[Lang, list[Players]] = {}
         for lang_id, players in self.items():
-            if availables.get(id2lang[lang_id]) is None:
-                availables[id2lang[lang_id]] = []
-            availables[id2lang[lang_id]].append(players)
+            lang = id2lang.get(lang_id)
+            if lang is None:
+                # Reachable only by bypassing __setitem__ (e.g.
+                # dict.update): a clear error, not a bare KeyError.
+                raise ValueError(
+                    f"Unknown language id {lang_id!r}: "
+                    f"expected one of {sorted(id2lang)}."
+                )
+            availables.setdefault(lang, []).append(players)
         return availables
 
     def consume_player(
@@ -168,14 +192,20 @@ class Episode:
     ``best()`` returns the first playable URL (or ``None``);
     ``consume_player()`` / ``aconsume_player()`` stream the URLs in
     preference order. Deferred ``lien:`` references are resolved on
-    demand (see ``DeferredPlayers``).
+    demand (see ``DeferredPlayers``). ``languages`` is copied on
+    construction. Equality compares every field; the hash uses only
+    the identity fields (series/season/name/index), so it stays
+    stable even though the player lists remain mutable.
     """
 
-    languages: Languages
+    languages: Languages = field(hash=False)
     series_name: str = ""
     season_name: str = ""
     _name: str = ""
     index: int = 1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "languages", self.languages._defensive_copy())
 
     @property
     def name(self) -> str:
@@ -305,6 +335,16 @@ class DeferredPlayers(Players):
         return _sort_and_filter(resolved, prefer_players, ban_players)
 
 
+def _copy_players(players: Players) -> Players:
+    # Order-preserving copy: Players(...) would re-swap the first two
+    # URLs and DeferredPlayers must keep its resolver (shared cache).
+    if isinstance(players, DeferredPlayers):
+        return DeferredPlayers(list(players), players.resolver)
+    clone = Players()
+    list.extend(clone, players)
+    return clone
+
+
 _Candidate = TypeVar("_Candidate")
 
 
@@ -401,7 +441,13 @@ def candidates_for(
     seen: set[tuple[int | None, str]] = set()
     for language in order:
         for lang_id, players in episode.languages.items():
-            if id2lang[lang_id] != language:
+            lang = id2lang.get(lang_id)
+            if lang is None:
+                raise ValueError(
+                    f"Unknown language id {lang_id!r}: "
+                    f"expected one of {sorted(id2lang)}."
+                )
+            if lang != language:
                 continue
             for ref in players:
                 owner = (

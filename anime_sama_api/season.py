@@ -168,7 +168,7 @@ class Season(OwnedClientMixin):
             for target in lang2ids[flagid2lang[matches[0]]]:
                 if target not in mapping:
                     pages.append(replace(mapping["vostfr"], lang_id=target))
-                    rows[target] = rows["vostfr"]
+                    rows[target] = list(rows["vostfr"])
                     break
 
     async def get_all_pages(self, *, refresh: bool = False) -> list[SeasonLangPage]:
@@ -183,10 +183,11 @@ class Season(OwnedClientMixin):
         ``EpisodeDataUnavailableError`` when no language page is
         usable, ``RateLimitedError`` on a persistent 429, and
         ``SiteRequestError`` on other request failures.
-        Languages answering 410 are skipped like 404s.
+        Languages answering 410 are skipped like 404s. The returned
+        pages are copies: mutating them does not corrupt the cache.
         """
         pages, _rows = await self._load_pages(refresh=refresh)
-        return list(pages)
+        return [replace(page) for page in pages]
 
     async def _load_pages(self, *, refresh: bool) -> _LoadedPages:
         async with self._load_lock:
@@ -555,7 +556,9 @@ class Season(OwnedClientMixin):
         Raises ``EpisodeDataUnavailableError`` when episode data or
         players cannot be retrieved or parsed (unknown or malformed
         page formats included), and propagates ``RateLimitedError``
-        / ``SiteRequestError`` from page fetches.
+        / ``SiteRequestError`` from page fetches. Each call returns
+        fresh episodes with copied player lists: mutating them does
+        not corrupt the cached rows for the next call.
         """
         pages, rows = await self._load_pages(refresh=refresh)
         players_list = [rows[page.lang_id] for page in pages]
