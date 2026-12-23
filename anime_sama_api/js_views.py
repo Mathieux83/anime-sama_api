@@ -1,7 +1,5 @@
 """JavaScript/HTML views of inline scripts. No JavaScript execution."""
 
-# array[int] annotations: array is only subscriptable at runtime
-# from Python 3.12; postponed evaluation keeps 3.11 working.
 from __future__ import annotations
 
 import re
@@ -10,10 +8,6 @@ from html.parser import HTMLParser
 from typing import cast
 
 
-# Defined here (refactor step 3): the extraction below raises it
-# and link_resolver re-exports it, so defining it in
-# link_resolver would be circular. Same class object, same
-# import paths for callers.
 class LinkError(RuntimeError):
     pass
 
@@ -65,19 +59,6 @@ _REGEX_KEYWORDS = {
     "void",
     "yield",
 }
-
-
-# Blanking is recorded as merged (start, end) spans in flat
-# array("I") pairs (8 bytes per span), never as two list(source)
-# copies: those held one 1-char str slot per character per view, and
-# page_js_views nested them inside two more page-sized lists -- a
-# 1 MiB page peaked near 35 MiB, extrapolating to ~335 MiB at the
-# 10 MiB body cap. Spans arrive in increasing offset order (the
-# tokenizer and the page scanner both move forward), so merging with
-# the last span keeps template literals, blanked character by
-# character, a single span. Views are rebuilt in 64 KiB chunks so
-# even adversarial span density (a tiny string every few characters)
-# retains only a bounded number of piece objects at a time.
 
 
 def _add_span(spans: array[int], start: int, end: int) -> None:
@@ -160,12 +141,7 @@ def _js_blank_spans(
     size = len(source)
     i = 0
     regex_allowed = True
-    # True while only whitespace/comments precede on the current
-    # line: a "-->" there is an HTML-like close comment (Annex B),
-    # not the "--" + ">" operator pair.
     line_clean = True
-    # Stack: "template" inside a template literal, or the brace depth
-    # of a ${...} interpolation (code mode) as an int.
     stack: list[str | int] = []
 
     def blank(start: int, end: int, *, both: bool = False) -> None:
@@ -197,9 +173,6 @@ def _js_blank_spans(
                 line_clean = True
             i += 1
             continue
-        # "//", the JS HTML-like "<!--" (which does not wait for a
-        # closing "-->"), and a line-start "-->" all comment to
-        # end of line.
         if source.startswith(("//", "<!--"), i) or (
             line_clean and source.startswith("-->", i)
         ):
@@ -320,49 +293,13 @@ def js_views(
     return clean, _blanked(source, masked_spans)
 
 
-# Shared with page_data and link_resolver, so no underscore;
-# the alias keeps the historical private name importable.
 _js_views = js_views
 
 
-# Linear HTML-context script extraction (tour 5 vague 2 point 3,
-# revue 5 point 4): searching ``<script\b`` anywhere read fake
-# calls inside ``<script-foo>``, ``<textarea>``/``<style>``/
-# ``<title>`` raw text or another tag's quoted attribute as
-# JavaScript, and a fake unterminated ``/*`` could swallow the
-# real script after it, since ``</script-foo>`` never ended the
-# fake span; symmetrically ``</script foo>`` did not close a real
-# script, so following page text was read as JavaScript. The
-# scanner below walks HTML context instead: a tag name is exact
-# (only HTML whitespace, ``/`` or ``>`` ends it, so
-# ``script-foo``/``script.foo`` are custom elements whose children
-# are still scanned), every tag end is quote-aware (attribute
-# text is never markup), raw-text/RCDATA elements are skipped to
-# their conforming end tag, and a script end tag may carry
-# attributes or a trailing solidus, as in HTML tokenization.
-# Revue 5 point 4 adds the context the first walk lacked:
-# ``<template>`` content is inert (nested templates included),
-# ``<noscript>`` is raw text while scripting is enabled, foreign
-# content (``<svg>``/``<math>``) honours the self-closing flag --
-# a self-closing foreign script is empty and must not swallow the
-# real script after it, while a non-self-closing SVG script
-# executes and still counts (a MathML script does not) -- with
-# HTML/MathML integration points, breakout tags and CDATA
-# sections, and script data is scanned through the escaped /
-# double-escaped states, so ``<!--<script></script>`` inside a
-# script only unwinds one level instead of closing it. Only
-# context-bearing elements (template, svg/math, integration
-# points) are stacked, each entry is popped at most once, and
-# every search advances past what it scanned -- tag names are
-# only compared up to the longest special name -- so a trapped
-# page stays linear and bounded.
 _TAG_NAME_RE = re.compile(r"[^ \t\n\f\r/>]+")
 _TAG_SPACE_RE = re.compile(r"[ \t\n\f\r]*")
 _ATTR_NAME_RE = re.compile(r"[^\s/>=]+")
 _UNQUOTED_VALUE_RE = re.compile(r"[^\s>]+")
-# Raw-text / RCDATA in HTML context; noscript is raw text while
-# scripting is enabled. In foreign content these names are
-# ordinary elements (title/desc are SVG integration points).
 _RAW_TEXT_ELEMENTS = frozenset(
     ["iframe", "noembed", "noframes", "noscript", "style", "textarea", "title", "xmp"]
 )
@@ -370,22 +307,14 @@ _END_TAG_RES = {
     name: re.compile(rf"</{name}(?=[ \t\n\f\r/>])", re.IGNORECASE)
     for name in _RAW_TEXT_ELEMENTS | {"script"}
 }
-# Longest name worth distinguishing ("annotation-xml"); longer
-# names are ordinary elements and are never copied or lowercased
-# whole.
 _MAX_SPECIAL_TAG_NAME = len("annotation-xml")
 _COMMENT_END_RE = re.compile(r"--!?>")
-# Script-data tokens: comment open/close drive the escaped and
-# double-escaped states, a nested <script> enters the latter and
-# its </script> only leaves it again.
 _SCRIPT_TOKEN_RE = re.compile(
     r"<!--|-->|</script(?=[ \t\n\f\r/>])|<script(?=[ \t\n\f\r/>])",
     re.IGNORECASE,
 )
 _SVG_INTEGRATION_POINTS = frozenset({"desc", "foreignobject", "title"})
 _MATH_INTEGRATION_POINTS = frozenset({"mi", "mn", "mo", "ms", "mtext"})
-# Start/end tags that break out of foreign content back to HTML
-# (font only with a color, face or size attribute).
 _FONT_BREAKOUT_ATTRS = frozenset({"color", "face", "size"})
 _ENCODING_ATTR = frozenset({"encoding"})
 _BREAKOUT_ELEMENTS = frozenset(
@@ -471,7 +400,7 @@ def _tag_end(html: str, pos: int) -> tuple[int, bool]:
             pos += 1
             continue
         name = _ATTR_NAME_RE.match(html, pos)
-        if name is None:  # a stray "=": consume it, keep moving
+        if name is None:
             pos += 1
             continue
         pos = _skip_tag_space(html, name.end())
@@ -489,7 +418,6 @@ def _tag_end(html: str, pos: int) -> tuple[int, bool]:
         elif char != ">":
             value = _UNQUOTED_VALUE_RE.match(html, pos)
             pos = value.end() if value is not None else pos + 1
-        # char == ">": the loop top returns it.
     return -1, False
 
 
@@ -514,7 +442,7 @@ def _find_attr(
             pos += 1
             continue
         name_match = _ATTR_NAME_RE.match(html, pos)
-        if name_match is None:  # a stray "="
+        if name_match is None:
             pos += 1
             continue
         name = (
@@ -603,7 +531,7 @@ def _script_end(html: str, pos: int) -> tuple[int, int]:
     ``<!--`` opener's dashes, so an overlapping ``-->`` is still
     seen), so the scan stays linear.
     """
-    state = 0  # 0 script data, 1 escaped, 2 double-escaped
+    state = 0
     while (token := _SCRIPT_TOKEN_RE.search(html, pos)) is not None:
         text = token.group().lower()
         if text == "<!--":
@@ -617,7 +545,7 @@ def _script_end(html: str, pos: int) -> tuple[int, int]:
             if state == 1:
                 state = 2
             pos = token.end()
-        elif state == 2:  # </script> only unwinds one level
+        elif state == 2:
             state = 1
             pos = token.end()
         else:
@@ -678,8 +606,6 @@ def _foreign_script_end(html: str, pos: int) -> tuple[int, int, array[int]]:
                     is not None
                 )
             ):
-                # A breakout tag pops the foreign script element;
-                # the caller reprocesses it in HTML context.
                 return lt, lt, markup
             _add_span(markup, lt, tag_end + 1)
             pos = tag_end + 1
@@ -749,8 +675,6 @@ def page_js_views(html: str) -> tuple[str, str]:
     size = len(html)
     pos = 0
     gap_start = 0
-    # Context-bearing open elements: (name, namespace). Ordinary
-    # elements are not stacked; their end tags change nothing.
     stack: list[tuple[str, str]] = []
     stacked: dict[str, int] = {}
     template_depth = 0
@@ -775,18 +699,11 @@ def page_js_views(html: str) -> tuple[str, str]:
             pass
 
     def pop_foreign() -> None:
-        # Breakout: pop until children parse as HTML again (an
-        # integration point, a template, or plain HTML).
         while stack and _stack_context(stack) != "html":
             pop()
 
     def add_script(start: int, end: int, markup: array[int] | None = None) -> None:
         nonlocal gap_start
-        # Everything outside script contents (page text and the
-        # tags themselves) is blanked in both views; script spans
-        # are offset into page coordinates, in order. Foreign
-        # markup inside the content is blanked first, so the JS
-        # scan sees the script text a browser would execute.
         _add_span(clean_spans, gap_start, start)
         _add_span(masked_spans, gap_start, start)
         source = html[start:end]
@@ -797,8 +714,6 @@ def page_js_views(html: str) -> tuple[str, str]:
         for spans, offsets in zip(
             (clean_spans, masked_spans), script_spans, strict=True
         ):
-            # Merge the markup spans with the JS spans, both in
-            # increasing offset order.
             markup_index = 0
             markup_count = len(markup) if markup else 0
             for index in range(0, len(offsets), 2):
@@ -827,7 +742,7 @@ def page_js_views(html: str) -> tuple[str, str]:
         pos = lt
         if html.startswith("<!--", pos):
             end = _comment_end(html, pos)
-            if end == -1:  # unterminated: rest is comment
+            if end == -1:
                 break
             pos = end
             continue
@@ -841,11 +756,10 @@ def page_js_views(html: str) -> tuple[str, str]:
                 and (html.startswith("<![CDATA[", pos))
             ):
                 end = html.find("]]>", pos + 9)
-                if end == -1:  # unterminated CDATA: rest is text
+                if end == -1:
                     break
                 pos = end + 3
                 continue
-            # Doctype / bogus comment, to the first ">".
             end = html.find(">", pos + 2)
             if end == -1:
                 break
@@ -868,17 +782,17 @@ def page_js_views(html: str) -> tuple[str, str]:
             if html.startswith("</>", pos):
                 pos += 3
                 continue
-            end = html.find(">", pos + 2)  # bogus comment
+            end = html.find(">", pos + 2)
             if end == -1:
                 break
             pos = end + 1
             continue
-        if not _is_ascii_letter(char):  # "<" is page text
+        if not _is_ascii_letter(char):
             pos += 1
             continue
         name, name_end = _tag_name(html, pos + 1)
         tag_end, self_closing = _tag_end(html, name_end)
-        if tag_end == -1:  # unterminated tag: rest is inside it
+        if tag_end == -1:
             break
         start = tag_end + 1
         context = _stack_context(stack)
@@ -893,15 +807,11 @@ def page_js_views(html: str) -> tuple[str, str]:
             pop_foreign()
             context = "html"
         if context == "html":
-            if name == "plaintext":  # rest of the page is text
+            if name == "plaintext":
                 break
             if name == "template":
-                # Inert content; the self-closing flag is ignored
-                # on HTML elements, template included.
                 push(name, "html")
             elif name in ("math", "svg"):
-                # A self-closing foreign root is an empty element
-                # and opens no foreign content.
                 if not self_closing:
                     push(name, name)
             elif name == "script":
@@ -914,8 +824,6 @@ def page_js_views(html: str) -> tuple[str, str]:
                 continue
             pos = start
             continue
-        # Foreign content: the self-closing flag is honoured, and
-        # raw-text/template/noscript names are ordinary elements.
         if name in ("math", "svg"):
             if not self_closing:
                 push(name, name)

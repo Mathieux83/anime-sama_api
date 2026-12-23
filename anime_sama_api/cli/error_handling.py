@@ -20,7 +20,7 @@ how_to_react: dict[Reaction, Sequence[str]] = {
         "unable to download video data: HTTP Error 416",
         "HTTPError 500: Internal Server Error",
         "The read operation timed out",
-        "Waiting for vidmoly",  # Custom error msg to tell the downloader to retry
+        "Waiting for vidmoly",
         "TransportError('timed out')",
         "[Errno 54] Connection reset by peer",
         "[Errno 104] Connection reset by peer",
@@ -95,5 +95,4 @@ def ydl_log_filter(record: LogRecord) -> bool:
     return keep
 
 
-# Compatibility alias: the pre-rename name keeps working.
 YDL_log_filter = ydl_log_filter

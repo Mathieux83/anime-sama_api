@@ -9,20 +9,8 @@ from .js_views import LinkError, extract_bdd_script, js_views, page_js_views
 from .langs import LangId
 from .site_http import host_key
 
-# Player/episode caps: a trapped page inside the body cap could
-# otherwise declare millions of refs, extrapolating to hundreds
-# of MB of rows and a quadratic season merge. On a real page epsN
-# is a player (3-4 of them) and its array holds one reference per
-# episode, so the array length is the season's episode count
-# (366 for Bleach saison 1, measured 23 Dec 2026). Both bounds sit
-# far above the real structure.
 _MAX_PLAYERS = 64
 _MAX_EPISODES_PER_PLAYER = 10_000
-# Declared-language cap, same rationale: a real ``languesDispo``
-# lists the season's languages (2 on the measured DBZ page, 9
-# known ids today), so the bound sits far above the real structure
-# without assuming a maximum number of languages. A longer list is
-# unreadable metadata, never a reason to build it.
 _MAX_DECLARED_LANGUAGES = 64
 
 
@@ -31,22 +19,10 @@ class PageData:
     token: str
     players: dict[int, list[str]]
     final_order: bool
-    # Known language ids the page declares in ``languesDispo``, in
-    # declaration order; None when the declaration is absent or
-    # unreadable, so the caller falls back to probing every id.
     languages: tuple[LangId, ...] | None = None
-    # Per-link host/state declared by ``epsMeta`` (link id ->
-    # (host, state)), internal ranking metadata only: state 1/2
-    # marks a deleted video. Empty when absent or unreadable, so
-    # resolution falls back to resolving every reference.
     link_meta: dict[str, tuple[str, int | None]] = field(
         default_factory=dict, repr=False, compare=False
     )
-    # Host aliases declared by ``lecteursInfos`` (host -> (name,
-    # dead)), internal only: several hosts share one player name
-    # (ansembed.net is Vidmoly, ~8 domains are VOE) and a dead
-    # host is dropped before resolution. Empty when absent or
-    # unreadable.
     host_infos: dict[str, tuple[str | None, bool]] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -210,8 +186,6 @@ def _eps_meta(
     return meta
 
 
-# lecteursInfos cap: 42 hosts on the measured DBZ page, alias
-# domains included, so 512 sits far above the real structure.
 _MAX_HOST_INFOS = 512
 _MAX_HOST_NAME_CHARS = 64
 
@@ -246,8 +220,6 @@ def _host_infos(source: str, masked: str) -> dict[str, tuple[str | None, bool]]:
 
 
 def parse_page(html: str) -> PageData:
-    # Locate declarations on the masked view (string/comment/regex
-    # contents blanked); read values from source at the same offsets.
     source, masked = js_views(extract_bdd_script(html))
     token_match = re.search(
         r"(?:\b(?:var|let|const)\s+|,\s*)epsJeton\s*=\s*([\"'])(.*?)\1",
@@ -256,7 +228,6 @@ def parse_page(html: str) -> PageData:
     )
     players: dict[int, list[str]] = {}
     decoder = json.JSONDecoder()
-    # A declarator may also follow a comma: var eps1 = [...], eps2 = [...];
     declaration = re.compile(r"(?:\b(?:var|let|const)\s+|,\s*)eps(\d+)\s*=\s*")
     array_punct = re.compile(r"[,\[\]]")
     pos = 0
@@ -267,14 +238,6 @@ def parse_page(html: str) -> PageData:
         player = int(digits or "0")
         if player not in players and len(players) >= _MAX_PLAYERS:
             raise LinkError(f"Too many players in page (limit {_MAX_PLAYERS})")
-        # Count commas on the masked view before raw_decode builds
-        # the list: string/comment contents are blanked there, so
-        # commas inside URLs do not count, and a flat array of N
-        # refs has N-1 commas. Nested commas count too, which only
-        # makes an invalid array fail earlier. The scan stops at
-        # the cap, so a trapped array is refused without being
-        # built; depth tracking keeps a nested first element from
-        # hiding the commas after it.
         start = match.end()
         while start < len(masked) and masked[start] in " \t\r\n":
             start += 1
@@ -296,10 +259,6 @@ def parse_page(html: str) -> PageData:
                     depth -= 1
                     if depth == 0:
                         break
-        # raw_decode reads the JSON array itself, so ';' or ']' inside
-        # a quoted URL no longer ends it early (the old [^;]*? regex
-        # rejected such arrays). Only a statement terminator may
-        # follow: ';', ',' (next declarator), a newline (ASI), '}' or EOF.
         try:
             values, end = decoder.raw_decode(source, match.end())
         except (ValueError, RecursionError) as exc:
@@ -310,8 +269,6 @@ def parse_page(html: str) -> PageData:
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
         players[player] = values
-        # Resume after the array so a ", epsN =" inside a quoted URL
-        # is not mistaken for a comma declarator.
         pos = end
     if not players:
         raise LinkError(
@@ -320,27 +277,12 @@ def parse_page(html: str) -> PageData:
     needs_token = any(v.startswith("lien:") for a in players.values() for v in a)
     if needs_token and token_match is None:
         raise LinkError("epsJeton missing")
-    # PageData.token is always a str: pages whose references are all
-    # direct URLs legitimately carry no epsJeton.
     token: str = (
         source[token_match.start(2) : token_match.end(2)]
         if token_match is not None
         else ""
     )
     final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", masked))
-    # ``languesDispo`` / ``lecteursInfos`` do not live in the bdd
-    # script: on real pages (DBZ/Bleach saison 1, measured 23 Dec
-    # 2026) a plain inline script after it declares both, while
-    # ``epsMeta`` stays in the bdd script. Read those two from the
-    # whole-page JS views, whose search perimeter is only
-    # executable inline <script> contents -- page text, attributes,
-    # HTML comments and raw-text/template/noscript content are
-    # blanked, string/comment/regex contents masked -- with the
-    # same bounded JSON-literal parsing as before. A duplicate
-    # declaration (in the bdd script and elsewhere, or in two
-    # inline scripts) resolves first-in-document-order, as the
-    # search already did inside the bdd script; later duplicates
-    # are ignored.
     page_source, page_masked = page_js_views(html)
     return PageData(
         token,

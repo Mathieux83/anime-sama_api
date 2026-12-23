@@ -40,18 +40,8 @@ from .utils import atomic_write_bytes, canonical_host, is_literal, parse_http_ur
 
 logger = logging.getLogger(__name__)
 
-# Later search pages are fetched with bounded concurrency:
-# firing every page at once invites HTTP 429s.
 _SEARCH_PAGE_CONCURRENCY = 5
 
-# Card caps (audit tour 4 point 13): a trapped page inside the
-# 10 MiB body cap could declare tens of thousands of cards or
-# badges. Real search/homepage pages carry tens of cards and a
-# card carries a handful of type badges, so both bounds sit far
-# above the real markup. Contract, like the 500-page pagination
-# cap below: truncation with one warning, never silent -- the
-# first entries seen are parsed (invalid cards count toward
-# the cap and warn once) and the excess is not constructed.
 _MAX_CARDS_PER_PAGE = 500
 _MAX_CARD_TYPES = 16
 
@@ -212,12 +202,10 @@ def _paris_now() -> datetime:
     """Naive Europe/Paris wall-clock now (the homepage shows Paris times)."""
     try:
         return datetime.now(ZoneInfo("Europe/Paris")).replace(tzinfo=None)
-    except ZoneInfoNotFoundError:  # tzdata may be absent on Windows
+    except ZoneInfoNotFoundError:
         return datetime.now()
 
 
-# "Avant-hier" is kept as a defensive fallback alongside the legacy
-# absolute formats below.
 _RELATIVE_DAY_OFFSETS = {"aujourd'hui": 0, "hier": 1, "avant-hier": 2}
 _RELATIVE_DATE_RE = re.compile(
     r"(Aujourd'hui|Hier|Avant-hier) · (\d{1,2}):(\d{2})", re.IGNORECASE
@@ -226,8 +214,6 @@ _SHORT_DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2}) · (\d{1,2}):(\d{2})")
 
 
 def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
-    # The parser already decodes entities (convert_charrefs=True); unescape
-    # again so this helper stays correct on raw text too.
     text = " ".join(unescape(raw_date).replace("’", "'").split())
 
     relative = _RELATIVE_DATE_RE.fullmatch(text)
@@ -243,11 +229,11 @@ def _parse_release_datetime(raw_date: str, now: datetime) -> datetime | None:
         return parsed
 
     try:
-        return datetime.strptime(text, "%d/%m/%Y %H:%M")  # legacy format
+        return datetime.strptime(text, "%d/%m/%Y %H:%M")
     except ValueError:
         pass
 
-    short = _SHORT_DATE_RE.fullmatch(text)  # defensive fallback
+    short = _SHORT_DATE_RE.fullmatch(text)
     if short:
         day, month, hour, minute = (int(group) for group in short.groups())
         try:
@@ -370,7 +356,6 @@ def _checked_types(values: Iterable[Any], url: str) -> list[Type]:
 
 
 def _origin(url: str) -> str | None:
-    # A malformed IPv6 host or bad port yields None, not a raise.
     try:
         parsed = urlparse(url)
         host = canonical_host(parsed.hostname)
@@ -421,9 +406,6 @@ def _is_maintenance_page(text: str) -> bool:
 
 def _is_homepage(text: str, url: str) -> bool:
     low = text.casefold()
-    # Catalogue links mean the homepage is serving, even if it mentions
-    # maintenance (banner/news); maintenance is only checked by callers
-    # when this is not the homepage.
     return (
         "anime-sama" in low
         and "/catalogue/" in low
@@ -435,7 +417,6 @@ def _next_url(response) -> str | None:
     text = response.text
     current_url = str(response.url)
 
-    # 1. Provider page: the "Accéder à Anime-Sama" link.
     parser = _AnchorParser()
     parser.feed(text)
     parser.close()
@@ -445,15 +426,9 @@ def _next_url(response) -> str | None:
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
             return urljoin(current_url, href)
 
-    # 2. HTML meta refresh interstitial (collected by the parser
-    #    above; attribute values arrive entity-decoded).
     if parser.meta_refresh_url:
         return urljoin(current_url, parser.meta_refresh_url)
 
-    # 3. JS transfer page (e.g. .to/transfert/ -> .tv). This is a 200 page,
-    #    not an HTTP redirect, so follow_redirects alone cannot cross it.
-    #    The browser version also moves localStorage lists; an API client
-    #    only needs the destination origin.
     if _is_transfer_page(text, current_url):
         current_host = urlparse(current_url).netloc
         for candidate in _JS_URL_VAR_RE.findall(text):
@@ -463,12 +438,10 @@ def _next_url(response) -> str | None:
         if host:
             return f"https://{host.group(1)}/"
 
-    # 4. Plain JS redirect.
     js = _JS_LOCATION_RE.search(text)
     if js:
         return urljoin(current_url, js.group(1) or js.group(2))
 
-    # 5. Last resort on a transfer page: a link to another anime-sama host.
     if _is_transfer_page(text, current_url):
         current_host = urlparse(current_url).netloc
         for href, _inner in anchors:
@@ -521,8 +494,6 @@ async def _resolve_site_url_via_provider(
         next_url = _next_url(response)
         if not next_url:
             return None, False
-        # The fragment only carries browser localStorage data on the
-        # transfer page; the API never needs it.
         next_url = next_url.split("#", 1)[0]
         if is_http_downgrade(next_url, https_hosts):
             logger.warning(
@@ -543,8 +514,6 @@ def _site_url_cache_path(cache_path: str | Path | None) -> Path:
     return Path(user_cache_dir("anime-sama_api")) / "last_site_url.json"
 
 
-# Read cap (audit tour 4 point 14): the cache holds one URL;
-# past 1 MiB it is ignored instead of being read whole.
 _MAX_CACHE_BYTES = 1024 * 1024
 
 
@@ -597,8 +566,6 @@ async def _validated_cached_site_url(
         )
         return None
     if response is None:
-        # Downgrade refused: the cached https origin stays on disk,
-        # never overwritten with the http one.
         return None
     if response.is_error or response.is_redirect:
         return None
@@ -606,8 +573,6 @@ async def _validated_cached_site_url(
     if _is_homepage(response.text, final_url):
         origin = _origin(final_url)
         if origin is not None:
-            # Always rewrite: a cache written before URL redaction may
-            # still hold userinfo on disk even when the origin matches.
             _write_site_url_cache(cache_path, origin)
         return origin
     logger.warning(
@@ -806,8 +771,6 @@ class AnimeSama(OwnedClientMixin):
     def _catalogues_from(self, response: Response) -> list[Catalogue]:
         base_url = self._card_base_url(response, site_root=True)
         if base_url == self.site_url:
-            # Nothing adopted: keep the plain one-argument call, so
-            # subclasses overriding that form keep working.
             return list(self._yield_catalogues_from(response.text))
         return list(self._yield_catalogues_from_base(response.text, base_url))
 
@@ -832,8 +795,6 @@ class AnimeSama(OwnedClientMixin):
         return "", base_url
 
     def _allowed_origins(self, base: str) -> set[_OriginKey]:
-        # Relative cards resolve against the base (final response
-        # URL); absolute cards on the site or base origin are same-site.
         return {_origin_key(urlparse(self.site_url)), _origin_key(urlparse(base))}
 
     def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
@@ -930,10 +891,6 @@ class AnimeSama(OwnedClientMixin):
                     safe_url(page_url),
                 )
                 continue
-            # Strip query and fragment: tracking parameters would
-            # pollute the episode link and make the RSS guid
-            # (page_url#language#episode) unstable, a fragment
-            # would make it ambiguous.
             page_url = urlunsplit(page_parts._replace(query="", fragment=""))
             image_url = _resolved_image_url(base, card["image_url"])
             if image_url is None:
@@ -1007,10 +964,6 @@ class AnimeSama(OwnedClientMixin):
         def __init__(self) -> None:
             super().__init__(convert_charrefs=True)
             self.pages: list[int] = []
-            # (tag, opens the pagination block) for each open element,
-            # plus tag -> open positions and the open-block count, so
-            # end tags and anchor checks stay O(1) amortized instead
-            # of rescanning the whole stack (audit tour 3, finding 1).
             self._stack: list[tuple[str, bool]] = []
             self._positions: dict[str, list[int]] = {}
             self._block_depth = 0
@@ -1087,12 +1040,6 @@ class AnimeSama(OwnedClientMixin):
                 if page_response is not None:
                     yield self._catalogues_from(page_response)
             return
-        # Bounded sliding window (audit tour 3, finding 7): at most
-        # _SEARCH_PAGE_CONCURRENCY later pages are in flight or
-        # buffered at once, instead of gathering every response
-        # (500 pages x 10 MiB body cap) before the first yield.
-        # Pages are yielded in order as soon as their turn comes;
-        # consuming one lets the next page into the window.
         pending: dict[int, asyncio.Task[Response | None]] = {}
         next_page = 2
 
@@ -1117,9 +1064,6 @@ class AnimeSama(OwnedClientMixin):
                     del page_response
                     yield catalogues
         finally:
-            # Consumer closed/cancelled or a page raised: cancel the
-            # in-flight window and wait for it to unwind so no fetch
-            # outlives the search.
             for task in pending.values():
                 task.cancel()
             if pending:

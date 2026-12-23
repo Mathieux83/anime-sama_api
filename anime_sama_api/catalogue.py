@@ -32,19 +32,9 @@ State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
 
 logger = logging.getLogger(__name__)
 
-# Season names and links are short; bounding each panneauAnime
-# argument keeps the scan linear on a trapped page (audit tour 3,
-# finding 1: the old regex took 34 s on 20 KiB of unclosed calls).
 _MAX_PANNEAU_ARG = 512
 _MAX_PANNEAU_SPACES = 64
 
-# Season cap (audit tour 4 point 13): a trapped catalogue page
-# could declare tens of thousands of panneauAnime calls. Real
-# catalogues carry at most a few dozen seasons, so the bound sits
-# far above the real markup. Contract, like the search
-# pagination cap: truncation with one warning, never silent --
-# the first calls are kept and the scan stops at the first excess
-# call instead of constructing the rest.
 _MAX_PANNEAU_CALLS = 500
 
 
@@ -202,7 +192,6 @@ class _CataloguePageParser(HTMLParser):
         if self._capture is not None:
             self._parts.append(data)
         elif self._label is not None and data.strip():
-            # Only whitespace may sit between </dt> and <dd>.
             self._label = None
 
 
@@ -324,7 +313,6 @@ class Catalogue(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        # Defensive copies: never alias the caller's collections.
         alternative_names = list(alternative_names or [])
         genres = list(genres or [])
         types = set(types or ())
@@ -332,10 +320,6 @@ class Catalogue(OwnedClientMixin):
         _raise_for_unknown_languages(languages)
 
         self.url, self.site_url, segments = validated_page_url(url, "Catalogue")
-        # Immutable identity for __eq__/__hash__: ``url`` may later
-        # move on a legitimate origin migration, and a hash that
-        # moves with it would corrupt any set/dict holding this
-        # catalogue (tour 5 vague 2 point 7).
         self._identity_url = self.url
         self._init_client(client)
 
@@ -372,9 +356,6 @@ class Catalogue(OwnedClientMixin):
                 self._page = None
                 self._page_error = None
             else:
-                # Re-check under the lock: a concurrent caller may have
-                # fetched the page (or definitively failed) while we
-                # waited, so only the first caller issues a GET.
                 if self._page is not None:
                     return self._page
                 if self._page_error is not None:
@@ -382,39 +363,14 @@ class Catalogue(OwnedClientMixin):
             return await self._fetch_page()
 
     async def _fetch_page(self) -> str:
-        # Errors raised by the fetch seam are transient (transport
-        # failures and 5xx after retries): never remember them, so a
-        # later call re-issues a GET and can recover. Redirects are
-        # followed hop by hop and an https->http downgrade to a host
-        # already reached over https is refused before any cleartext
-        # request (see get_without_downgrade); that refusal is not
-        # remembered either. A closed shared client raises
-        # SiteRequestError from the seam (get_with_retries, per hop),
-        # like every other child fetch.
         response = await get_without_downgrade(self.client, self.url, sleep=self._sleep)
 
         if response.is_error or is_redirect_status(response):
             error = error_for_response(response)
-            # Only definitive failures are remembered; transient
-            # statuses re-issue a GET on the next call.
             if is_definitive_failure(response.status_code):
                 self._page_error = error
             raise error
 
-        # Adopt the final URL after redirects only for a pure
-        # canonical-origin change (scheme/host/port moved,
-        # catalogue path identical): the legitimate domain
-        # migration, so season links resolve against the origin
-        # that served the page. An equivalent spelling of the same
-        # origin (host case, trailing root dot, explicit default
-        # port) is not a move. A different catalogue path is
-        # another series -- one redirect is a single vote, unlike
-        # Season's concordant languages (tour 4 vague 1 point 5)
-        # -- so it is never adopted; the page is still used as
-        # fetched and seasons resolve under the requested
-        # catalogue. An invalid final URL (query/fragment,
-        # invalid host) likewise keeps the requested URL. See
-        # adopted_page_url for the shared contract.
         try:
             final_url = str(response.url)
         except RuntimeError:
@@ -437,10 +393,6 @@ class Catalogue(OwnedClientMixin):
         ``_MAX_PANNEAU_CALLS``).
         """
         page = remove_some_js_comments(string=await self.page(refresh=refresh))
-        # The linear scanner locates calls on the masked view (a
-        # fake panneauAnime in a // comment or a string is blanked
-        # there) and reads name/link from the comment-free view at
-        # the same offsets, with bounded arguments.
         clean, masked = page_js_views(page)
 
         seasons: list[Season] = []
@@ -537,8 +489,6 @@ class Catalogue(OwnedClientMixin):
 
     async def is_mature(self) -> bool:
         """Return True if the catalogue contain a warning about adult content"""
-        # Bounded to the yellow alert div itself: the phrase must appear
-        # inside it (no crossing its </div>), near its start.
         return (
             re.search(
                 r"""<div\b[^>]*\bclass\s*=\s*["'][^"']*\byellow\b[^"']*["'][^>]*>"""
@@ -572,8 +522,6 @@ class Catalogue(OwnedClientMixin):
     @property
     def fancy_name(self) -> str:
         """Name with alternative names and flags, plain text (no markup)."""
-        # ``languages`` stays a public mutable set: an unknown value
-        # added after construction is a clear error, not a KeyError.
         _raise_for_unknown_languages(self.languages)
         names = [""] + list(self.alternative_names) if self.alternative_names else []
         return f"{self.name}{' - '.join(names)} {' '.join(flags[lang] for lang in sorted(self.languages, key=get_args(Lang).index) if lang != 'VOSTFR')}".rstrip()
@@ -590,6 +538,4 @@ class Catalogue(OwnedClientMixin):
         return self._identity_url == value._identity_url
 
     def __hash__(self) -> int:
-        # __eq__ compares construction URLs only, so the hash must
-        # too -- and that URL never moves, unlike ``url``.
         return hash(self._identity_url)

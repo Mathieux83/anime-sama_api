@@ -1,17 +1,3 @@
-# User config is deliberately minimal (audit point 11 v2): the file
-# only holds the six settings a user actually tunes, plus
-# ``config_version``. Everything else (retry, yt-dlp format, site
-# URLs, concurrency, player hostname ranking) lives in memory as the
-# constants below and never reaches the user file, so there is no
-# packaged config.toml to drift out of sync.
-#
-# On the first launch after an update, a legacy file (no
-# ``config_version``, or an older one) is migrated once: the old file
-# is backed up next to it (``config.toml.bak-<date>``), the six kept
-# values are carried over untouched and the rest is dropped. A
-# current file is never rewritten. An unreadable file is backed up
-# and replaced by a clean default, with a warning -- never guessed
-# at. The exported ``config`` singleton is lazy (see bottom).
 import json
 import logging
 import re
@@ -22,7 +8,6 @@ from pathlib import Path
 from string import Formatter
 from typing import TYPE_CHECKING, Any
 
-# import platformdirs for config_dir and download_dir
 from platformdirs import user_config_dir, user_downloads_dir
 
 from ..langs import Lang, lang2ids
@@ -32,13 +17,8 @@ logger = logging.getLogger(__name__)
 
 CONFIG_VERSION = 1
 
-# Read cap (audit tour 4 point 14): a real config is a few
-# hundred bytes; past 1 MiB the file is unreadable (backed up
-# streamed, reset to default, warning) instead of being read
-# whole into memory.
 _MAX_CONFIG_BYTES = 1024 * 1024
 
-# The only keys written to the user file, with their defaults.
 _USER_DEFAULTS: dict[str, Any] = {
     "prefer_languages": ["VOSTFR"],
     "download_path": "~/Downloads/Anime-Sama",
@@ -48,7 +28,6 @@ _USER_DEFAULTS: dict[str, Any] = {
     "internal_player_command": "mpv",
 }
 
-# Built-in settings: not user-configurable, never in the file.
 _MAX_RETRY_TIME = 1024
 _FORMAT = "bestvideo*+bestaudio/best"
 _FORMAT_SORT = "res"
@@ -74,13 +53,6 @@ _WINDOWS_PROGRAM_END = re.compile(r"\.(?:exe|bat|cmd|com)(?=\s|$)", re.IGNORECAS
 
 
 def _split_command(text: str) -> list[str]:
-    # Double quotes group words anywhere in a token (``--title="a b"``
-    # stays one argument) and are removed; backslashes stay literal
-    # so Windows paths survive. A single quote only opens quoting at
-    # the start of a token or right after ``=``; elsewhere it is a
-    # literal apostrophe (``--title=l'episode``). ``shlex`` with
-    # posix=False only groups a quote that starts a token, hence this
-    # small tokenizer.
     tokens: list[str] = []
     current: list[str] = []
     quote: str | None = None
@@ -178,10 +150,6 @@ def _toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    # JSON string escaping is valid TOML basic-string escaping,
-    # except DEL (U+007F): JSON leaves it literal, TOML forbids it
-    # unescaped, and a migrated file holding one would read back as
-    # unreadable and get backed up and reset, losing the settings.
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007F")
 
 
@@ -224,14 +192,9 @@ def _backup_config_file(path: Path) -> Path:
         suffix = f"-{counter}" if counter else ""
         backup = path.with_name(f"{path.name}.bak-{stamp}{suffix}")
         counter += 1
-        # Never write through a symlink: a dangling one reports
-        # exists() False and exclusive creation follows it on Windows.
         if backup.is_symlink():
             continue
         try:
-            # "xb": a same-second backup is never overwritten.
-            # Streamed in chunks: backing up an oversize file
-            # must not read it whole either (point 14).
             with path.open("rb") as source, backup.open("xb") as handle:
                 while chunk := source.read(64 * 1024):
                     handle.write(chunk)
@@ -326,10 +289,6 @@ def _load_user_config() -> dict[str, Any]:
             raise ValueError(f"larger than {_MAX_CONFIG_BYTES} bytes")
         parsed = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
-        # ValueError covers UnicodeDecodeError and
-        # tomllib.TOMLDecodeError, plus the oversize raise above.
-        # RecursionError: tomllib recurses on deeply nested arrays;
-        # that is an unreadable file, not a crash through the CLI.
         backup = _backup_config_file(system_file)
         values = _default_user_values()
         _write_user_config(system_file, values)
@@ -434,9 +393,6 @@ def _validate_episode_path(episode_path: str) -> None:
         fields = list(Formatter().parse(episode_path))
     except ValueError as exc:
         raise ConfigError(f"Invalid episode_path {episode_path!r}: {exc}") from exc
-    # Attribute/index access ({series.__class__}, {series[0]}) resolves
-    # against the substituted string in str.format, so a plain field
-    # name is the only accepted form, like conversion/format spec.
     if any(
         spec or conversion or (field and ("." in field or "[" in field))
         for _, field, spec, conversion in fields
@@ -471,8 +427,6 @@ def load_config() -> Config:
     except ConfigError:
         raise
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
-        # Any other failure while reading or validating the config
-        # file surfaces as one clean error type for callers to handle.
         raise ConfigError(f"Invalid configuration: {exc}") from exc
 
 
@@ -481,8 +435,6 @@ def _build_config() -> Config:
 
     episode_path = _normalize_episode_path(values["episode_path"])
     _validate_episode_path(episode_path)
-    # Try the template once with the values the downloader passes, so
-    # an unknown placeholder ({ep}) fails at load, not mid-download.
     try:
         episode_path.format(
             series="series",
@@ -518,10 +470,6 @@ def _build_config() -> Config:
     )
 
 
-# The exported ``config`` singleton is loaded lazily through the module
-# ``__getattr__`` below (PEP 562): importing this module -- and therefore
-# the package -- never reads the disk, so a malformed config.toml only
-# raises, with a message naming the file, on first access to ``config``.
 _config: Config | None = None
 
 if TYPE_CHECKING:

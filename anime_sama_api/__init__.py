@@ -28,9 +28,6 @@ def _cli_unavailable(*args: object, **kwargs: object) -> NoReturn:
 try:
     from .cli.downloader import download, multi_download
 except ModuleNotFoundError as exc:
-    # Only the [cli] extra being absent (rich / yt_dlp) may install
-    # the stubs below; any other import failure is a bug and must
-    # surface as-is instead of being masked as a missing extra.
     if (exc.name or "").partition(".")[0] not in {"rich", "yt_dlp"}:
         raise
 
@@ -42,9 +39,6 @@ except ModuleNotFoundError as exc:
             print(exc)
             return 1
 
-    # Fallback stubs for the CLI-only entry points: the real signatures
-    # live in cli.downloader; these raise CliExtraMissingError, which
-    # main() above reports before returning exit code 1.
     download = cast(Callable[..., bool], _cli_unavailable)
     multi_download = cast(Callable[..., list[bool]], _cli_unavailable)
 else:

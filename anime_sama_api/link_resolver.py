@@ -15,11 +15,6 @@ from urllib.parse import urljoin
 
 import httpx
 
-# LinkError is defined in js_views (the extraction raises it)
-# and re-exported here as the same class object. Private
-# helpers are not re-exported: underscore names belong to
-# their own module, except _js_views, which white-box tests
-# import from link_resolver.
 from . import js_views as _js_views_module
 from .js_views import LinkError
 from .page_data import PageData, parse_page
@@ -35,17 +30,12 @@ from .site_http import (
 )
 from .utils import parse_http_url
 
-# Public JS/HTML helpers, re-exported for compatibility.
 BddScriptParser = _js_views_module.BddScriptParser
 extract_bdd_script = _js_views_module.extract_bdd_script
 js_views = _js_views_module.js_views
 page_js_views = _js_views_module.page_js_views
 _js_views = _js_views_module._js_views
 
-# Real lien IDs are short numbers; the bound (ASCII digits only)
-# keeps a hostile page from pushing a giant identifier into the API
-# URL. Server fields copied into error messages (erreur, Retry-After)
-# are truncated for the same reason: logs stay readable.
 _MAX_LIEN_IDENTIFIER_DIGITS = 20
 _MAX_COPIED_FIELD_CHARS = 200
 
@@ -158,21 +148,11 @@ class LinkResolver:
         failure nothing is committed: page_url, data and
         cache keep describing the previous page.
         """
-        # Hop-by-hop redirects: an https->http downgrade to a host
-        # already reached over https is refused before any cleartext
-        # request (see get_without_downgrade), so the lien.php token
-        # never goes out over http; a cross-host http target is a
-        # new origin, followed and adopted below.
         response = await get_without_downgrade(
             self.client, self.page_url, sleep=self._sleep
         )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
-        # Parse and validate before committing anything: a failed
-        # parse or an unusable final URL must leave page_url, data
-        # and cache describing the same old page, not a new URL
-        # paired with the old token/cache. The adopted URL is
-        # stripped of userinfo/query/fragment (see _clean_page_url).
         data = parse_page(response.text)
         self.page_url = _clean_page_url(response.url)
         self.data = data
@@ -181,19 +161,10 @@ class LinkResolver:
 
     async def _ensure_data(self) -> PageData:
         if self.data is None:
-            # Same lock as the token refresh in resolve(): concurrent
-            # first uses share one load() instead of racing duplicate
-            # page requests whose cache.clear() could wipe a cache
-            # the first resolution just filled. The re-check inside
-            # the lock lets waiters reuse the loaded data. Refresh
-            # holds the lock while calling load() directly, never
-            # _ensure_data, so sharing it cannot deadlock.
             async with self._refresh_lock:
                 if self.data is None:
                     await self.load()
         if self.data is None:
-            # load() either sets data or raises; this guard only
-            # satisfies the type checker.
             raise LinkError("Page data unavailable")
         return self.data
 
@@ -209,9 +180,6 @@ class LinkResolver:
         the JSON parser; the resolver loop retries it, a 3xx not
         being a definitive failure.
         """
-        # Base and Referer are the cleaned page URL even when the
-        # resolver was built (or mutated) with a dirty one: no
-        # userinfo/query/fragment reaches the API request.
         page_url = _clean_page_url(self.page_url)
         response = await get_with_retries(
             self.client,
@@ -274,29 +242,17 @@ class LinkResolver:
         key = (data.token, identifier)
         if key in self.cache:
             return self.cache[key]
-        # Single-flight per (token, identifier): concurrent resolves
-        # of the same lien share one API call (and its outcome,
-        # failure included) instead of stampeding the API; distinct
-        # identifiers still run in parallel. No await between the
-        # cache check and registering the task, so exactly one
-        # leader is created. A done entry (its cleanup callback may
-        # not have run yet) is replaced, never reused.
         task = self._inflight.get(key)
         if task is None or task.done():
             task = asyncio.create_task(self._resolve_uncached(identifier))
             self._inflight[key] = task
             task.add_done_callback(partial(self._forget_inflight, key))
-        # Shield: cancelling one waiter must not cancel the shared
-        # resolution for the others.
         return await asyncio.shield(task)
 
     def _forget_inflight(self, key: tuple[str, str], task: asyncio.Task[str]) -> None:
         if self._inflight.get(key) is task:
             del self._inflight[key]
         if not task.cancelled():
-            # Mark retrieved: waiters still see the exception via
-            # shield, but if every waiter was cancelled the failure
-            # must not surface as an unretrieved-task warning.
             task.exception()
 
     async def _resolve_uncached(self, identifier: str) -> str:
@@ -327,7 +283,6 @@ class LinkResolver:
             except LinkError:
                 raise
             except SiteRequestError as exc:
-                # A definitive failure (e.g. 404) cannot heal: no retry.
                 if attempt == 2 or is_definitive_failure(exc.status_code or 0):
                     raise
             except Exception:

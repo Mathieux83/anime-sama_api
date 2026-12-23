@@ -26,7 +26,6 @@ console = get_console()
 async def async_main():
     query = cli_utils.safe_input("Anime name: ", str)
     if not query.strip():
-        # An empty search would request the whole catalogue.
         console.print("Anime name must not be empty.", style="red", markup=False)
         return False
     async with make_internal_client(timeout=30.0, follow_redirects=True) as client:

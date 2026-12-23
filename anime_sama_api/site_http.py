@@ -21,17 +21,8 @@ from .utils import canonical_host
 _BACKOFF_DELAYS = (0.5, 1.0, 2.0)
 _RETRYABLE_STATUSES = (408, 429)
 _RETRY_AFTER_MAX_DELAY = 30.0
-# Site pages and API payloads are HTML/JSON far below this; the cap
-# only stops a hostile or broken response from being loaded whole
-# into memory by every fetch in the seam. Bodies are decoded in
-# _READ_CHUNK_BYTES pieces and the cap is checked before a piece is
-# kept, so refusing an oversized gzip/deflate body peaks near the
-# cap plus one piece, however large it decompresses to.
 _MAX_RESPONSE_BODY_BYTES = 10 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
-# Real servers apply one encoding layer, rarely two. The cap
-# refuses a hostile Content-Encoding header naming thousands of
-# layers before a decompressor is built for each of them.
 _MAX_ENCODING_LAYERS = 5
 
 
@@ -190,7 +181,6 @@ def is_definitive_failure(status_code: int) -> bool:
 
 
 def safe_netloc(hostname: str | None, port: int | None) -> str:
-    # Hostname/port only: raw netloc userinfo must not reach logs/cache.
     if hostname is None:
         return ""
     host = f"[{hostname}]" if ":" in hostname else hostname
@@ -221,10 +211,6 @@ _URL_IN_TEXT_RE = re.compile(
     r"https?:[^\s'\"<>]+|//[^\s'\"<>]+|(?<!\w)www\.[^\s'\"<>]+",
     re.IGNORECASE,
 )
-# What may precede a bare ``www.`` host inside its token and still be
-# part of the URL: userinfo, hostname labels before the ``www`` label
-# (``a.www.``, ``user@a.www.``) and a dash before the host
-# (``user@-www.``). Anything else stays outside the redacted URL.
 _WWW_PREFIX_RE = re.compile(r"(?:[^\s'\"<>@/]+@)?(?:[\w-]+\.)*-?")
 
 
@@ -272,9 +258,6 @@ def redact_urls(text: str) -> str:
     for match in _URL_IN_TEXT_RE.finditer(text):
         start = match.start()
         if match.group()[:4].lower() == "www.":
-            # Expand over a userinfo/labels prefix inside the token so
-            # it is stripped or kept as part of the host, not left
-            # behind: ``user@a.www.host``, ``a.www.host@evil``.
             token_start = start
             while (
                 token_start > pos
@@ -317,7 +300,6 @@ def error_for_response(response: httpx.Response) -> SiteRequestError:
                 "find_site_url."
             )
     elif is_definitive_failure(response.status_code):
-        # Retrying cannot fix a definitive failure; do not suggest it.
         message = f"{target} failed with status {response.status_code}."
     else:
         message = (
@@ -373,8 +355,6 @@ def _retry_delay(
 def _error_detail(error: httpx.HTTPError) -> str:
     detail = redact_urls(str(error)).strip()
     if not detail:
-        # Some transport errors stringify to ""; the class name still
-        # tells the user what happened (e.g. a ReadTimeout).
         detail = type(error).__name__
     return detail
 
@@ -411,16 +391,12 @@ class _BoundedInflater:
                     raise httpx.DecodingError(
                         f"trailing data after {self._encoding} response body"
                     )
-                # A gzip body may chain members (RFC 1952); the
-                # next member starts where the previous one ended.
                 self._decompressor = self._new_decompressor()
                 self._ended = False
             try:
                 chunk = self._decompressor.decompress(data, _READ_CHUNK_BYTES)
             except zlib.error as exc:
                 if self._encoding == "deflate" and self._first_attempt:
-                    # Some servers send raw deflate under the deflate
-                    # name; httpx retries without the zlib wrapper.
                     self._first_attempt = False
                     self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
                     continue
@@ -429,11 +405,6 @@ class _BoundedInflater:
             if chunk:
                 yield chunk
             if self._decompressor.eof:
-                # unused_data is what followed the stream end: the
-                # next gzip member, or trailing bytes the loop above
-                # refuses for deflate. It must not be re-fed to the
-                # ended decompressor (unconsumed_tail aliases it
-                # when the last piece filled the output bound).
                 self._ended = True
                 data = self._decompressor.unused_data
                 if not data:
@@ -471,9 +442,6 @@ def _feed_pieces(
 def _through_inflaters(
     inflaters: list[_BoundedInflater], data: bytes
 ) -> Iterator[bytes]:
-    # Iterative chaining, pieces pulled lazily through each layer:
-    # no recursion per layer, and the caller's cap still stops the
-    # stream before a bomb is expanded whole.
     pieces: Iterator[bytes] = iter((data,)) if data else iter(())
     for inflater in inflaters:
         pieces = _feed_pieces(inflater, pieces)
@@ -497,8 +465,6 @@ async def _decoded_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
     extras, not dependencies of this package.
     """
     if response.is_stream_consumed:
-        # Already read (httpx decoded it eagerly, e.g. a test double
-        # built with content=...): slice what is already in memory.
         content = response.content
         for start in range(0, len(content), _READ_CHUNK_BYTES):
             yield content[start : start + _READ_CHUNK_BYTES]
@@ -517,7 +483,6 @@ async def _decoded_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
         async for chunk in response.aiter_bytes(chunk_size=_READ_CHUNK_BYTES):
             yield chunk
         return
-    # Decode in reverse order of application, like httpx's MultiDecoder.
     inflaters = [_BoundedInflater(encoding) for encoding in reversed(layers)]
     async for raw in response.aiter_raw(chunk_size=_READ_CHUNK_BYTES):
         for chunk in _through_inflaters(inflaters, raw):
@@ -604,13 +569,8 @@ async def get_with_retries(
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}.")
-    # getattr: duck-typed client doubles without is_closed are
-    # treated as open; their stream() still goes through the guard.
     if getattr(client, "is_closed", False):
         raise _closed_client_error(url)
-    # httpx reads timeout=None as "no timeout"; the client's own
-    # timeout/policy are spelled USE_CLIENT_DEFAULT. Its type is a
-    # private httpx API, so it stays unannotated here.
     effective_timeout = httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
     effective_follow_redirects = (
         httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects
@@ -646,9 +606,6 @@ async def get_with_retries(
         except SiteRequestError:
             raise
         except RuntimeError as exc:
-            # Closed between the pre-check and the send (or during
-            # the retry sleep): convert httpx's closed-client error
-            # only, mask no other RuntimeError.
             if "client has been closed" not in str(exc):
                 raise
             raise _closed_client_error(url) from exc
@@ -693,10 +650,6 @@ async def get_with_retries(
 
 
 def host_key(url: str) -> str | None:
-    # Compare hosts as DNS sees them, through the one canonical
-    # spelling (see utils.canonical_host): case, a trailing root
-    # dot and IDNA spelling must not disguise the same host, and a
-    # manifestly invalid host matches nothing.
     try:
         hostname = urlsplit(url).hostname
     except ValueError:
@@ -705,10 +658,6 @@ def host_key(url: str) -> str | None:
 
 
 def is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
-    # An http target on a host already reached over https would send
-    # the next request (cookies/token) in cleartext; a cross-host
-    # http target is a new origin, not a downgrade of a known https
-    # host.
     try:
         scheme = urlsplit(url).scheme.lower()
     except ValueError:
@@ -781,18 +730,11 @@ async def get_without_downgrade(
             follow_redirects=False,
             sleep=sleep,
         )
-        # Only the statuses httpx itself would follow, and only with
-        # a Location: a residual 3xx (300, 304, a 302 without
-        # Location) is returned for the caller's own error handling,
-        # never followed and never a page.
         if response.status_code not in (301, 302, 303, 307, 308) or (
             "location" not in response.headers
         ):
             return response
         target = urldefrag(urljoin(current, response.headers["location"]))[0]
-        # Checked here too, not only at the top of the next pass, so
-        # a downgrade on the last allowed hop is still reported as a
-        # downgrade rather than as an overlong chain.
         if is_http_downgrade(target, hosts):
             raise _downgrade_refusal(target)
         if target in visited:
