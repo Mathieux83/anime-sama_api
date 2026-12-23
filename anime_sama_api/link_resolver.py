@@ -12,11 +12,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from html.parser import HTMLParser
-from typing import Any, cast
+from typing import Any, cast, get_args
 from urllib.parse import urljoin
 
 import httpx
 
+from .langs import LangId
 from .site_http import (
     SiteRequestError,
     error_for_response,
@@ -44,6 +45,12 @@ _MAX_COPIED_FIELD_CHARS = 200
 # far above the real structure.
 _MAX_PLAYERS = 64
 _MAX_EPISODES_PER_PLAYER = 10_000
+# Declared-language cap, same rationale: a real ``languesDispo``
+# lists the season's languages (2 on the measured DBZ page, 9
+# known ids today), so the bound sits far above the real structure
+# without assuming a maximum number of languages. A longer list is
+# unreadable metadata, never a reason to build it.
+_MAX_DECLARED_LANGUAGES = 64
 
 
 def bounded_field(value: object) -> str:
@@ -99,6 +106,10 @@ class PageData:
     token: str
     players: dict[int, list[str]]
     final_order: bool
+    # Known language ids the page declares in ``languesDispo``, in
+    # declaration order; None when the declaration is absent or
+    # unreadable, so the caller falls back to probing every id.
+    languages: tuple[LangId, ...] | None = None
 
 
 _REGEX_KEYWORDS = {
@@ -994,6 +1005,66 @@ def page_js_views(html: str) -> tuple[str, str]:
     return clean, _blanked(html, masked_spans)
 
 
+def _declared_languages(source: str, masked: str) -> tuple[LangId, ...] | None:
+    """Known language ids declared by ``languesDispo``, or None.
+
+    The declaration is located on the masked view (a decoy inside a
+    string or comment is blanked there) and read from *source* at
+    the same offsets, with the same bounds as the eps arrays: a
+    JSON array literal only, commas counted on the masked view
+    before decoding so a giant list is refused without being built,
+    and only a statement terminator may follow it. Entries are
+    filtered to the known language ids and deduplicated; unknown
+    ids and wrong types are ignored. Absent, unreadable, oversized
+    or empty of known ids returns None -- the declaration is
+    optional metadata, so it never raises, unlike the eps arrays.
+    """
+    match = re.search(
+        r"(?:\b(?:var|let|const)\s+|,\s*)languesDispo\s*=\s*",
+        masked,
+    )
+    if match is None:
+        return None
+    start = match.end()
+    while start < len(masked) and masked[start] in " \t\r\n":
+        start += 1
+    if start >= len(masked) or masked[start] != "[":
+        return None
+    depth = 0
+    commas = 0
+    closed = False
+    for punct in re.compile(r"[,\[\]]").finditer(masked, start):
+        char = punct.group()
+        if char == ",":
+            commas += 1
+            if commas >= _MAX_DECLARED_LANGUAGES:
+                return None
+        elif char == "[":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                closed = True
+                break
+    if not closed:
+        return None
+    try:
+        values, end = json.JSONDecoder().raw_decode(source, match.end())
+    except (ValueError, RecursionError):
+        return None
+    rest = source[end:].lstrip(" \t\r")
+    if rest and not rest.startswith((";", ",", "\n", "}")):
+        return None
+    if not isinstance(values, list):
+        return None
+    known = get_args(LangId)
+    declared: list[LangId] = []
+    for value in values:
+        if isinstance(value, str) and value in known and value not in declared:
+            declared.append(cast(LangId, value))
+    return tuple(declared) or None
+
+
 def parse_page(html: str) -> PageData:
     # Locate declarations on the masked view (string/comment/regex
     # contents blanked); read values from source at the same offsets.
@@ -1077,7 +1148,7 @@ def parse_page(html: str) -> PageData:
         else ""
     )
     final = bool(re.search(r"\bepsOrdreFinal\s*=\s*true\b", masked))
-    return PageData(token, players, final)
+    return PageData(token, players, final, _declared_languages(source, masked))
 
 
 def validate_url(value: object) -> str:

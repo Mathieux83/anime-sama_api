@@ -488,10 +488,13 @@ def redirect_language_batch(location: str) -> httpx.Response:
 
 
 class GatedTransport(httpx.AsyncBaseTransport):
-    """Hold every original page except ``va`` until the ``va``
-    redirect target has been requested, so the redirected language
-    provably completes before the queued languages build their URLs
-    (the timing that used to contaminate them)."""
+    """Hold the queued original pages until the ``va`` redirect
+    target has been requested, so the redirected language provably
+    completes before the queued languages build their URLs (the
+    timing that used to contaminate them). The vostfr page is
+    fetched first, alone, to read ``languesDispo``; this fixture
+    declares none, so the other eight ids are probed with bounded
+    concurrency and vj/vkr/vqc queue behind the bound."""
 
     def __init__(self, handler):
         self.handler = handler
@@ -503,10 +506,10 @@ class GatedTransport(httpx.AsyncBaseTransport):
         self.requests.append(url)
         if url == OTHER_URL_LANGUAGE_BATCH + "va/":
             self.redirected.set()
-        elif (
-            url.startswith(SEASON_URL_LANGUAGE_BATCH)
-            and url != SEASON_URL_LANGUAGE_BATCH + "va/"
-        ):
+        elif url in {
+            SEASON_URL_LANGUAGE_BATCH + lang_id + "/"
+            for lang_id in ("vj", "vkr", "vqc")
+        }:
             await self.redirected.wait()
         response = self.handler(request)
         response.request = request

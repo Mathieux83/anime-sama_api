@@ -607,7 +607,11 @@ async def test_language_pages_429_is_fatal_and_cancels_in_flight_fetches():
     async def handler(request: httpx.Request) -> httpx.Response:
         lang_id = lang_of(request)
         started.append(lang_id)
-        if len(set(started)) == 5:
+        if lang_id == "vostfr":
+            # Fetched first, alone, to read languesDispo; declaring
+            # none triggers the bounded probe of the other ids.
+            return httpx.Response(200, text=make_html())
+        if len(set(started)) == 6:
             batch_started.set()
         if lang_id == "va":
             # Answer 429 only once the whole bounded batch is in
@@ -634,11 +638,12 @@ async def test_language_pages_429_is_fatal_and_cancels_in_flight_fetches():
         with pytest.raises(RateLimitedError, match="Retry-After: 7"):
             await season.get_all_pages()
 
-    # The first bounded batch started; the 429 killed the call and the
-    # sibling fetches were cancelled instead of running detached, and
-    # languages beyond the bound never started.
-    assert started[0] == "va"
-    assert sorted(set(started)) == sorted(LANG_IDS[:5])
+    # Vostfr went first, then the first bounded batch started; the
+    # 429 killed the call and the sibling fetches were cancelled
+    # instead of running detached, and languages beyond the bound
+    # never started.
+    assert started[0] == "vostfr"
+    assert sorted(set(started)) == sorted(["vostfr", *LANG_IDS[:5]])
     assert sorted(cancelled) == sorted(LANG_IDS[1:5])
 
 
@@ -667,7 +672,11 @@ async def test_language_pages_cancellation_cancels_and_drains_siblings():
     async def handler(request: httpx.Request) -> httpx.Response:
         lang_id = lang_of(request)
         started.append(lang_id)
-        if len(set(started)) == 5:
+        if lang_id == "vostfr":
+            # Fetched first, alone, to read languesDispo; declaring
+            # none triggers the bounded probe of the other ids.
+            return httpx.Response(200, text=make_html())
+        if len(set(started)) == 6:
             batch_started.set()
         try:
             await asyncio.Event().wait()
@@ -687,10 +696,11 @@ async def test_language_pages_cancellation_cancels_and_drains_siblings():
         with pytest.raises(asyncio.CancelledError):
             await call
 
-    # The bounded batch started, languages beyond it never did, and
-    # every in-flight fetch finished its cleanup before the
-    # cancellation reached the caller: nothing runs detached.
-    assert sorted(set(started)) == sorted(LANG_IDS[:5])
+    # Vostfr went first, then the bounded batch started, languages
+    # beyond it never did, and every in-flight fetch finished its
+    # cleanup before the cancellation reached the caller: nothing
+    # runs detached.
+    assert sorted(set(started)) == sorted(["vostfr", *LANG_IDS[:5]])
     assert sorted(cleaned) == sorted(LANG_IDS[:5])
 
 
