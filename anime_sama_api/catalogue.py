@@ -194,6 +194,64 @@ def _parse_catalogue_page(page: str) -> _CataloguePageParser:
     return parser
 
 
+_CORRESPONDENCE_PREFIX_RE = re.compile(r"Correspondance\s*:", re.IGNORECASE)
+_STRONG_END_RE = re.compile(r"</strong>", re.IGNORECASE)
+_SPAN_END_RE = re.compile(r"</span>", re.IGNORECASE)
+_LEADING_WS_RE = re.compile(r"\s*")
+
+
+def _news_text(page: str) -> str:
+    """News line after the ``Actualité`` marker, or "" when absent.
+
+    Linear replacement for ``Actualité.+?>(.+?)<`` (cubic on a
+    trapped page, audit tour 4 point 2), with the same capture:
+    on the marker's line, the earliest ``>`` that still leaves
+    room for a non-empty capture and its closing ``<``, then the
+    capture up to the first such ``<``. A line without that shape
+    cannot match from a later marker on the same line either, so
+    the scan skips straight to the next line.
+    """
+    marker = "Actualité"
+    pos = 0
+    while True:
+        start = page.find(marker, pos)
+        if start == -1:
+            return ""
+        line_end = page.find("\n", start)
+        if line_end == -1:
+            line_end = len(page)
+        gt = page.find(">", start + len(marker) + 1, line_end)
+        if gt != -1 and gt <= page.rfind("<", gt, line_end) - 2:
+            lt = page.find("<", gt + 2, line_end)
+            return clean_html(page[gt + 1 : lt])
+        pos = line_end + 1
+
+
+def _correspondence_text(page: str) -> str:
+    """Correspondence note after its ``<strong>`` label, or "".
+
+    Linear replacement for the lazy ``Correspondance\\s*:.*?</strong>
+    \\s*(.*?)</span>`` regex (cubic on a trapped page, audit
+    tour 4 point 2), with the same capture: the first
+    ``</strong>`` after the label colon, leading space skipped,
+    up to the first ``</span>``. Without a ``</span>`` after that
+    first ``</strong>``, a later one cannot help either, so one
+    literal search of each kind settles it.
+    """
+    prefix = _CORRESPONDENCE_PREFIX_RE.search(page)
+    if prefix is None:
+        return ""
+    strong = _STRONG_END_RE.search(page, prefix.end())
+    if strong is None:
+        return ""
+    span = _SPAN_END_RE.search(page, strong.end())
+    if span is None:
+        return ""
+    leading = _LEADING_WS_RE.match(page, strong.end())
+    start = leading.end() if leading else strong.end()
+    return clean_html(page[start : span.start()])
+
+
 def _raise_for_unknown_languages(languages: Iterable[str]) -> None:
     unknown = sorted(set(languages) - set(get_args(Lang)))
     if unknown:
@@ -387,13 +445,9 @@ class Catalogue(OwnedClientMixin):
                         return parsed
         return None
 
-    async def _page_text(self, pattern: str, flags: int = 0) -> str:
-        match = re.search(pattern, await self.page(), flags)
-        return clean_html(match.group(1)) if match else ""
-
     async def news(self) -> str:
         """Return the catalogue's news line, or "" when absent."""
-        return await self._page_text(r"Actualité.+?>(.+?)<")
+        return _news_text(await self.page())
 
     async def state(self) -> str:
         """Return the release state (a ``State`` literal), or "" when unknown."""
@@ -433,10 +487,7 @@ class Catalogue(OwnedClientMixin):
 
     async def correspondence(self) -> str:
         """Return the episode/chapter correspondence note, or ""."""
-        return await self._page_text(
-            r"Correspondance\s*:.*?</strong>\s*(.*?)</span>",
-            re.IGNORECASE | re.DOTALL,
-        )
+        return _correspondence_text(await self.page())
 
     async def synopsis(self) -> str:
         """Return the synopsis text, or "" when absent."""
