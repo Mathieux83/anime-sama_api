@@ -11,11 +11,14 @@ from urllib.parse import urljoin
 import httpx
 
 # JS/HTML extraction lives in js_views and page parsing in
-# page_data (refactor steps 2-3); these names stay importable
-# from link_resolver. LinkError is defined in js_views (the
-# extraction raises it) and re-exported here unchanged.
+# page_data (refactor steps 2-3); the public names below stay
+# importable from link_resolver unchanged. LinkError is defined
+# in js_views (the extraction raises it) and re-exported here
+# as the same class object. Private helpers are not re-exported:
+# underscore names belong to their own module (js_views /
+# page_data), except _js_views, which white-box tests import
+# from link_resolver.
 from . import js_views as _js_views_module
-from . import page_data as _page_data
 from .js_views import LinkError
 from .page_data import PageData, parse_page
 from .site_http import (
@@ -30,49 +33,12 @@ from .site_http import (
 )
 from .utils import parse_http_url
 
-# Private page-parsing helpers, re-exported for compatibility.
-_declared_languages = _page_data._declared_languages
-_declared_object = _page_data._declared_object
-_eps_meta = _page_data._eps_meta
-_host_infos = _page_data._host_infos
-_valid_declared_host = _page_data._valid_declared_host
-
 # Public JS/HTML helpers, re-exported for compatibility.
 BddScriptParser = _js_views_module.BddScriptParser
 extract_bdd_script = _js_views_module.extract_bdd_script
 js_views = _js_views_module.js_views
 page_js_views = _js_views_module.page_js_views
-
-# Private JS/HTML helpers, re-exported for compatibility.
-_REGEX_KEYWORDS = _js_views_module._REGEX_KEYWORDS
-_add_span = _js_views_module._add_span
-_blanked = _js_views_module._blanked
-_js_blank_spans = _js_views_module._js_blank_spans
 _js_views = _js_views_module._js_views
-_TAG_NAME_RE = _js_views_module._TAG_NAME_RE
-_TAG_SPACE_RE = _js_views_module._TAG_SPACE_RE
-_ATTR_NAME_RE = _js_views_module._ATTR_NAME_RE
-_UNQUOTED_VALUE_RE = _js_views_module._UNQUOTED_VALUE_RE
-_RAW_TEXT_ELEMENTS = _js_views_module._RAW_TEXT_ELEMENTS
-_END_TAG_RES = _js_views_module._END_TAG_RES
-_MAX_SPECIAL_TAG_NAME = _js_views_module._MAX_SPECIAL_TAG_NAME
-_COMMENT_END_RE = _js_views_module._COMMENT_END_RE
-_SCRIPT_TOKEN_RE = _js_views_module._SCRIPT_TOKEN_RE
-_SVG_INTEGRATION_POINTS = _js_views_module._SVG_INTEGRATION_POINTS
-_MATH_INTEGRATION_POINTS = _js_views_module._MATH_INTEGRATION_POINTS
-_FONT_BREAKOUT_ATTRS = _js_views_module._FONT_BREAKOUT_ATTRS
-_ENCODING_ATTR = _js_views_module._ENCODING_ATTR
-_BREAKOUT_ELEMENTS = _js_views_module._BREAKOUT_ELEMENTS
-_skip_tag_space = _js_views_module._skip_tag_space
-_tag_end = _js_views_module._tag_end
-_find_attr = _js_views_module._find_attr
-_tag_name = _js_views_module._tag_name
-_raw_text_end = _js_views_module._raw_text_end
-_comment_end = _js_views_module._comment_end
-_script_end = _js_views_module._script_end
-_foreign_script_end = _js_views_module._foreign_script_end
-_is_ascii_letter = _js_views_module._is_ascii_letter
-_stack_context = _js_views_module._stack_context
 
 # Real lien IDs are short numbers; the bound (ASCII digits only)
 # keeps a hostile page from pushing a giant identifier into the API
