@@ -31,12 +31,15 @@ from .utils import parse_http_url
 # are truncated for the same reason: logs stay readable.
 _MAX_LIEN_IDENTIFIER_DIGITS = 20
 _MAX_COPIED_FIELD_CHARS = 200
-# Episode/player caps: a trapped page inside the body cap could
+# Player/episode caps: a trapped page inside the body cap could
 # otherwise declare millions of refs, extrapolating to hundreds
-# of MB of rows and a quadratic season merge. Real seasons are
-# far below both bounds.
-_MAX_EPISODES = 10_000
-_MAX_REFS_PER_EPISODE = 64
+# of MB of rows and a quadratic season merge. On a real page epsN
+# is a player (3-4 of them) and its array holds one reference per
+# episode, so the array length is the season's episode count
+# (366 for Bleach saison 1, measured 23 Dec 2026). Both bounds sit
+# far above the real structure.
+_MAX_PLAYERS = 64
+_MAX_EPISODES_PER_PLAYER = 10_000
 
 
 def bounded_field(value: object) -> str:
@@ -983,7 +986,7 @@ def page_js_views(html: str) -> tuple[str, str]:
     _add_span(clean_spans, gap_start, size)
     _add_span(masked_spans, gap_start, size)
     clean = _blanked(html, clean_spans)
-    clean_spans.clear()
+    del clean_spans[:]
     return clean, _blanked(html, masked_spans)
 
 
@@ -1006,9 +1009,9 @@ def parse_page(html: str) -> PageData:
         digits = match[1].lstrip("0")
         if len(digits) > 9:
             raise LinkError("Invalid episode array")
-        episode = int(digits or "0")
-        if episode not in players and len(players) >= _MAX_EPISODES:
-            raise LinkError(f"Too many episodes in page (limit {_MAX_EPISODES})")
+        player = int(digits or "0")
+        if player not in players and len(players) >= _MAX_PLAYERS:
+            raise LinkError(f"Too many players in page (limit {_MAX_PLAYERS})")
         # Count commas on the masked view before raw_decode builds
         # the list: string/comment contents are blanked there, so
         # commas inside URLs do not count, and a flat array of N
@@ -1027,10 +1030,10 @@ def parse_page(html: str) -> PageData:
                 char = punct.group()
                 if char == ",":
                     commas += 1
-                    if commas >= _MAX_REFS_PER_EPISODE:
+                    if commas >= _MAX_EPISODES_PER_PLAYER:
                         raise LinkError(
-                            "Too many player references for episode "
-                            f"{episode} (limit {_MAX_REFS_PER_EPISODE})"
+                            "Too many episodes for player "
+                            f"{player} (limit {_MAX_EPISODES_PER_PLAYER})"
                         )
                 elif char == "[":
                     depth += 1
@@ -1051,7 +1054,7 @@ def parse_page(html: str) -> PageData:
             raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
-        players[episode] = values
+        players[player] = values
         # Resume after the array so a ", epsN =" inside a quoted URL
         # is not mistaken for a comma declarator.
         pos = end

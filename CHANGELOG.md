@@ -137,6 +137,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Season pages parse again for long seasons: the anti-abuse caps
+  in `parse_page` had the page structure backwards. Each `epsN`
+  array is a player holding one reference per episode, so its
+  length is the episode count (366 for Bleach saison 1); the
+  former 64-reference cap rejected every season over 64
+  episodes with `Too many player references`. The caps are now
+  64 players and 10,000 episodes per player, still bounding a
+  hostile page far above the real structure.
+- Python 3.11/3.12 compatibility restored: `array.clear()`
+  (Python 3.13+) in the HTML script scanner is replaced by
+  `del spans[:]`, so the declared `requires-python >= 3.11`
+  holds again (CI was red on every 3.11/3.12 job).
 - A fake `var eps1 = [...]` after a line-start `-->` no longer
   overwrites the real episode array (revue 5 point 3): `-->` is a
   JavaScript single-line comment (Annex B HTML-like comment) when

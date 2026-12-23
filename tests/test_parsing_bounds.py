@@ -914,52 +914,63 @@ def _refs(count: int, quote: str = '"') -> str:
     return ",".join([f"{quote}https://e.test/v{quote}"] * count)
 
 
-def test_exactly_10000_episodes_accepted():
-    data = parse_page(_html(_episodes(10_000)))
-    assert len(data.players) == 10_000
+def test_exactly_64_players_accepted():
+    # epsN is a player, not an episode: real pages declare 3-4.
+    data = parse_page(_html(_episodes(64)))
+    assert len(data.players) == 64
     assert data.players[1] == ["https://e.test/v"]
-    assert data.players[10_000] == ["https://e.test/v"]
+    assert data.players[64] == ["https://e.test/v"]
 
 
-def test_10001_episodes_refused():
-    with pytest.raises(LinkError, match=r"Too many episodes.*10000"):
-        parse_page(_html(_episodes(10_001)))
+def test_65_players_refused():
+    with pytest.raises(LinkError, match=r"Too many players.*64"):
+        parse_page(_html(_episodes(65)))
 
 
-def test_duplicate_episode_at_cap_still_overwrites():
-    # The cap bounds distinct episodes (the dict that is built and
+def test_duplicate_player_at_cap_still_overwrites():
+    # The cap bounds distinct players (the dict that is built and
     # merged), so redeclaring an existing epsN at the cap keeps the
     # previous last-wins behaviour instead of being refused.
-    script = _episodes(10_000) + 'var eps1=["https://e.test/other"];'
+    script = _episodes(64) + 'var eps1=["https://e.test/other"];'
     data = parse_page(_html(script))
-    assert len(data.players) == 10_000
+    assert len(data.players) == 64
     assert data.players[1] == ["https://e.test/other"]
 
 
-def test_exactly_64_refs_accepted():
-    data = parse_page(_html(f"var eps1=[{_refs(64)}];"))
-    assert data.players == {1: ["https://e.test/v"] * 64}
+def test_long_season_player_arrays_accepted():
+    # Regression (23 Dec 2026): each epsN array holds one reference
+    # per episode, so its length is the season's episode count.
+    # Bleach saison 1 is 3 players x 366 episodes on the real site;
+    # a 64-ref cap rejected every season over 64 episodes.
+    script = "".join(f"var eps{i}=[{_refs(366)}];" for i in (1, 2, 3))
+    data = parse_page(_html(script))
+    assert sorted(len(refs) for refs in data.players.values()) == [366] * 3
 
 
-def test_65_refs_refused():
-    with pytest.raises(LinkError, match=r"Too many player references.*64"):
-        parse_page(_html(f"var eps1=[{_refs(65)}];"))
+def test_exactly_10000_episodes_per_player_accepted():
+    data = parse_page(_html(f"var eps1=[{_refs(10_000)}];"))
+    assert data.players == {1: ["https://e.test/v"] * 10_000}
+
+
+def test_10001_episodes_per_player_refused():
+    with pytest.raises(LinkError, match=r"Too many episodes.*10000"):
+        parse_page(_html(f"var eps1=[{_refs(10_001)}];"))
 
 
 def test_refs_cap_checked_before_json_construction():
     # Single-quoted refs are invalid JSON for raw_decode: getting the
     # cap error (not the syntax error) proves the count is checked
     # on the masked view before the list is built.
-    with pytest.raises(LinkError, match=r"Too many player references.*64"):
-        parse_page(_html(f"var eps1=[{_refs(65, quote=chr(39))}];"))
+    with pytest.raises(LinkError, match=r"Too many episodes.*10000"):
+        parse_page(_html(f"var eps1=[{_refs(10_001, quote=chr(39))}];"))
 
 
 def test_refs_cap_not_bypassed_by_nested_first_element():
     # A nested first element must not hide the commas after it from
     # the pre-check (counting only up to the first ']' would miss
     # them and raw_decode would build the whole list first).
-    with pytest.raises(LinkError, match=r"Too many player references.*64"):
-        parse_page(_html(f"var eps1=[[],{_refs(65)}];"))
+    with pytest.raises(LinkError, match=r"Too many episodes.*10000"):
+        parse_page(_html(f"var eps1=[[],{_refs(10_001)}];"))
 
 
 # Giant integers in HTML must not crash int().
