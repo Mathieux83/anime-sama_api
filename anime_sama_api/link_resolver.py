@@ -265,9 +265,15 @@ def _js_views(
     return "".join(clean), "".join(masked)
 
 
-_SCRIPT_RE = re.compile(
-    r"<script\b[^>]*>(.*?)(?:</script\s*>|\Z)", re.IGNORECASE | re.DOTALL
-)
+# Linear script extraction: one regex
+# ``<script\b[^>]*>(.*?)(?:</script\s*>|\Z)`` rescans ``[^>]*`` to
+# end of file for every unterminated ``<script `` opening -- O(n^2)
+# on a trapped page. The scanner in ``_page_js_views`` finds the
+# same spans with disjoint searches: opening candidate, first ``>``
+# (none left means no later opening can match either), then first
+# closing tag or end of file.
+_SCRIPT_OPEN_RE = re.compile(r"<script\b", re.IGNORECASE)
+_SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
 
 
 def _page_js_views(html: str) -> tuple[str, str]:
@@ -285,12 +291,22 @@ def _page_js_views(html: str) -> tuple[str, str]:
     """
     clean = ["\n" if char == "\n" else " " for char in html]
     masked = list(clean)
-    for match in _SCRIPT_RE.finditer(html):
+    pos = 0
+    while (opening := _SCRIPT_OPEN_RE.search(html, pos)) is not None:
+        tag_end = html.find(">", opening.end())
+        if tag_end == -1:
+            break
+        start = tag_end + 1
+        closing = _SCRIPT_CLOSE_RE.search(html, start)
+        end = closing.start() if closing is not None else len(html)
         script_clean, script_masked = _js_views(
-            match.group(1), unterminated_comment_raises=False
+            html[start:end], unterminated_comment_raises=False
         )
-        clean[match.start(1) : match.end(1)] = script_clean
-        masked[match.start(1) : match.end(1)] = script_masked
+        clean[start:end] = script_clean
+        masked[start:end] = script_masked
+        if closing is None:
+            break
+        pos = closing.end()
     return "".join(clean), "".join(masked)
 
 
@@ -358,11 +374,6 @@ def parse_page(html: str) -> PageData:
             raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
-        if len(values) > _MAX_REFS_PER_EPISODE:
-            raise LinkError(
-                "Too many player references for episode "
-                f"{episode} (limit {_MAX_REFS_PER_EPISODE})"
-            )
         players[episode] = values
         # Resume after the array so a ", epsN =" inside a quoted URL
         # is not mistaken for a comma declarator.

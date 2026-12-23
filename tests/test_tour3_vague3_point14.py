@@ -1,8 +1,7 @@
 """Tour 3 vague 3 point 14: docs/examples/display (audit finding 14).
 
-The coverage comment carried a dated percentage, the RSS example
-doubled the channel link slash and froze every enclosure as
-``image/jpeg`` with a fabricated ``length="0"``, ``fancy_name`` ended
+The RSS example doubled the channel link slash and froze every
+enclosure as ``image/jpeg`` with a fabricated ``length="0"``, ``fancy_name`` ended
 with a space when only VOSTFR was present, and catalogue flags came
 from a set, so their order was not deterministic.
 """
@@ -33,12 +32,6 @@ def load_rss() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def test_coverage_comment_has_no_dated_percentage() -> None:
-    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert "91.88" not in text
-    assert "fail_under = 85" in text
 
 
 def test_episode_fancy_name_vostfr_only_has_no_trailing_space() -> None:

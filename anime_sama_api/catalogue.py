@@ -10,13 +10,13 @@ from httpx import AsyncClient
 
 from .langs import Lang, flags
 from .link_resolver import _page_js_views
-from .season import Season, _is_same_host_downgrade, _validated_page_url
+from .season import Season, _validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
     _safe_url,
     error_for_response,
-    get_with_retries,
+    get_without_downgrade,
     is_definitive_failure,
     is_redirect_status,
 )
@@ -47,14 +47,6 @@ def _quoted_arg(page: str, start: int) -> tuple[str, int] | None:
     an argument longer than the bound fails the call.
     """
     limit = min(len(page), start + _MAX_PANNEAU_ARG + 1)
-    close = page.find('"', start, limit)
-    if close == -1:
-        return None
-    value = page[start:close]
-    if "\\" not in value:
-        if "\n" in value or "\r" in value:
-            return None
-        return value, close + 1
     index = start
     while index < limit:
         char = page[index]
@@ -138,9 +130,6 @@ class _CataloguePageParser(HTMLParser):
         self._parts: list[str] = []
         self._label: str | None = None
 
-    def _clean_parts(self) -> str:
-        return " ".join("".join(self._parts).split())
-
     def _start_capture(self, kind: str) -> None:
         self._capture = kind
         self._parts = []
@@ -177,7 +166,7 @@ class _CataloguePageParser(HTMLParser):
                     self._capture = None
             return
         if self._capture == tag or (self._capture == "synopsis" and tag == "p"):
-            cleaned = self._clean_parts()
+            cleaned = " ".join("".join(self._parts).split())
             if self._capture == "dt":
                 self._label = cleaned.casefold()
             elif self._capture == "dd" and self._label is not None:
@@ -305,19 +294,16 @@ class Catalogue(OwnedClientMixin):
             return await self._fetch_page()
 
     async def _fetch_page(self) -> str:
-        # Errors raised by get_with_retries are transient (transport
+        # Errors raised by the fetch seam are transient (transport
         # failures and 5xx after retries): never remember them, so a
-        # later call re-issues a GET and can recover.
-        self._raise_if_client_closed(self.url)
-        try:
-            response = await get_with_retries(
-                self.client, self.url, sleep=self._sleep, follow_redirects=True
-            )
-        except RuntimeError:
-            # The owner closed the shared client mid-flight: httpx
-            # raises RuntimeError, the contract is SiteRequestError.
-            self._raise_if_client_closed(self.url)
-            raise
+        # later call re-issues a GET and can recover. Redirects are
+        # followed hop by hop and an https->http downgrade to a host
+        # already reached over https is refused before any cleartext
+        # request (see get_without_downgrade); that refusal is not
+        # remembered either. A closed shared client raises
+        # SiteRequestError from the seam (get_with_retries, per hop),
+        # like every other child fetch.
+        response = await get_without_downgrade(self.client, self.url, sleep=self._sleep)
 
         if response.is_error or is_redirect_status(response):
             error = error_for_response(response)
@@ -331,18 +317,11 @@ class Catalogue(OwnedClientMixin):
         # resolve against the origin that served the page, when it
         # is still a valid catalogue page URL (no query/fragment);
         # otherwise keep the requested URL and use the page as
-        # fetched. An https->http downgrade to the same host is
-        # refused, never adopted, and not remembered as definitive.
+        # fetched.
         try:
             final_url = str(response.url)
         except RuntimeError:
             final_url = self.url
-        if _is_same_host_downgrade(self.url, final_url):
-            raise SiteRequestError(
-                "Refusing https->http downgrade redirect to "
-                f"{_safe_url(final_url)}; the site may have moved, so "
-                "re-resolve its URL with find_site_url."
-            )
         try:
             self.url, self.site_url, _ = _validated_page_url(final_url, "Catalogue")
         except ValueError:

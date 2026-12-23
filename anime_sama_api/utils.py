@@ -1,6 +1,8 @@
+import os
 import re
 from collections.abc import Callable
 from html import unescape
+from pathlib import Path
 from typing import Any, get_args
 from urllib.parse import SplitResult, unquote, urlsplit
 
@@ -167,3 +169,28 @@ def parse_http_url(url: object) -> SplitResult | None:
     ):
         return None
     return parts
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    # Unique tmp sibling + exclusive creation, refusing a planted
+    # symlink: writing *path* directly would follow a symlink
+    # planted there onto its target, while os.replace replaces
+    # the symlink itself.
+    while True:
+        tmp = path.with_name(f"{path.name}.{os.urandom(8).hex()}.tmp")
+        if tmp.is_symlink():
+            continue
+        try:
+            with tmp.open("xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            continue
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        break
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise

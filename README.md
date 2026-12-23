@@ -147,6 +147,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`Catalogue.page()` and `Catalogue.seasons()` cache their result,
+like `Season.episodes()`: plain calls serve the cache without a
+new request. Pass `refresh=True` (for example
+`await catalogues[0].seasons(refresh=True)`) to refetch and
+replace the cached page or seasons; a failed refresh drops the
+stale cache instead of serving it.
+
 `find_site_url()` resolves the current Anime-Sama domain through the
 provider (`https://anime-sama.pw/` by default), so your code does not
 need to hard-code a domain that may move.

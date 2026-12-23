@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from dataclasses import dataclass
@@ -27,14 +26,17 @@ from .langs import Lang, flagid2lang, flags
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
+    _host_key,
+    _is_http_downgrade,
     _netloc,
+    _RedirectRefusedError,
     _safe_url,
     error_for_response,
-    get_with_retries,
+    get_without_downgrade,
     is_redirect_status,
     make_internal_client,
 )
-from .utils import is_literal, parse_http_url
+from .utils import _atomic_write_bytes, is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -281,13 +283,6 @@ class _AnchorParser(HTMLParser):
             self._append(data)
 
 
-def _anchors(text: str) -> list[tuple[str, str]]:
-    parser = _AnchorParser()
-    parser.feed(text)
-    parser.close()
-    return parser.anchors
-
-
 _META_REFRESH_RE = re.compile(
     r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
     r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
@@ -330,80 +325,27 @@ def _origin(url: str) -> str | None:
         return None
 
 
-def _host_key(url: str) -> str | None:
-    # Compare hosts as DNS sees them: case, a trailing root dot and
-    # IDNA spelling must not disguise the same host.
-    try:
-        hostname = urlparse(url).hostname
-    except ValueError:
-        return None
-    if hostname is None:
-        return None
-    hostname = hostname.rstrip(".")
-    try:
-        return hostname.encode("idna").decode("ascii")
-    except UnicodeError:
-        return hostname
-
-
-def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
-    # An http target on a host already reached over https during this
-    # resolution would send the next request (cookies/token) in
-    # cleartext; a cross-host http target is a new origin, not a
-    # downgrade of a known https host.
-    try:
-        scheme = urlparse(url).scheme
-    except ValueError:
-        return False
-    return scheme == "http" and _host_key(url) in https_hosts
-
-
 async def _get_without_downgrade(
     client: AsyncClient,
     url: str,
     sleep: Callable[[float], Awaitable[None]],
     https_hosts: set[str],
 ) -> Response | None:
-    """GET *url*, following redirects one hop at a time.
+    """GET *url* hop by hop for ``find_site_url``; None when refused.
 
-    httpx would follow an https->http redirect to the same host before
-    the caller could refuse it, so redirects are followed manually and
-    a downgrade (see ``_is_http_downgrade``) returns None before any
-    cleartext request is issued. Redirect loops and chains past the
-    httpx default of 20 hops also return None. *https_hosts* collects
-    every host reached over https, across calls, so a downgrade
-    laundered through another host is still refused.
+    The shared :func:`get_without_downgrade` refuses an https->http
+    downgrade to a host already reached over https (across calls,
+    via *https_hosts*) before any cleartext request, and bounds
+    redirect cycles/chains; ``find_site_url`` reports that refusal
+    as ``None`` instead of raising.
     """
-    visited = {url}
-    current = url
-    for _ in range(21):
-        try:
-            scheme = urlparse(current).scheme
-        except ValueError:
-            scheme = ""
-        if scheme == "https":
-            host = _host_key(current)
-            if host is not None:
-                https_hosts.add(host)
-        response = await get_with_retries(
-            client, current, follow_redirects=False, sleep=sleep
+    try:
+        return await get_without_downgrade(
+            client, url, sleep=sleep, https_hosts=https_hosts
         )
-        if not response.is_redirect:
-            return response
-        target = urljoin(current, response.headers["location"])
-        if _is_http_downgrade(target, https_hosts):
-            logger.warning(
-                "find_site_url: refusing https->http downgrade to %s",
-                _safe_url(target),
-            )
-            return None
-        if target in visited:
-            logger.warning("find_site_url: redirect cycle at %s", _safe_url(target))
-            return None
-        visited.add(target)
-        current = target
-    logger.warning("find_site_url: too many redirects from %s", _safe_url(url))
-    return None
+    except _RedirectRefusedError as exc:
+        logger.warning("find_site_url: %s", exc)
+        return None
 
 
 def _is_transfer_page(text: str, url: str) -> bool:
@@ -438,7 +380,10 @@ def _next_url(response) -> str | None:
     current_url = str(response.url)
 
     # 1. Provider page: the "Accéder à Anime-Sama" link.
-    anchors = _anchors(text)
+    parser = _AnchorParser()
+    parser.feed(text)
+    parser.close()
+    anchors = parser.anchors
     for href, inner in anchors:
         cleaned = inner.casefold()
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
@@ -563,28 +508,7 @@ def _write_site_url_cache(cache_path: Path, origin: str) -> None:
             "resolved_at": datetime.now(UTC).isoformat(),
         }
         data = json.dumps(payload).encode("utf-8")
-        while True:
-            # Unique tmp + exclusive creation, refusing a planted
-            # symlink: writing the cache directly would follow a
-            # symlink planted at last_site_url.json onto its
-            # target, while os.replace replaces the symlink itself.
-            tmp = cache_path.with_name(f"{cache_path.name}.{os.urandom(8).hex()}.tmp")
-            if tmp.is_symlink():
-                continue
-            try:
-                with tmp.open("xb") as handle:
-                    handle.write(data)
-            except FileExistsError:
-                continue
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-            break
-        try:
-            os.replace(tmp, cache_path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        _atomic_write_bytes(cache_path, data)
     except OSError as exc:
         logger.warning("find_site_url: cannot write cache %s (%s)", cache_path, exc)
 
@@ -781,9 +705,12 @@ class AnimeSama(OwnedClientMixin):
         against the final ``.../catalogue/?search=...`` URL itself
         would double the ``catalogue/`` segment. It falls back to
         the site URL when the final URL is unavailable (a response
-        without a request), is not a valid http(s) URL, or is an
-        https->http downgrade to the site host: cards then keep
-        resolving on the https site origin instead of adopting the
+        without a request) or is not a valid http(s) URL. An
+        https->http downgrade to the site host never reaches this
+        point: the fetch refuses it before any cleartext request
+        (see ``get_without_downgrade``); the downgrade check below
+        only guards a response handed in from elsewhere, keeping
+        cards on the https site origin instead of adopting the
         cleartext one.
         """
         try:
@@ -816,8 +743,8 @@ class AnimeSama(OwnedClientMixin):
     async def _get_homepage_section(
         self, section_name: str, how_many: int = 1
     ) -> tuple[str, str]:
-        homepage = await get_with_retries(
-            self.client, self.site_url, sleep=self._sleep, follow_redirects=True
+        homepage = await get_without_downgrade(
+            self.client, self.site_url, sleep=self._sleep
         )
 
         if homepage.is_error or is_redirect_status(homepage):
@@ -963,12 +890,11 @@ class AnimeSama(OwnedClientMixin):
         if page is not None:
             params["page"] = page
 
-        response = await get_with_retries(
+        response = await get_without_downgrade(
             self.client,
             f"{self.site_url}catalogue/",
             params=params,
             sleep=self._sleep,
-            follow_redirects=True,
         )
         if response.is_error or is_redirect_status(response):
             raise error_for_response(response)

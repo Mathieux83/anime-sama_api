@@ -11,7 +11,7 @@ from importlib import metadata
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -45,6 +45,16 @@ class SiteRequestError(httpx.HTTPError):
             self.request = request
 
 
+class _RedirectRefusedError(SiteRequestError):
+    """A redirect chain refused before issuing the offending request.
+
+    Raised by :func:`get_without_downgrade` for an https->http
+    downgrade to a known https host and for redirect loops/overlong
+    chains. ``find_site_url`` maps it to ``None``; the page fetches
+    let it propagate as the ``SiteRequestError`` it subclasses.
+    """
+
+
 def _request_or_none(
     source: httpx.HTTPError | httpx.Response,
 ) -> httpx.Request | None:
@@ -53,6 +63,16 @@ def _request_or_none(
         return source.request
     except (RuntimeError, AttributeError):
         return None
+
+
+def _closed_client_error(url: str) -> SiteRequestError:
+    """The clear error for a fetch on a closed (shared) client."""
+    return SiteRequestError(
+        f"Request to {_safe_url(url)} failed: the HTTP client "
+        "is closed. Keep the owning AnimeSama/Catalogue open "
+        "while using objects that share its client, or create "
+        "a new one."
+    )
 
 
 class OwnedClientMixin:
@@ -66,8 +86,9 @@ class OwnedClientMixin:
     ``Season`` from ``Catalogue.seasons()``) share the owner's
     client without owning it: closing the owner closes that shared
     client, and a later fetch through a child raises
-    :class:`SiteRequestError` (see :meth:`_raise_if_client_closed`)
-    instead of httpx's raw ``RuntimeError``.
+    :class:`SiteRequestError` (converted in :func:`get_with_retries`,
+    the seam every child fetch goes through) instead of httpx's raw
+    ``RuntimeError``.
     """
 
     client: httpx.AsyncClient
@@ -77,22 +98,6 @@ class OwnedClientMixin:
         """Adopt ``client`` or create an owned internal one."""
         self._owns_client = client is None
         self.client = client if client is not None else make_internal_client()
-
-    def _raise_if_client_closed(self, url: str) -> None:
-        """Raise ``SiteRequestError`` if a fetch would use a closed client.
-
-        httpx raises a raw ``RuntimeError`` when sending on a closed
-        client; the site paths promise ``SiteRequestError`` instead,
-        including when the closed client is the shared parent one
-        (see the class docstring).
-        """
-        if self.client.is_closed:
-            raise SiteRequestError(
-                f"Request to {_safe_url(url)} failed: the HTTP client "
-                "is closed. Keep the owning AnimeSama/Catalogue open "
-                "while using objects that share its client, or create "
-                "a new one."
-            )
 
     async def aclose(self) -> None:
         """Close the internally created client; injected clients stay open."""
@@ -369,7 +374,11 @@ async def get_with_retries(
     Returns the response for any status below 500 so callers keep
     their own 4xx handling; a 408/429 that exhausts the retries is
     returned the same way. Raises :class:`SiteRequestError` once the
-    retries are exhausted on a 5xx or a transport error. A redirect
+    retries are exhausted on a 5xx or a transport error. A closed
+    client -- the shared parent one closed by its owner, or closed
+    mid-flight between attempts -- raises :class:`SiteRequestError`
+    too, never httpx's raw ``RuntimeError``; any other
+    ``RuntimeError`` propagates unmasked. A redirect
     loop and any non-transport ``httpx.HTTPError`` fail immediately,
     without retries: they do not heal between attempts.
     Bodies are streamed and capped at 10 MiB decoded
@@ -379,6 +388,10 @@ async def get_with_retries(
     """
     if attempts < 1:
         raise ValueError(f"attempts must be at least 1, got {attempts}.")
+    # getattr: duck-typed client doubles without is_closed are
+    # treated as open; their stream() still goes through the guard.
+    if getattr(client, "is_closed", False):
+        raise _closed_client_error(url)
     # httpx reads timeout=None as "no timeout"; the client's own
     # timeout/policy are spelled USE_CLIENT_DEFAULT. Its type is a
     # private httpx API, so it stays unannotated here.
@@ -416,6 +429,13 @@ async def get_with_retries(
                         delay = _backoff_delay(attempt)
         except SiteRequestError:
             raise
+        except RuntimeError as exc:
+            # Closed between the pre-check and the send (or during
+            # the retry sleep): convert httpx's closed-client error
+            # only, mask no other RuntimeError.
+            if "client has been closed" not in str(exc):
+                raise
+            raise _closed_client_error(url) from exc
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)
             last_url = (
@@ -452,3 +472,118 @@ async def get_with_retries(
         "please try again later.",
         request=_request_or_none(last_error) if last_error is not None else None,
     ) from last_error
+
+
+def _host_key(url: str) -> str | None:
+    # Compare hosts as DNS sees them: case, a trailing root dot and
+    # IDNA spelling must not disguise the same host.
+    try:
+        hostname = urlsplit(url).hostname
+    except ValueError:
+        return None
+    if hostname is None:
+        return None
+    hostname = hostname.rstrip(".").lower()
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return hostname
+
+
+def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
+    # An http target on a host already reached over https would send
+    # the next request (cookies/token) in cleartext; a cross-host
+    # http target is a new origin, not a downgrade of a known https
+    # host.
+    try:
+        scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        return False
+    return scheme == "http" and _host_key(url) in https_hosts
+
+
+def _downgrade_refusal(url: str) -> _RedirectRefusedError:
+    return _RedirectRefusedError(
+        "Refusing https->http downgrade redirect to "
+        f"{_safe_url(url)}; the site may have moved, so "
+        "re-resolve its URL with find_site_url."
+    )
+
+
+def _redirect_loop_refusal(url: str, last: str) -> _RedirectRefusedError:
+    return _RedirectRefusedError(
+        f"Request to {_safe_url(url)} hit a redirect loop "
+        f"(last at {_safe_url(last)}); the site may have moved, so "
+        "re-resolve its URL with find_site_url."
+    )
+
+
+async def get_without_downgrade(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    params: Mapping[str, Any] | None = None,
+    https_hosts: set[str] | None = None,
+) -> httpx.Response:
+    """GET *url*, following redirects one hop at a time.
+
+    httpx would follow an https->http redirect to the same host
+    before the caller could refuse it, so redirects are followed
+    manually (``follow_redirects=False`` per hop, whatever the
+    client's own policy) and a downgrade -- an http target on a host
+    already reached over https in this chain, including one laundered
+    through another host, or the initial URL itself when
+    *https_hosts* already knows its host -- raises
+    :class:`_RedirectRefusedError` before any cleartext request is
+    issued. A cross-host http target is a new origin: it is followed
+    and its final URL adopted by the caller, like ``find_site_url``.
+    Redirect cycles and chains past 20 followed hops (the httpx
+    default) raise the same error instead of looping. *params* apply
+    to the first request only, as with httpx redirect following.
+    *https_hosts*, when given, collects every host reached over
+    https across calls, so a later call cannot downgrade it either.
+    Retries (:func:`get_with_retries`) apply per hop.
+    """
+    hosts = https_hosts if https_hosts is not None else set()
+    visited = {url}
+    current = url
+    current_params = params
+    for _ in range(21):
+        if _is_http_downgrade(current, hosts):
+            raise _downgrade_refusal(current)
+        try:
+            scheme = urlsplit(current).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme == "https":
+            host = _host_key(current)
+            if host is not None:
+                hosts.add(host)
+        response = await get_with_retries(
+            client,
+            current,
+            params=current_params,
+            follow_redirects=False,
+            sleep=sleep,
+        )
+        # Only the statuses httpx itself would follow, and only with
+        # a Location: a residual 3xx (300, 304, a 302 without
+        # Location) is returned for the caller's own error handling,
+        # never followed and never a page.
+        if response.status_code not in (301, 302, 303, 307, 308) or (
+            "location" not in response.headers
+        ):
+            return response
+        target = urldefrag(urljoin(current, response.headers["location"]))[0]
+        # Checked here too, not only at the top of the next pass, so
+        # a downgrade on the last allowed hop is still reported as a
+        # downgrade rather than as an overlong chain.
+        if _is_http_downgrade(target, hosts):
+            raise _downgrade_refusal(target)
+        if target in visited:
+            raise _redirect_loop_refusal(url, target)
+        visited.add(target)
+        current = target
+        current_params = None
+    raise _redirect_loop_refusal(url, current)
