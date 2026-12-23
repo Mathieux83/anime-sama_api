@@ -85,6 +85,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Response bodies fetched through the HTTP seam are streamed and
+  capped at 10 MiB decoded: a larger body raises a clear
+  `SiteRequestError` instead of being loaded whole into memory,
+  and bodies of responses that will be retried are not read.
+  `lien:` identifiers are bounded to 20 ASCII digits, and server
+  fields copied into error messages (API `erreur`, `Retry-After`)
+  are truncated to 200 characters (tour 2 point 8).
 - Search reads the result page count from the pagination block
   only, capped at 500 pages with a warning: a stray `page=`
   elsewhere in the page (script, card, footer) no longer sizes

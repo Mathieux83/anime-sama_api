@@ -21,6 +21,21 @@ from .site_http import (
 )
 from .utils import parse_http_url
 
+# Real lien IDs are short numbers; the bound (ASCII digits only)
+# keeps a hostile page from pushing a giant identifier into the API
+# URL. Server fields copied into error messages (erreur, Retry-After)
+# are truncated for the same reason: logs stay readable.
+_MAX_LIEN_IDENTIFIER_DIGITS = 20
+_MAX_COPIED_FIELD_CHARS = 200
+
+
+def _bounded_field(value: object) -> str:
+    """Return *value* as text, truncated to the copied-field cap."""
+    text = str(value)
+    if len(text) <= _MAX_COPIED_FIELD_CHARS:
+        return text
+    return text[:_MAX_COPIED_FIELD_CHARS] + "… [truncated]"
+
 
 class LinkError(RuntimeError):
     pass
@@ -411,7 +426,7 @@ class LinkResolver:
             retry_after = response.headers.get("Retry-After")
 
             detail = (
-                f"Retry-After received: {retry_after}."
+                f"Retry-After received: {_bounded_field(retry_after)}."
                 if retry_after
                 else "No Retry-After delay was provided by the server."
             )
@@ -442,7 +457,11 @@ class LinkResolver:
         if not reference.startswith("lien:"):
             return validate_url(reference)
         identifier = reference[5:]
-        if not identifier.isdecimal():
+        if (
+            len(identifier) > _MAX_LIEN_IDENTIFIER_DIGITS
+            or not identifier.isascii()
+            or not identifier.isdecimal()
+        ):
             raise LinkError("Invalid lien ID")
         refreshed = False
         for attempt in range(3):
@@ -467,7 +486,7 @@ class LinkResolver:
                 if error in ("absent", "expire"):
                     raise LinkError("Terminal API error: " + str(error))
                 if attempt == 2:
-                    raise LinkError("API error: " + str(error))
+                    raise LinkError("API error: " + _bounded_field(error))
             except LinkError:
                 raise
             except SiteRequestError as exc:
