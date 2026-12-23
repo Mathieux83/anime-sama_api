@@ -108,6 +108,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Catalogue page lifecycle (tour 3 vague 2 point 13):
+  `Catalogue.page()` and `Catalogue.seasons()` accept
+  `refresh=True`, at parity with `Season.episodes(refresh=...)` — a
+  refresh refetches and replaces the cached page or the remembered
+  definitive failure (a failed refresh drops the stale cache), while
+  plain calls keep serving the cache without a GET. Closing the
+  owning `AnimeSama` no longer makes a search-issued catalogue raise
+  httpx's raw `RuntimeError`: a fetch on the closed shared client
+  raises `SiteRequestError`, and the ownership rule is documented
+  (docstrings and README).
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of

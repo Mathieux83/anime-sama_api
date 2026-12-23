@@ -61,7 +61,13 @@ class OwnedClientMixin:
     Owners assign ``client`` and ``_owns_client`` in ``__init__``
     (building the client with :func:`make_internal_client` when none
     is injected). Only an owned client is closed; a client injected
-    by the caller is never closed by the library.
+    by the caller is never closed by the library. Children built
+    from an owner (a ``Catalogue`` from ``AnimeSama.search()``, a
+    ``Season`` from ``Catalogue.seasons()``) share the owner's
+    client without owning it: closing the owner closes that shared
+    client, and a later fetch through a child raises
+    :class:`SiteRequestError` (see :meth:`_raise_if_client_closed`)
+    instead of httpx's raw ``RuntimeError``.
     """
 
     client: httpx.AsyncClient
@@ -71,6 +77,22 @@ class OwnedClientMixin:
         """Adopt ``client`` or create an owned internal one."""
         self._owns_client = client is None
         self.client = client if client is not None else make_internal_client()
+
+    def _raise_if_client_closed(self, url: str) -> None:
+        """Raise ``SiteRequestError`` if a fetch would use a closed client.
+
+        httpx raises a raw ``RuntimeError`` when sending on a closed
+        client; the site paths promise ``SiteRequestError`` instead,
+        including when the closed client is the shared parent one
+        (see the class docstring).
+        """
+        if self.client.is_closed:
+            raise SiteRequestError(
+                f"Request to {_safe_url(url)} failed: the HTTP client "
+                "is closed. Keep the owning AnimeSama/Catalogue open "
+                "while using objects that share its client, or create "
+                "a new one."
+            )
 
     async def aclose(self) -> None:
         """Close the internally created client; injected clients stay open."""
