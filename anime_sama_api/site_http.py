@@ -146,14 +146,34 @@ def is_definitive_failure(status_code: int) -> bool:
 
 
 def _safe_url(url: object) -> str:
-    """URL safe for error messages: the query may carry a token (lien.php?j=)."""
-    return urlunsplit(urlsplit(str(url))._replace(query="", fragment=""))
+    """URL safe for error messages and logs.
+
+    Userinfo, query and fragment are stripped: each may carry a
+    secret (password, lien.php?j= token). The netloc is rebuilt
+    from hostname/port only, via urlunsplit. A URL that cannot
+    be parsed at all (malformed IPv6 Location, bad port) becomes
+    a placeholder instead of raising while reporting an error.
+    """
+    try:
+        parts = urlsplit(str(url))
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "<invalid URL>"
+    if hostname is None:
+        netloc = ""
+    else:
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
 
 
 def error_for_response(response: httpx.Response) -> SiteRequestError:
     """Build the clear error for a returned error or redirect status."""
     request = _request_or_none(response)
-    target = f"Request to {_safe_url(request.url)}" if request else "Request"
+    target = (
+        f"Request to {_safe_url(request.url)}" if request is not None else "Request"
+    )
     if is_redirect_status(response):
         location = response.headers.get("location")
         if location:
@@ -287,7 +307,9 @@ async def get_with_retries(
             )
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)
-            last_url = f" (last at {_safe_url(request.url)})" if request else ""
+            last_url = (
+                f" (last at {_safe_url(request.url)})" if request is not None else ""
+            )
             raise SiteRequestError(
                 f"Request to {_safe_url(url)} hit a redirect loop{last_url}; "
                 "the site may have moved, so re-resolve its URL with "

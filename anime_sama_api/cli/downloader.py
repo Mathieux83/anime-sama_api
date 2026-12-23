@@ -43,6 +43,7 @@ from ..episode import (
 )
 from ..langs import Lang
 from ..link_resolver import LinkError, RateLimitedError, validate_url
+from ..site_http import _safe_url
 from .config import PlayersConfig
 from .error_handling import reaction_to, ydl_log_filter
 
@@ -298,7 +299,7 @@ def download(
             try:
                 validate_url(player)
             except (LinkError, ValueError):
-                logger.warning("Skipping invalid player URL %r", player)
+                logger.warning("Skipping invalid player URL %r", _safe_url(player))
                 continue
             session.downloads.reset(
                 me,
@@ -331,7 +332,7 @@ def download(
                             logger.fatal(
                                 "The download encountered an error code %s. Please report this to the developer with URL: %s",
                                 error_code,
-                                player,
+                                _safe_url(player),
                             )
                         break
                 except _DownloadStopped:
@@ -364,7 +365,7 @@ def download(
                         case "":
                             logger.fatal(
                                 "The above error wasn't handle. Please report it to the developer with URL: %s",
-                                player,
+                                _safe_url(player),
                             )
                             break
             if success:
