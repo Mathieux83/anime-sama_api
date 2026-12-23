@@ -1,3 +1,5 @@
+"""Public API of anime_sama_api (see ``__all__``)."""
+
 from collections.abc import Callable
 from typing import NoReturn, cast
 
