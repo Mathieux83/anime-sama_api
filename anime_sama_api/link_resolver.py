@@ -19,7 +19,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import parse_http_url
+from .utils import parse_http_url, strip_js_comments
 
 
 class LinkError(RuntimeError):
@@ -69,51 +69,11 @@ class PageData:
     final_order: bool
 
 
-def _strip_js_comments(source: str) -> str:
-    """Blank out ``//`` and ``/* */`` comments, strings left intact.
-
-    Comment characters become spaces (newlines kept), so offsets and
-    ASI line breaks survive: a fake ``var epsN`` inside a comment is
-    no longer parsed as a declaration, while ``//`` inside a quoted
-    URL is preserved. An unterminated block comment is invalid JS.
-    """
-    out = list(source)
-    i = 0
-    quote: str | None = None
-    while i < len(source):
-        char = source[i]
-        if quote is not None:
-            if char == "\\":
-                i += 2
-                continue
-            if char == quote:
-                quote = None
-            i += 1
-            continue
-        if char in "\"'`":
-            quote = char
-            i += 1
-            continue
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            end = len(source) if end == -1 else end
-            out[i:end] = " " * (end - i)
-            i = end
-            continue
-        if source.startswith("/*", i):
-            end = source.find("*/", i + 2)
-            if end == -1:
-                raise LinkError("Unterminated comment in bdd script")
-            end += 2
-            out[i:end] = ["\n" if c == "\n" else " " for c in source[i:end]]
-            i = end
-            continue
-        i += 1
-    return "".join(out)
-
-
 def parse_page(html: str) -> PageData:
-    source = _strip_js_comments(extract_bdd_script(html))
+    try:
+        source = strip_js_comments(extract_bdd_script(html))
+    except ValueError as exc:
+        raise LinkError("Unterminated comment in bdd script") from exc
     token_match = re.search(
         r"(?:\b(?:var|let|const)\s+|,\s*)epsJeton\s*=\s*([\"'])(.*?)\1",
         source,

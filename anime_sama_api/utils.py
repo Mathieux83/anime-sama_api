@@ -10,9 +10,94 @@ def clean_html(value: str) -> str:
     return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]*>", " ", value))).strip()
 
 
+def _comment_spans(
+    source: str, *, line_comments: bool, html_comments: bool
+) -> list[tuple[int, int | None]]:
+    """Spans of comments outside quoted strings, in order.
+
+    A span's end is None when the comment is unterminated (scanning
+    then stops). A quote right after a letter or digit does not open
+    a string in page text: ``l'anime`` must not shelter a
+    following real comment, while quoted names
+    (``panneauAnime("...")``, ``newSPF('...')``) keep any comment
+    markers they contain.
+    """
+    markers = [("/*", "*/")]
+    if html_comments:
+        markers.append(("<!--", "-->"))
+    spans: list[tuple[int, int | None]] = []
+    i = 0
+    quote: str | None = None
+    while i < len(source):
+        char = source[i]
+        if quote is not None:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = None
+            i += 1
+            continue
+        if char in "\"'`" and not (html_comments and i and source[i - 1].isalnum()):
+            quote = char
+            i += 1
+            continue
+        if line_comments and source.startswith("//", i):
+            end = source.find("\n", i)
+            end = len(source) if end == -1 else end
+            spans.append((i, end))
+            i = end
+            continue
+        for opener, closer in markers:
+            if source.startswith(opener, i):
+                end = source.find(closer, i + len(opener))
+                spans.append((i, None if end == -1 else end + len(closer)))
+                i = len(source) if end == -1 else end + len(closer)
+                break
+        else:
+            i += 1
+    return spans
+
+
+def strip_js_comments(source: str) -> str:
+    """Blank out ``//`` and ``/* */`` comments, strings left intact.
+
+    Comment characters become spaces (newlines kept), so offsets and
+    ASI line breaks survive: a fake ``var epsN`` inside a comment is
+    no longer parsed as a declaration, while ``//`` inside a quoted
+    URL is preserved. Raises ``ValueError`` on an unterminated block
+    comment (invalid JS).
+    """
+    out = list(source)
+    spans = _comment_spans(source, line_comments=True, html_comments=False)
+    for start, end in spans:
+        if end is None:
+            raise ValueError("Unterminated comment")
+        out[start:end] = ["\n" if c == "\n" else " " for c in source[start:end]]
+    return "".join(out)
+
+
 def remove_some_js_comments(string: str) -> str:
-    string = re.sub(r"/\*[\W\w]*?\*/", "", string)
-    return re.sub(r"<!--[\W\w]*?-->", "", string)
+    """Remove ``/* */`` and ``<!-- -->`` comments from a page.
+
+    Quote-aware (shared scanner): comment markers inside a quoted
+    season/episode name are kept instead of corrupting the name.
+    ``//`` is not a comment here (URLs in page text survive) and an
+    unterminated comment is left as-is, as before.
+    """
+    spans: list[tuple[int, int]] = []
+    for start, end in _comment_spans(string, line_comments=False, html_comments=True):
+        if end is not None:
+            spans.append((start, end))
+    if not spans:
+        return string
+    parts = []
+    pos = 0
+    for start, end in spans:
+        parts.append(string[pos:start])
+        pos = end
+    parts.append(string[pos:])
+    return "".join(parts)
 
 
 def _bounded_int(digits: str) -> int | None:
