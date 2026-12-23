@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
-from typing import get_args
+from typing import cast, get_args
 from urllib.parse import SplitResult, unquote
 
 from httpx import AsyncClient, Response
@@ -251,7 +251,14 @@ class Season(OwnedClientMixin):
         self._pages_cache: _LoadedPages | None = None
 
     def _page_url(self, lang_id: LangId, base_url: str | None = None) -> str:
-        return f"{(base_url or self.url).rstrip('/')}/{lang_id}/"
+        base = (base_url or self.url).rstrip("/")
+        # A season URL may itself name a language page
+        # (.../saison1/vf/): language pages hang off its parent,
+        # never off the language segment (.../saison1/vf/vostfr/).
+        parent, _, last_segment = base.rpartition("/")
+        if parent and last_segment in get_args(LangId):
+            base = parent
+        return f"{base}/{lang_id}/"
 
     async def _fetch_language_page(
         self, lang_id: LangId, base_url: str
@@ -381,8 +388,14 @@ class Season(OwnedClientMixin):
         repeat calls share one batch of GETs. ``refresh=True``
         explicitly invalidates the cache and refetches; a failed fetch
         is never cached and a failed refresh drops the stale cache.
-        Languages answering 404 are skipped, as are pages without a
-        bdd script (logged as a warning). Raises
+        One page is fetched first -- the language named by the season
+        URL when it ends with a language id, otherwise vostfr -- and
+        its ``languesDispo`` declaration decides which other
+        languages are fetched; when the declaration is absent or
+        unreadable, or the first page answers 404/410, every
+        language id is probed as before. Languages answering 404 are
+        skipped, as are pages without a bdd script (logged as a
+        warning). Raises
         ``EpisodeDataUnavailableError`` when no language page is
         usable, ``RateLimitedError`` on a persistent 429, and
         ``SiteRequestError`` on other request failures.
@@ -412,18 +425,17 @@ class Season(OwnedClientMixin):
         # lock and share the cached result instead of a shared dict.
         pages: list[SeasonLangPage] = []
         rows: _Rows = {}
-        # Fetch the language pages with bounded concurrency, like
-        # search: at most _LANGUAGE_PAGE_CONCURRENCY in flight.
-        # gather keeps LangId order in its results whatever the
-        # completion order, and the processing below stays sequential
-        # in that order. 404s come back as None (tolerated); a
-        # persistent 429 (or any other fetch failure) is fatal:
-        # sibling fetches are cancelled and drained instead of running
-        # detached, then the failure propagates.
         # Frozen batch base: every language URL is built from the
         # season URL as it stands now, whatever redirects the batch
-        # itself follows. Adoption is decided after the batch.
+        # itself follows. Adoption is decided after the batch. A
+        # season URL naming a language page (.../saison1/vf/) hangs
+        # its language pages off the parent (.../saison1/).
+        lang_ids = get_args(LangId)
+        url_segment = self.url.rstrip("/").rsplit("/", 1)[-1]
+        first_id = cast(LangId, url_segment) if url_segment in lang_ids else "vostfr"
         base_url = self.url
+        if url_segment in lang_ids:
+            base_url = self.url.rstrip("/").rsplit("/", 1)[0] + "/"
         semaphore = asyncio.Semaphore(_LANGUAGE_PAGE_CONCURRENCY)
         failed = False
 
@@ -440,35 +452,81 @@ class Season(OwnedClientMixin):
                     failed = True
                     raise
 
-        lang_ids = get_args(LangId)
-        tasks = [asyncio.create_task(fetch_bounded(lang_id)) for lang_id in lang_ids]
-        try:
-            responses = await asyncio.gather(*tasks)
-        except BaseException:
-            # Cancellation included: gather already cancelled the
-            # children when the caller cancelled us, so only
-            # cancel the ones not already cancelling -- a second
-            # cancel would interrupt their cleanup -- then drain
-            # them all before propagating.
-            for task in tasks:
-                if not task.done() and task.cancelling() == 0:
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        async def fetch_many(
+            wanted: list[LangId],
+        ) -> list[Response | None]:
+            # Fetch with bounded concurrency, like search: at most
+            # _LANGUAGE_PAGE_CONCURRENCY in flight. gather keeps the
+            # wanted order in its results whatever the completion
+            # order. 404s come back as None (tolerated); a persistent
+            # 429 (or any other fetch failure) is fatal: sibling
+            # fetches are cancelled and drained instead of running
+            # detached, then the failure propagates.
+            tasks = [asyncio.create_task(fetch_bounded(lang_id)) for lang_id in wanted]
+            try:
+                return await asyncio.gather(*tasks)
+            except BaseException:
+                # Cancellation included: gather already cancelled the
+                # children when the caller cancelled us, so only
+                # cancel the ones not already cancelling -- a second
+                # cancel would interrupt their cleanup -- then drain
+                # them all before propagating.
+                for task in tasks:
+                    if not task.done() and task.cancelling() == 0:
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        # Fetch one page first and read its languesDispo declaration:
+        # only the declared languages are fetched after it, instead of
+        # probing all nine ids and tolerating the 404s. A first page
+        # answering 404/410, carrying no usable bdd data, or declaring
+        # nothing readable falls back to probing every other id, as
+        # before; the first page itself is never fetched twice. A
+        # fatal failure on the first page propagates before any other
+        # fetch starts.
+        first_response = await self._fetch_language_page(first_id, base_url)
+        first_data: PageData | None = None
+        first_error: LinkError | None = None
+        if first_response is not None:
+            try:
+                first_data = parse_page(first_response.text)
+            except LinkError as exc:
+                first_error = exc
+        declared = first_data.languages if first_data is not None else None
+        if declared:
+            wanted = [
+                lang_id
+                for lang_id in lang_ids
+                if lang_id in declared and lang_id != first_id
+            ]
+        else:
+            wanted = [lang_id for lang_id in lang_ids if lang_id != first_id]
+        responses: dict[LangId, Response | None] = dict(
+            zip(wanted, await fetch_many(wanted))
+        )
+        responses[first_id] = first_response
         # Parse first, adopt afterwards: only a usable page votes
         # for moving the season URL, in LangId order, so a batch
         # whose pages are all unusable (or whose redirected pages
         # are) can never commit the adoption before failing.
         candidates: list[str] = []
-        for lang_id, response in zip(lang_ids, responses):
+        for lang_id in lang_ids:
+            response = responses.get(lang_id)
             if response is None:
                 continue
             page_url = self._page_url(lang_id, base_url)
-            try:
-                data = parse_page(response.text)
-            except LinkError as exc:
-                logger.warning("Language page skipped (%s): %s", page_url, exc)
+            if lang_id == first_id and first_data is not None:
+                data = first_data
+            elif lang_id == first_id and first_error is not None:
+                logger.warning("Language page skipped (%s): %s", page_url, first_error)
                 continue
+            else:
+                try:
+                    data = parse_page(response.text)
+                except LinkError as exc:
+                    logger.warning("Language page skipped (%s): %s", page_url, exc)
+                    continue
             # The sync bridge resolves through an isolated resolver
             # with a fresh client: when this season owns its client
             # (an internal one), the factory rebuilds the same kind;
