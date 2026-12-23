@@ -187,15 +187,41 @@ class Languages(dict[LangId, Players]):
         prefer_players: list[str],
         ban_players: list[str],
     ) -> Generator[str]:
-        """Yield URLs by language, then player preference, without duplicates."""
+        """Yield URLs by language, then player preference, without duplicates.
+
+        With ``prefer_players`` set, every ``LangId`` serving a
+        language (``vf``/``vf1``/``vf2`` for VF) is collected
+        before ranking, matching ``iter_resolved_players``: a
+        preferred host in a later LangId outranks a non-preferred
+        host in an earlier one. Without it, URLs stream one
+        ``Players`` list at a time, as before.
+        """
         available = self.availables
         seen_urls: set[str] = set()
         for language in ordered_languages(prefer_languages, available):
-            for players in available.get(language, []):
-                for url in players.sort_and_filter(prefer_players, ban_players):
-                    if url not in seen_urls:
-                        seen_urls.add(url)
-                        yield url
+            groups = available.get(language, [])
+            if prefer_players:
+                # sort_and_filter([], ...) resolves deferred players
+                # and drops banned/invalid URLs in LangId order; the
+                # regrouped list is then ranked as one language.
+                collected = [
+                    url
+                    for players in groups
+                    for url in players.sort_and_filter([], ban_players)
+                ]
+                urls: Iterable[str] = _sort_and_filter(
+                    collected, prefer_players, ban_players
+                )
+            else:
+                urls = (
+                    url
+                    for players in groups
+                    for url in players.sort_and_filter(prefer_players, ban_players)
+                )
+            for url in urls:
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    yield url
 
 
 @dataclass(frozen=True)
