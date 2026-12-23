@@ -121,12 +121,13 @@ class Season(OwnedClientMixin):
         naming the Retry-After header; any other error status or a
         residual 3xx raises the seam's SiteRequestError. Exhausted
         5xx/transport failures raise SiteRequestError from the seam.
+        A 410 (Gone) is absent like a 404; a 403 stays fatal.
         """
         page_url = self.url.rstrip("/") + "/" + lang_id + "/"
         response = await get_with_retries(
             self.client, page_url, follow_redirects=True, sleep=self._sleep
         )
-        if response.status_code == 404:
+        if response.status_code in (404, 410):
             return None
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "not provided")
@@ -181,6 +182,7 @@ class Season(OwnedClientMixin):
         ``EpisodeDataUnavailableError`` when no language page is
         usable, ``RateLimitedError`` on a persistent 429, and
         ``SiteRequestError`` on other request failures.
+        Languages answering 410 are skipped like 404s.
         """
         pages: list[SeasonLangPage] = []
         self._api_rows = {}
