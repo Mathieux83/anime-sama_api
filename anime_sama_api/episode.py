@@ -38,15 +38,27 @@ def _rewrite_vidmoly_host(url: str) -> str:
     return url[:host_start] + "vidmoly.net" + url[host_end:]
 
 
+def _is_valid_player_url(url: str) -> bool:
+    """True only for http(s) player URLs ``validate_url`` accepts."""
+    try:
+        validate_url(url)
+    except (LinkError, ValueError):
+        logger.warning("Dropping invalid player URL %r", url)
+        return False
+    return True
+
+
 class Players(list[str]):
     """A list of direct player URLs for one language.
 
     The first two URLs are swapped on construction and an exact
     ``vidmoly.to`` hostname is rewritten to ``vidmoly.net``.
+    Entries that are not valid http(s) player URLs (see
+    ``validate_url``) are dropped with a warning.
     """
 
     def __init__(self, players: Iterable[str] = ()) -> None:
-        super().__init__(players)
+        super().__init__(url for url in players if _is_valid_player_url(url))
         self._resolver: LinkResolver | None = None
         self.swap_players()
         for index, url in enumerate(self):
@@ -89,6 +101,9 @@ def _sort_and_filter(
     Shared by ``Players.sort_and_filter`` (direct URLs) and
     ``DeferredPlayers.sort_and_filter`` (URLs after resolution), so both
     apply the exact same ordering to the URLs they end up with.
+    Invalid (non-http(s)) URLs are dropped first, so a ``Players``
+    list mutated after construction cannot smuggle one into
+    consumption.
     """
 
     def ban_filter(player: str) -> bool:
@@ -106,7 +121,8 @@ def _sort_and_filter(
         except ValueError:
             return 0
 
-    return sorted([player for player in urls if not ban_filter(player)], key=key)
+    valid = [player for player in urls if _is_valid_player_url(player)]
+    return sorted([player for player in valid if not ban_filter(player)], key=key)
 
 
 class Languages(dict[LangId, Players]):

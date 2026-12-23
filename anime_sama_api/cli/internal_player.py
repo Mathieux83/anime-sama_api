@@ -1,3 +1,4 @@
+import ntpath
 import os
 import subprocess
 from typing import Protocol
@@ -6,6 +7,10 @@ from rich import print
 
 from anime_sama_api.cli import config as config_module
 from anime_sama_api.langs import Lang
+from anime_sama_api.link_resolver import LinkError, validate_url
+
+# Players known to accept "--" as end-of-options before the URL.
+_DOUBLE_DASH_PLAYERS = {"mpv", "vlc"}
 
 
 class PlayerLaunchError(RuntimeError):
@@ -60,9 +65,19 @@ def _player_command(target: str, args: list[str] | None) -> list[str]:
         raise PlayerLaunchError(
             "No internal player is configured: internal_player_command is empty."
         )
-    player_command = base_command + [target]
-    if args is not None:
-        player_command += args
+    try:
+        validate_url(target)
+    except (LinkError, ValueError) as exc:
+        # Refuses file:/javascript: and any option-like "-..." target,
+        # whatever the configured player supports.
+        raise PlayerLaunchError(
+            f"Refusing to play invalid player URL: {target!r}"
+        ) from exc
+    player_command = base_command + (args or [])
+    program = ntpath.splitext(ntpath.basename(base_command[0]))[0].lower()
+    if program in _DOUBLE_DASH_PLAYERS and player_command[-1] != "--":
+        player_command.append("--")
+    player_command.append(target)
     return player_command
 
 
