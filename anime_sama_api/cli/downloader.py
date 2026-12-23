@@ -127,29 +127,42 @@ _WINDOWS_RESERVED_NAMES = {
 
 # Known containers yt-dlp can write as the download itself. Only an
 # empty exact output with one of these extensions may be dropped
-# before a try; a pre-existing file never counts as success.
+# before a try, and only a non-empty new/changed file with one of
+# these extensions counts as success (allowlist: sidecars and
+# non-media output such as .html/.bin/.exe never do); a
+# pre-existing untouched file never counts either.
 _MEDIA_EXTENSIONS = frozenset(
     {
+        ".3g2",
         ".3gp",
         ".aac",
+        ".asf",
         ".avi",
+        ".f4v",
         ".flac",
         ".flv",
         ".m2ts",
+        ".m2v",
         ".m4a",
         ".m4v",
+        ".mka",
         ".mkv",
         ".mov",
         ".mp3",
         ".mp4",
         ".mpeg",
         ".mpg",
+        ".mts",
         ".ogg",
         ".ogv",
         ".opus",
+        ".rm",
+        ".rmvb",
         ".ts",
+        ".vob",
         ".wav",
         ".webm",
+        ".wma",
         ".wmv",
     }
 )
@@ -427,8 +440,10 @@ def download(
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
                             # Success needs a real output from
-                            # this session: a non-empty, non-sidecar
-                            # file at the exact output name that is
+                            # this session: a non-empty media file
+                            # (allowlist above, so sidecars and
+                            # non-media output never count) at the
+                            # exact output name that is
                             # new or changed since the session
                             # snapshot (an earlier attempt may have
                             # written it before failing). An untouched
@@ -437,6 +452,7 @@ def download(
                             # neighbours are failures.
                             success = any(
                                 snapshot[0] > 0
+                                and candidate.suffix.casefold() in _MEDIA_EXTENSIONS
                                 and candidate.suffix.casefold()
                                 not in _SIDECAR_EXTENSIONS
                                 and before.get(candidate) != snapshot
