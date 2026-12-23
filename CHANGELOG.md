@@ -170,6 +170,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so its access token cannot leak into logs or bug reports, and a
   definitive link-resolution failure is no longer retried
   (vague 1 point 1).
+- URL redaction completed (tour 2 point 2): constructor errors,
+  `find_site_url`, search and season-link logs, and the synchronous
+  episode resolution warning strip userinfo, query and fragment;
+  the resolved site origin and its cache are rebuilt from
+  hostname/port only (a pre-existing cache is rewritten clean),
+  and yt-dlp retry messages have embedded URLs redacted before
+  logging.
 - Search and catalogue parsing skip trapped cards, and season
   links that are not relative are ignored instead of being
   followed (vague 1 point 2).

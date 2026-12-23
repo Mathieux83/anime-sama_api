@@ -354,7 +354,9 @@ async def _collect_resolved_urls(players: DeferredPlayers) -> list[str]:
         return [
             url
             async for url in _iter_resolved_urls(
-                list(players), isolated.resolve, describe=repr
+                list(players),
+                isolated.resolve,
+                describe=lambda reference: f"{_safe_url(reference)!r}",
             )
         ]
 

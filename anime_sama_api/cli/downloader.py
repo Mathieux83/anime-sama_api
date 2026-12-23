@@ -44,7 +44,7 @@ from ..episode import (
 )
 from ..langs import Lang
 from ..link_resolver import LinkError, RateLimitedError, validate_url
-from ..site_http import _safe_url
+from ..site_http import _redact_urls, _safe_url
 from ..utils import _decoded_traversal
 from .config import PlayersConfig
 from .error_handling import reaction_to, ydl_log_filter
@@ -443,7 +443,7 @@ def download(
                             logger.warning(
                                 "%s interrupted (%s). Retrying in %ss.",
                                 episode.name,
-                                exception.msg,
+                                _redact_urls(exception.msg or ""),
                                 retry_time,
                             )
                             delay = retry_time * random.uniform(0.8, 1.2)

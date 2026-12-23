@@ -168,6 +168,26 @@ def _safe_url(url: object) -> str:
     return urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
 
 
+_URL_IN_TEXT_RE = re.compile(r"(?:https?:)?//[^\s'\"<>]+", re.IGNORECASE)
+
+
+def _redact_urls(text: str) -> str:
+    """Return *text* with every embedded URL passed through ``_safe_url``.
+
+    For free-form messages (yt-dlp ``DownloadError.msg``) that embed a
+    player URL anywhere in the sentence: userinfo, query and fragment
+    are stripped, the rest of the message is preserved. Trailing
+    sentence punctuation is kept outside the redacted URL.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        url = match.group()
+        trimmed = url.rstrip(").,;")
+        return _safe_url(trimmed) + url[len(trimmed) :]
+
+    return _URL_IN_TEXT_RE.sub(replace, text)
+
+
 def error_for_response(response: httpx.Response) -> SiteRequestError:
     """Build the clear error for a returned error or redirect status."""
     request = _request_or_none(response)

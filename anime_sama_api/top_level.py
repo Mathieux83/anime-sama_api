@@ -20,6 +20,7 @@ from .langs import Lang, flagid2lang, flags
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
+    _safe_url,
     error_for_response,
     get_with_retries,
     is_redirect_status,
@@ -159,7 +160,7 @@ class _CatalogueCardParser(HTMLParser):
                         "Skipping catalogue card without a usable name or "
                         "link (name=%r, data-url=%r)",
                         self._card["name"] or None,
-                        self._card["url"] or None,
+                        _safe_url(self._card["url"]) if self._card["url"] else None,
                     )
                 self._card = None
 
@@ -250,10 +251,20 @@ def _clean_text(fragment: str) -> str:
 
 
 def _origin(url: str) -> str | None:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    # Rebuild from hostname/port only: the netloc may carry userinfo,
+    # which must never reach the returned origin or the on-disk cache.
+    # A malformed IPv6 host or bad port yields None, not a raise.
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
         return None
-    return f"{parsed.scheme}://{parsed.netloc}/"
+    if parsed.scheme not in ("http", "https") or hostname is None:
+        return None
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host if port is None else f"{host}:{port}"
+    return f"{parsed.scheme}://{netloc}/"
 
 
 def _is_transfer_page(text: str, url: str) -> bool:
@@ -338,7 +349,7 @@ async def _resolve_site_url_via_provider(
     url = provider_url
     for _ in range(6):
         if url in visited:
-            logger.warning("find_site_url: redirect cycle at %s", url)
+            logger.warning("find_site_url: redirect cycle at %s", _safe_url(url))
             return None, False
         visited.add(url)
         try:
@@ -346,7 +357,7 @@ async def _resolve_site_url_via_provider(
                 client, url, follow_redirects=True, sleep=sleep
             )
         except SiteRequestError as exc:
-            logger.warning("find_site_url: cannot reach %s (%s)", url, exc)
+            logger.warning("find_site_url: cannot reach %s (%s)", _safe_url(url), exc)
             return None, False
         if response.is_error or response.is_redirect:
             return None, False
@@ -354,7 +365,9 @@ async def _resolve_site_url_via_provider(
         final_url = str(response.url)
         if final_url != url:
             if final_url in visited:
-                logger.warning("find_site_url: redirect cycle at %s", final_url)
+                logger.warning(
+                    "find_site_url: redirect cycle at %s", _safe_url(final_url)
+                )
                 return None, False
             visited.add(final_url)
 
@@ -372,7 +385,7 @@ async def _resolve_site_url_via_provider(
         if next_url == final_url:
             return None, False
         url = next_url
-    logger.warning("find_site_url: too many hops from %s", provider_url)
+    logger.warning("find_site_url: too many hops from %s", _safe_url(provider_url))
     return None, False
 
 
@@ -420,17 +433,26 @@ async def _validated_cached_site_url(
             client, cached, follow_redirects=True, sleep=sleep
         )
     except SiteRequestError as exc:
-        logger.warning("find_site_url: cached URL %s unreachable (%s)", cached, exc)
+        logger.warning(
+            "find_site_url: cached URL %s unreachable (%s)",
+            _safe_url(cached),
+            exc,
+        )
         return None
     if response.is_error or response.is_redirect:
         return None
     final_url = str(response.url)
     if _is_homepage(response.text, final_url):
         origin = _origin(final_url)
-        if origin is not None and origin != cached:
+        if origin is not None:
+            # Always rewrite: a cache written before URL redaction may
+            # still hold userinfo on disk even when the origin matches.
             _write_site_url_cache(cache_path, origin)
         return origin
-    logger.warning("find_site_url: cached URL %s is no longer the homepage", cached)
+    logger.warning(
+        "find_site_url: cached URL %s is no longer the homepage",
+        _safe_url(cached),
+    )
     return None
 
 
@@ -506,9 +528,9 @@ class AnimeSama(OwnedClientMixin):
         parts = parse_http_url(site_url)
         if parts is None or parts.query or parts.fragment:
             raise ValueError(
-                f"Invalid AnimeSama site URL {site_url!r}: expected an "
-                "absolute http(s) URL with a host, without userinfo, "
-                "dot segments, query or fragment, e.g. "
+                f"Invalid AnimeSama site URL {_safe_url(site_url)!r}: "
+                "expected an absolute http(s) URL with a host, without "
+                "userinfo, dot segments, query or fragment, e.g. "
                 "'https://example.test/'."
             )
         self.site_url = site_url if site_url.endswith("/") else site_url + "/"
@@ -541,17 +563,19 @@ class AnimeSama(OwnedClientMixin):
                 url = urljoin(self.site_url, card["url"])
                 parsed = urlparse(url)
             except ValueError:
-                logger.warning("search: skipping invalid card %r", card["url"])
+                logger.warning(
+                    "search: skipping invalid card %r", _safe_url(card["url"])
+                )
                 continue
             if (parsed.scheme.lower(), parsed.netloc.lower()) != site_origin:
-                logger.warning("search: skipping cross-origin card %r", url)
+                logger.warning("search: skipping cross-origin card %r", _safe_url(url))
                 continue
 
             def not_in_literal(value: Any, url=url) -> None:
                 logger.warning(
                     "Error while parsing '%s'. Please report this with URL: %s",
                     value,
-                    url,
+                    _safe_url(url),
                 )
 
             card_types = cast(
@@ -569,7 +593,9 @@ class AnimeSama(OwnedClientMixin):
                     sleep=self._sleep,
                 )
             except ValueError:
-                logger.warning("search: skipping invalid card %r", card["url"])
+                logger.warning(
+                    "search: skipping invalid card %r", _safe_url(card["url"])
+                )
                 continue
             yield catalogue
 
