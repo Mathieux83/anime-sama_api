@@ -131,6 +131,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A deeply nested site-URL cache is now ignored instead of
+  crashing (revue 4 point 1): `json.loads` raised
+  `RecursionError` on a ~800 KiB nested array, which escaped
+  the cache reader. The catalogue card cap now counts seen
+  cards, not only kept ones, so 600 invalid cards no longer
+  each log a warning: invalid cards warn once per page and
+  the excess past 500 seen cards is truncated with the
+  existing single warning.
 - Local config/cache reads are now bounded (tour 4 vague 3
   point 14): a 20 MiB `config.toml` or `last_site_url.json`
   used to be read whole (38-57 MiB peak). Both reads stop at
