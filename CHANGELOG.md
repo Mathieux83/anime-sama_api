@@ -122,6 +122,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A download no longer reports success when yt-dlp writes only a
+  non-media file (tour 4 vague 2 point 7): an `.html` error page,
+  a `.bin`/`.exe` blob or a `.txt` sidecar at the output name used
+  to count, because success only excluded known sidecars. Success
+  now requires a non-empty new/changed file whose extension is in
+  the media allowlist (extended with `.f4v` and other known
+  containers: `.3g2`, `.asf`, `.m2v`, `.mka`, `.mts`, `.rm`,
+  `.rmvb`, `.vob`, `.wma`), and sidecars stay excluded.
 - `LinkResolver.load()` no longer follows an https->http downgrade
   (tour 4 vague 1 point 1): redirects are followed hop by hop
   through `get_without_downgrade`, so a downgrade to a host already
