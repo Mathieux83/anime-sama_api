@@ -75,7 +75,6 @@ class EpisodeDataUnavailableError(RuntimeError):
 class SeasonLangPage:
     lang_id: LangId
     html: str = ""
-    episodes_js: str = ""
 
 
 _LoadedPages = tuple[list[SeasonLangPage], _Rows]

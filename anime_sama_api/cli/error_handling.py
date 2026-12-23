@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from logging import LogRecord
 from typing import Literal
 
-Reaction = Literal["continue", "retry", "crash", ""]
+Reaction = Literal["continue", "retry", ""]
 
 how_to_react: dict[Reaction, Sequence[str]] = {
     "continue": (
@@ -28,7 +28,6 @@ how_to_react: dict[Reaction, Sequence[str]] = {
         "[Errno 51] Network is unreachable",
         "[Errno 2] No such file or directory",
     ),
-    "crash": (),
 }
 
 
