@@ -514,7 +514,7 @@ async def iter_resolved_players(
     language is only resolved once the previous one is exhausted.
     """
     resolver = resolve or resolve_reference
-    bans = set(ban_players)
+    bans = {host.strip().lower() for host in ban_players}
     prefers = list(prefer_players)
     candidates = list(candidates_for(episode, prefer_languages))
 
