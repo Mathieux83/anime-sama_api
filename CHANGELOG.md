@@ -143,6 +143,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refused instead of recursing once per layer into a
   `RecursionError`. The 10 MiB decoded-body cap and its bounded
   decompression memory are unchanged.
+- Fake `panneauAnime`/`resetListe` calls outside a real
+  `<script>` element no longer count as JavaScript (tour 5
+  vague 2 point 3): calls inside `<script-foo>`-style custom
+  elements, `<textarea>`/`<style>`/`<title>` raw text or
+  another tag's attribute value were read as script content,
+  and an unterminated comment in such a fake could mask the
+  real calls after it. Symmetrically, `</script foo>` now
+  closes a script as in HTML tokenization, so page text after
+  it is no longer read as JavaScript. Real scripts, including
+  inside custom elements, are unchanged.
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`

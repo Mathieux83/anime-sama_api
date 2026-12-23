@@ -55,9 +55,11 @@ def test_script_span_semantics_preserved():
     assert "var a" in clean
     assert "var b" not in clean
     assert "var c" in clean
-    # "</script foo>" does not close the script.
+    # "</script foo>" closes the script (end tag with attributes,
+    # tour 5 vague 2 point 3): following page text is not JS.
     clean, _ = page_js_views("<script>var a = 1;</script foo>var b = 2;</script>")
-    assert "var b" in clean
+    assert "var a" in clean
+    assert "var b" not in clean
 
 
 def test_unterminated_script_openings_are_linear():
