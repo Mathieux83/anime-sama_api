@@ -28,7 +28,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import remove_some_js_comments, split_and_strip
+from .utils import remove_some_js_comments
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +269,9 @@ class Season(OwnedClientMixin):
         """Literal-eval one call's arguments; None skips the call."""
         if not args_string:
             return ()
-        args = literal_eval(node_or_string=args_string + ",")
+        # Parenthesised so a call split over several lines still
+        # parses as one tuple.
+        args = literal_eval(node_or_string="(" + args_string + ",)")
         return args if type(args) is tuple else None
 
     @staticmethod
@@ -341,14 +343,16 @@ class Season(OwnedClientMixin):
     ) -> tuple[list[str], bool]:
         """Names one resetListe call contributes; True ends the list."""
         call_start = call.find("(")
+        if call_start == -1 or not call.endswith(")"):
+            raise self._unsupported_episode_format(
+                call if len(call) <= 80 else call[:77] + "...", page_url
+            )
         function, args_string = call[:call_start], call[call_start + 1 : -1]
         try:
             args = self._parse_episode_call_args(args_string)
             if args is None:
                 return [], False
             match function:
-                case "":
-                    return [], False
                 case "creerListe":
                     if len(args) < 2:
                         return [], False
@@ -398,25 +402,100 @@ class Season(OwnedClientMixin):
                 f"Could not parse episode name format '{function}' for {self.series_name} - {self.name} ({page_url}). Anime-Sama's page structure may have changed."
             ) from exc
 
+    @staticmethod
+    def _split_episode_calls(functions: str) -> list[str]:
+        """Split resetListe calls on ';'/newlines outside quoted strings.
+
+        A plain split broke names containing ';' or a newline and the
+        trailing [:-1] drop lost a final call with no terminator.
+        Quotes (backslash escapes included), // comments and
+        parenthesis depth are tracked, so separators inside a string
+        or a multiline call do not split; a raw newline inside quotes
+        is escaped for literal_eval, and the last chunk is kept.
+        """
+        calls: list[str] = []
+        current: list[str] = []
+        quote = ""
+        escaped = comment = False
+        depth = braces = index = 0
+
+        def flush() -> None:
+            nonlocal current
+            if call := "".join(current).strip():
+                calls.append(call)
+            current = []
+
+        while index < len(functions):
+            char = functions[index]
+            index += 1
+            if comment:
+                if char == "\n":
+                    comment = False
+                    if depth == 0:
+                        flush()
+                continue
+            if quote:
+                if escaped:
+                    escaped = False
+                    current.append(char)
+                elif char == "\\":
+                    escaped = True
+                    current.append(char)
+                elif char == quote:
+                    quote = ""
+                    current.append(char)
+                elif char in "\r\n":
+                    current.append("\\n")
+                    if char == "\r" and functions[index : index + 1] == "\n":
+                        index += 1
+                else:
+                    current.append(char)
+                continue
+            if char == "/" and functions[index : index + 1] == "/":
+                comment = True
+                index += 1
+            elif char in "'\"`":
+                quote = char
+                current.append(char)
+            elif char == "(":
+                depth += 1
+                current.append(char)
+            elif char == ")":
+                depth = max(0, depth - 1)
+                current.append(char)
+            elif char == "{":
+                braces += 1
+                current.append(char)
+            elif char == "}":
+                if braces == 0:
+                    # Closing brace of the resetListe block; a '}'
+                    # inside quotes or a comment never reaches here.
+                    flush()
+                    return calls
+                braces -= 1
+                current.append(char)
+            elif char in ";\n\r" and depth == 0:
+                flush()
+            else:
+                current.append(char)
+        flush()
+        return calls
+
     def _get_episodes_names(
         self, page: SeasonLangPage, number_of_episodes: int, number_of_episodes_max: int
     ) -> list[str]:
-        functions = re.findall(
-            "resetListe\\(\\); *[\\n\\r]+\\t*(.*?)}",
-            remove_some_js_comments(page.html),
-            re.DOTALL,
-        )
+        html = remove_some_js_comments(page.html)
+        starts = [
+            match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", html)
+        ]
         page_url = self.url.rstrip("/") + "/" + page.lang_id + "/"
-        if not functions:
+        if not starts:
             raise EpisodeDataUnavailableError(
                 f"Could not find episode names for {self.series_name} - {self.name} ({page_url})."
             )
-        functions = functions[-1]
-        functions_list = split_and_strip(functions, (";", "\n"))[:-1]
+        functions_list = self._split_episode_calls(html[starts[-1] :])
         episodes_name: list[str] = []
         for function in functions_list:
-            if function.startswith("//"):
-                continue
             names, finished = self._episode_names_from_call(
                 function,
                 page_url,
