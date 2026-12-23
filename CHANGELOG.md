@@ -122,6 +122,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `LinkResolver.load()` no longer follows an https->http downgrade
+  (tour 4 vague 1 point 1): redirects are followed hop by hop
+  through `get_without_downgrade`, so a downgrade to a host already
+  reached over https -- including one laundered through another
+  host -- is refused before any cleartext (http) request is made,
+  instead of being adopted as `page_url` and sending the
+  `lien.php` token over http. A cross-host http target is still
+  allowed and adopted as a new origin.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the
