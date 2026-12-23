@@ -162,7 +162,9 @@ def card(data_url):
 )
 def test_card_sharp_s_spellings_are_same_origin(site_url, card_url):
     found = list(AnimeSama(site_url)._yield_catalogues_from(card(card_url)))
-    assert [item.url for item in found] == [card_url]
+    # Revue 5 point 5: page URLs canonicalise their origin once, so
+    # both spellings yield the one canonical (punycode) URL.
+    assert [item.url for item in found] == ["https://xn--zca.de/catalogue/x/"]
 
 
 def test_card_sharp_s_is_not_same_origin_as_ss():
