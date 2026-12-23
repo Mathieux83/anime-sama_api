@@ -215,23 +215,52 @@ def safe_url(url: object) -> str:
     return urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
 
 
-_URL_IN_TEXT_RE = re.compile(r"(?:https?:)?//[^\s'\"<>]+", re.IGNORECASE)
+_URL_IN_TEXT_RE = re.compile(
+    r"https?:[^\s'\"<>]+|//[^\s'\"<>]+|(?<![\w.-])www\.[^\s'\"<>]+",
+    re.IGNORECASE,
+)
 
 
 def redact_urls(text: str) -> str:
-    """Return *text* with every embedded URL passed through ``safe_url``.
+    """Return *text* with every embedded URL's secrets stripped.
 
     For free-form messages (yt-dlp ``DownloadError.msg``) that embed a
     player URL anywhere in the sentence: userinfo, query and fragment
     are stripped, the rest of the message is preserved; path
-    segments are kept (see ``safe_url``). Trailing
-    sentence punctuation is kept outside the redacted URL.
+    segments are kept (see ``safe_url``). The canonical ``//`` form
+    goes through ``safe_url``; looser forms -- a scheme without
+    ``//`` (``https:host/...``, ``https:/host/...``), extra slashes
+    and a bare ``www.`` host -- are stripped textually so their
+    written shape survives. Trailing sentence punctuation and
+    enclosing brackets are kept outside the redacted URL.
     """
 
     def replace(match: re.Match[str]) -> str:
         url = match.group()
-        trimmed = url.rstrip(").,;")
-        return safe_url(trimmed) + url[len(trimmed) :]
+        end = len(url)
+        while end > 0 and url[end - 1] in ").,;:!?]}`|":
+            if end <= 6 and url[:end].lower() in {"http:", "https:"}:
+                break
+            end -= 1
+        trimmed, trailing = url[:end], url[end:]
+        scheme, sep, after_scheme = trimmed.partition(":")
+        if sep and scheme.lower() in {"http", "https"}:
+            prefix, rest = f"{scheme}:", after_scheme
+        else:
+            prefix, rest = "", trimmed
+        slashes = len(rest) - len(rest.lstrip("/"))
+        if slashes == 2:
+            return safe_url(trimmed) + trailing
+        authority_path = rest[slashes:]
+        cut = len(authority_path)
+        for mark in "?#":
+            index = authority_path.find(mark)
+            if index != -1:
+                cut = min(cut, index)
+        authority, slash, path = authority_path[:cut].partition("/")
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        return f"{prefix}{'/' * slashes}{authority}{slash}{path}{trailing}"
 
     return _URL_IN_TEXT_RE.sub(replace, text)
 

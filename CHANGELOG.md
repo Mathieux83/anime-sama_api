@@ -143,6 +143,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   compressed IPv6 without zone IDs) and invalid hosts are
   rejected for site, page, player and image URLs alike;
   legitimate hosts, subdomains and ports are unchanged.
+- URL redaction in logs and messages now also covers forms
+  without `//` (tour 5 vague 3 point 10):
+  `https:host/path?token=...`, `https:/host/...` and
+  `www.host/path?token=...` kept their userinfo, query and
+  fragment; they are now stripped like the `//` form,
+  preserving the written shape, the path, trailing sentence
+  punctuation and ordinary text.
 - A truncated or trailing-bytes gzip/deflate response body is no
   longer accepted as a whole page (tour 5 vague 2 point 2): the
   bounded decoder never checked the stream end, so a cut body was
