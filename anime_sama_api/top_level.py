@@ -621,7 +621,7 @@ class AnimeSama(OwnedClientMixin):
             ):
                 logger.warning(
                     "new_episodes: skipping unreadable homepage card '%s'",
-                    card["name"] or page_href or "?",
+                    card["name"] or _safe_url(page_href) or "?",
                 )
                 continue
 
@@ -635,7 +635,7 @@ class AnimeSama(OwnedClientMixin):
             except ValueError:
                 logger.warning(
                     "new_episodes: skipping invalid homepage card %r",
-                    page_href,
+                    _safe_url(page_href),
                 )
                 continue
             page_parts = parse_http_url(page_url)
@@ -649,7 +649,7 @@ class AnimeSama(OwnedClientMixin):
             ):
                 logger.warning(
                     "new_episodes: skipping invalid or cross-origin page URL %r",
-                    page_url,
+                    _safe_url(page_url),
                 )
                 continue
             # Images are served cross-origin by the real homepage
@@ -658,7 +658,7 @@ class AnimeSama(OwnedClientMixin):
             if image_url and parse_http_url(image_url) is None:
                 logger.warning(
                     "new_episodes: skipping card with invalid image URL %r",
-                    image_url,
+                    _safe_url(image_url),
                 )
                 continue
 
