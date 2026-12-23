@@ -281,6 +281,8 @@ class Episode:
         self,
         prefer_languages: list[Lang] | None = None,
         ban_players: list[str] | None = None,
+        *,
+        prefer_players: list[str] | None = None,
     ) -> AsyncGenerator[str]:
         """Yield resolved player URLs lazily, in preference order.
 
@@ -289,12 +291,19 @@ class Episode:
         ``["VOSTFR"]``; remaining languages follow as fallbacks.
         References that fail to resolve are skipped with a warning,
         ``RateLimitedError`` propagates, and URLs whose hostname is
-        in ``ban_players`` are dropped.
+        in ``ban_players`` are dropped. ``prefer_players`` ranks
+        preferred hostnames first within each language, like the
+        synchronous ``consume_player()``; it is keyword-only so the
+        positional ``ban_players`` argument keeps its meaning. With
+        ``prefer_players`` set, every candidate of a language is
+        resolved before any of its URLs is yielded (see
+        ``iter_resolved_players``).
         """
         async for url in iter_resolved_players(
             self,
             ["VOSTFR"] if prefer_languages is None else prefer_languages,
             ban_players or [],
+            prefer_players=prefer_players or (),
         ):
             yield url
 

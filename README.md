@@ -144,6 +144,12 @@ asyncio.run(main())
 provider (`https://anime-sama.pw/` by default), so your code does not
 need to hard-code a domain that may move.
 
+`AnimeSama.new_episodes()` returns `EpisodeRelease` items, and
+player resolution can raise `LinkError` (its subclass
+`RateLimitedError` on a persistent HTTP 429). All three are
+importable from the package root:
+`from anime_sama_api import EpisodeRelease, LinkError, RateLimitedError`.
+
 `Catalogue` and `Season` page URLs must be absolute http(s) URLs
 with a page path (no query or fragment); an invalid URL raises a
 clear `ValueError` at construction. An unknown language ID coming
@@ -169,6 +175,14 @@ through a fresh HTTP client, so a transport or headers injected into
 the episode's client are not carried over. In asynchronous code,
 prefer `aconsume_player()`, which resolves lazily on the episode's
 own client without blocking the event loop.
+
+Both `consume_player()` and `aconsume_player()` accept
+`ban_players=[...]` (hostnames to drop) and
+`prefer_players=[...]` (hostnames to rank first within each
+language). On `aconsume_player()` `prefer_players` is keyword-only,
+so the positional `ban_players` argument keeps its meaning; setting
+it resolves every candidate of a language before yielding that
+language's URLs.
 
 ## For developers
 
