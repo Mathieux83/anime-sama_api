@@ -367,7 +367,7 @@ def parse_page(html: str) -> PageData:
         # follow: ';', ',' (next declarator), a newline (ASI), '}' or EOF.
         try:
             values, end = decoder.raw_decode(source, match.end())
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise LinkError("Unsupported episode array syntax (expected JSON)") from exc
         rest = source[end:].lstrip(" \t\r")
         if rest and not rest.startswith((";", ",", "\n", "}")):
@@ -528,7 +528,7 @@ class LinkResolver:
     def _parse_api_payload(response: httpx.Response) -> dict[str, Any]:
         try:
             payload = response.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise LinkError(
                 "API did not return JSON (possibly a verification page)"
             ) from exc

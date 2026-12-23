@@ -122,6 +122,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Deeply nested JSON no longer escapes as `RecursionError`
+  (tour 4 vague 1 point 3): a trapped `epsN` array or link-API
+  payload with tens of thousands of nested brackets now raises
+  `LinkError`, like other malformed JSON, so `Season` isolates
+  the trapped language instead of failing the whole season.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the
