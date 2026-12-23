@@ -55,17 +55,35 @@ def releases(site_url, html):
 
 
 @pytest.mark.parametrize(
-    ("site_url", "card_url"),
+    ("site_url", "card_url", "canonical_url"),
     [
-        ("https://example.test/", "https://example.test./catalogue/x/"),
-        ("https://example.test./", "https://example.test/catalogue/x/"),
-        ("https://EXAMPLE.test/", "https://example.test.:443/catalogue/x/"),
-        ("https://anime-sama.pw/", "https://anime-sama.pw./catalogue/x/"),
+        (
+            "https://example.test/",
+            "https://example.test./catalogue/x/",
+            "https://example.test/catalogue/x/",
+        ),
+        (
+            "https://example.test./",
+            "https://example.test/catalogue/x/",
+            "https://example.test/catalogue/x/",
+        ),
+        (
+            "https://EXAMPLE.test/",
+            "https://example.test.:443/catalogue/x/",
+            "https://example.test/catalogue/x/",
+        ),
+        (
+            "https://anime-sama.pw/",
+            "https://anime-sama.pw./catalogue/x/",
+            "https://anime-sama.pw/catalogue/x/",
+        ),
     ],
 )
-def test_search_card_trailing_dot_is_same_origin(site_url, card_url):
+def test_search_card_trailing_dot_is_same_origin(site_url, card_url, canonical_url):
     found = catalogues(site_url, card(data_url=card_url))
-    assert [item.url for item in found] == [card_url]
+    # The card is kept as same-origin, and the catalogue URL itself
+    # is canonicalised (revue 5 point 5), not kept as spelled.
+    assert [item.url for item in found] == [canonical_url]
 
 
 def test_new_episode_trailing_dot_is_same_origin():

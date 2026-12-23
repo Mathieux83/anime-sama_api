@@ -130,6 +130,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `Season` identity no longer moves with adoption, and page
+  origins are canonical (revue 5 point 5): `Season.__eq__`/
+  `__hash__` followed the mutable `url`, so a season already in a
+  set/dict changed hash when adoption moved it (pure origin
+  change, or a path change two languages agreed on) -- the
+  corruption `Catalogue` fixed in tour 5 vague 2 point 7.
+  Identity is now the immutable construction URL, mirroring
+  `Catalogue`. Adoption and identity also compared the raw
+  netloc, so host case, a trailing DNS root dot or an explicit
+  default port counted as an origin change, twins spelled
+  `EXAMPLE.test.` / `example.test` were not equal, and language
+  votes for `new.test.` / `new.test` disagreed and adopted
+  nothing. Page URLs now canonicalise their origin once in
+  `validated_page_url` (`canonical_host` plus the effective
+  port): equivalent spellings are one URL, a non-default port
+  and the scheme still distinguish origins, invalid hosts stay
+  rejected, and another series/path is still never adopted
+  outside the existing contracts.
 - Card origins and public URLs now share one canonical host
   (tour 5 vague 3 point 9): a same-origin card spelled with the
   DNS root dot (`example.test.`) was skipped as cross-origin
@@ -137,11 +155,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `host_key` normalised it, and manifestly invalid hosts (`...`,
   `_`, percent-encoded, alternative IPv4 forms like `127.1` or
   `0x7f000001`) passed the shared public-URL validation. Hosts
-  are canonicalised once (lowercase, one trailing root dot
+  canonicalise to one form (lowercase, one trailing root dot
   dropped, IDNA labels, canonical dotted-quad IPv4 only,
-  compressed IPv6 without zone IDs) and invalid hosts are
-  rejected for site, page, player and image URLs alike;
-  legitimate hosts, subdomains and ports are unchanged.
+  compressed IPv6 without zone IDs); that canonical form is
+  what validation and card-origin comparison share, and invalid
+  hosts are rejected for site, page, player and image URLs
+  alike, while legitimate hosts, subdomains and ports pass
+  validation unchanged. (Page-URL identity and adoption still
+  compared the raw netloc at that point; revue 5 point 5, above,
+  closed that.)
 - URL redaction in logs and messages now also covers forms
   without `//` (tour 5 vague 3 point 10):
   `https:host/path?token=...`, `https:/host/...` and

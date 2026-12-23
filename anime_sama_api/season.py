@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import get_args
-from urllib.parse import unquote
+from urllib.parse import SplitResult, unquote
 
 from httpx import AsyncClient, Response
 
@@ -28,9 +28,10 @@ from .site_http import (
     get_without_downgrade,
     is_redirect_status,
     make_internal_client,
+    safe_netloc,
     safe_url,
 )
-from .utils import parse_http_url, remove_some_js_comments
+from .utils import canonical_host, parse_http_url, remove_some_js_comments
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,32 @@ def _vostfr_flag(page: str) -> str:
     return ""
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _canonical_origin(parts: SplitResult | None) -> tuple[str, str, int] | None:
+    # The one origin spelling identity, votes and adoption compare:
+    # scheme, canonical_host (case, a trailing DNS root dot and IDNA
+    # spelling folded, invalid hosts rejected) and the effective
+    # port, so an explicit default port is the same origin as none
+    # and a non-default port stays part of the origin.
+    if parts is None or parts.scheme not in _DEFAULT_PORTS:
+        return None
+    host = canonical_host(parts.hostname)
+    if host is None:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return parts.scheme, host, _DEFAULT_PORTS[parts.scheme] if port is None else port
+
+
+def _origin_netloc(origin: tuple[str, str, int]) -> str:
+    scheme, host, port = origin
+    return safe_netloc(host, None if port == _DEFAULT_PORTS[scheme] else port)
+
+
 def validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # Validate a catalogue/season page URL on top of the shared
     # parse_http_url rules (absolute http(s), host, no userinfo, no
@@ -100,8 +127,12 @@ def validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # page name. A page URL additionally needs a non-empty path,
     # without query or fragment (page identity must not carry
     # tracking parameters); anything else raises a clear ValueError
-    # before any client is created. Returns (url with trailing
-    # slash, site_url, segments).
+    # before any client is created. The origin is canonicalised
+    # (see _canonical_origin) so equivalent spellings -- host case,
+    # a trailing root dot, an explicit default port -- are one URL
+    # for identity, votes and adoption alike; the path is kept as
+    # written. Returns (url with trailing slash, site_url,
+    # segments).
     error = ValueError(
         f"Invalid {owner} URL {safe_url(url)!r}: expected an "
         "absolute http(s) URL with a host and a non-empty page "
@@ -114,10 +145,58 @@ def validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
         if parts is not None
         else []
     )
-    if parts is None or not segments or parts.query or parts.fragment:
+    origin = _canonical_origin(parts)
+    if parts is None or origin is None or not segments or parts.query or parts.fragment:
         raise error
-    normalized = url if url.endswith("/") else url + "/"
-    return normalized, f"{parts.scheme}://{parts.netloc}/", segments
+    path = parts.path if parts.path.endswith("/") else parts.path + "/"
+    site_url = f"{origin[0]}://{_origin_netloc(origin)}/"
+    return f"{origin[0]}://{_origin_netloc(origin)}{path}", site_url, segments
+
+
+def adopted_page_url(
+    base_url: str,
+    candidates: list[str],
+    owner: str,
+    *,
+    path_change_votes: int | None,
+) -> tuple[str, str] | None:
+    """Page URL to adopt from redirect *candidates*, or None.
+
+    The shared Catalogue/Season adoption contract, on canonical
+    origins (see ``validated_page_url``): candidates equal to
+    *base_url* are not moves, however spelled, and votes spelled
+    equivalently agree instead of cancelling each other out.
+    Nothing is adopted when the moved candidates disagree, or when
+    any candidate is not a valid page URL. A pure origin change
+    (canonical scheme/host/port moved, path identical) -- the
+    legitimate domain migration -- is adopted from a single vote.
+    A path change (another series/season) is adopted only with at
+    least *path_change_votes* concordant votes (Season: two
+    languages); ``None`` never adopts a path change (Catalogue:
+    one redirect is a single vote). Returns ``(url, site_url)``.
+    """
+    try:
+        base, _site_url, _segments = validated_page_url(base_url, owner)
+        normalized = [validated_page_url(candidate, owner) for candidate in candidates]
+    except ValueError:
+        return None
+    moved = [entry for entry in normalized if entry[0] != base]
+    if not moved or len({entry[0] for entry in moved}) != 1:
+        return None
+    candidate, site_url, _segments = moved[0]
+    base_parts = parse_http_url(base)
+    target_parts = parse_http_url(candidate)
+    if base_parts is None or target_parts is None:  # both validated above
+        return None
+    same_path = [s for s in base_parts.path.split("/") if s] == [
+        s for s in target_parts.path.split("/") if s
+    ]
+    origin_changed = _canonical_origin(target_parts) != _canonical_origin(base_parts)
+    if (path_change_votes is not None and len(moved) >= path_change_votes) or (
+        origin_changed and same_path
+    ):
+        return candidate, site_url
+    return None
 
 
 class EpisodeDataUnavailableError(RuntimeError):
@@ -141,6 +220,12 @@ class Season(OwnedClientMixin):
     ``ValueError`` when *url* is not an absolute http(s) page URL
     with a host and a non-empty path, without userinfo, whitespace,
     dot segments, query or fragment (see ``parse_http_url``).
+    Equivalent origin spellings (host case, a trailing DNS root
+    dot, an explicit default port) canonicalise to one URL.
+    Identity (``__eq__``/``__hash__``) is the construction URL and
+    never moves; adoption may move ``url`` only under the
+    ``_adopt_batch_url`` contract (a pure origin change, or a path
+    change two languages agree on).
     """
 
     def __init__(
@@ -153,6 +238,11 @@ class Season(OwnedClientMixin):
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.url, self.site_url, segments = validated_page_url(url, "Season")
+        # Immutable identity for __eq__/__hash__: ``url`` may later
+        # move on adoption, and a hash that moves with it would
+        # corrupt any set/dict holding this season (revue 5 point
+        # 5, mirroring Catalogue tour 5 vague 2 point 7).
+        self._identity_url = self.url
         self.name = name or segments[-1]
         self.series_name = series_name or (segments[-2] if len(segments) > 1 else "")
         self._init_client(client)
@@ -234,36 +324,21 @@ class Season(OwnedClientMixin):
     def _adopt_batch_url(self, base_url: str, candidates: list[str]) -> None:
         """Adopt a moved season URL after a batch, deterministically.
 
-        Adoption contract: candidates equal to *base_url* (no
-        redirect) are not moves. Nothing is adopted when the moved
-        candidates disagree with each other. A single moved
-        candidate is adopted only for a pure origin change (scheme
-        or host moved, parent path identical to the base), the
-        legitimate domain-migration case; a path change (another
-        series/season) is adopted only when at least two languages
-        independently agree on the same candidate. Adoption runs
-        once, after the whole batch has been parsed, so completion
-        timing can never change which URLs the batch itself
-        requests. Only usable (successfully parsed) pages vote, and
-        a failed batch adopts nothing.
+        Adoption contract: see ``adopted_page_url`` with
+        ``path_change_votes=2`` -- candidates equal to *base_url*
+        (no redirect, however spelled) are not moves, disagreement
+        adopts nothing, a pure canonical-origin change is adopted
+        from one language and a path change (another
+        series/season) only when at least two languages agree,
+        equivalent origin spellings counting as the same vote.
+        Adoption runs once, after the whole batch has been parsed,
+        so completion timing can never change which URLs the batch
+        itself requests. Only usable (successfully parsed) pages
+        vote, and a failed batch adopts nothing.
         """
-        moved = [candidate for candidate in candidates if candidate != base_url]
-        if not moved or len(set(moved)) != 1:
-            return
-        candidate = moved[0]
-        base = parse_http_url(base_url)
-        target = parse_http_url(candidate)
-        if base is None or target is None:  # both validated already
-            return
-        same_path = [s for s in base.path.split("/") if s] == [
-            s for s in target.path.split("/") if s
-        ]
-        origin_changed = (target.scheme, target.netloc) != (
-            base.scheme,
-            base.netloc,
-        )
-        if len(moved) >= 2 or (origin_changed and same_path):
-            self.url, self.site_url, _ = validated_page_url(candidate, "Season")
+        adopted = adopted_page_url(base_url, candidates, "Season", path_change_votes=2)
+        if adopted is not None:
+            self.url, self.site_url = adopted
 
     @staticmethod
     def _build_deferred_rows(
@@ -846,8 +921,9 @@ class Season(OwnedClientMixin):
     def __eq__(self, value: object) -> bool:
         if not isinstance(value, Season):
             return False
-        return self.url == value.url
+        return self._identity_url == value._identity_url
 
     def __hash__(self) -> int:
-        # __eq__ compares URLs only, so the hash must too.
-        return hash(self.url)
+        # __eq__ compares construction URLs only, so the hash must
+        # too -- and that URL never moves, unlike ``url``.
+        return hash(self._identity_url)
