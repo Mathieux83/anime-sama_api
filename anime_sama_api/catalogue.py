@@ -10,7 +10,7 @@ from httpx import AsyncClient
 
 from .langs import Lang, flags
 from .link_resolver import _page_js_views
-from .season import Season, _is_same_host_downgrade, _validated_page_url
+from .season import Season, _raise_if_downgrade, _validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
@@ -47,14 +47,6 @@ def _quoted_arg(page: str, start: int) -> tuple[str, int] | None:
     an argument longer than the bound fails the call.
     """
     limit = min(len(page), start + _MAX_PANNEAU_ARG + 1)
-    close = page.find('"', start, limit)
-    if close == -1:
-        return None
-    value = page[start:close]
-    if "\\" not in value:
-        if "\n" in value or "\r" in value:
-            return None
-        return value, close + 1
     index = start
     while index < limit:
         char = page[index]
@@ -138,9 +130,6 @@ class _CataloguePageParser(HTMLParser):
         self._parts: list[str] = []
         self._label: str | None = None
 
-    def _clean_parts(self) -> str:
-        return " ".join("".join(self._parts).split())
-
     def _start_capture(self, kind: str) -> None:
         self._capture = kind
         self._parts = []
@@ -177,7 +166,7 @@ class _CataloguePageParser(HTMLParser):
                     self._capture = None
             return
         if self._capture == tag or (self._capture == "synopsis" and tag == "p"):
-            cleaned = self._clean_parts()
+            cleaned = " ".join("".join(self._parts).split())
             if self._capture == "dt":
                 self._label = cleaned.casefold()
             elif self._capture == "dd" and self._label is not None:
@@ -337,12 +326,7 @@ class Catalogue(OwnedClientMixin):
             final_url = str(response.url)
         except RuntimeError:
             final_url = self.url
-        if _is_same_host_downgrade(self.url, final_url):
-            raise SiteRequestError(
-                "Refusing https->http downgrade redirect to "
-                f"{_safe_url(final_url)}; the site may have moved, so "
-                "re-resolve its URL with find_site_url."
-            )
+        _raise_if_downgrade(self.url, final_url)
         try:
             self.url, self.site_url, _ = _validated_page_url(final_url, "Catalogue")
         except ValueError:

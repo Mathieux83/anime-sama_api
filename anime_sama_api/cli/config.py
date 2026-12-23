@@ -14,7 +14,6 @@
 # at. The exported ``config`` singleton is lazy (see bottom).
 import json
 import logging
-import os
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -27,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from platformdirs import user_config_dir, user_downloads_dir
 
 from ..langs import Lang, lang2ids
-from ..utils import _decoded_traversal
+from ..utils import _atomic_write_bytes, _decoded_traversal
 
 logger = logging.getLogger(__name__)
 
@@ -236,27 +235,7 @@ def _backup_config_file(path: Path) -> Path:
 def _write_user_config(path: Path, values: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = _render_user_config(values).encode("utf-8")
-    while True:
-        # Unique name + exclusive creation, refusing a planted
-        # symlink like _backup_config_file: a fixed ".tmp" name
-        # could be a symlink redirecting the write elsewhere.
-        tmp = path.with_name(f"{path.name}.{os.urandom(8).hex()}.tmp")
-        if tmp.is_symlink():
-            continue
-        try:
-            with tmp.open("xb") as handle:
-                handle.write(data)
-        except FileExistsError:
-            continue
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        break
-    try:
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes(path, data)
 
 
 def _validate_user_values(values: dict[str, Any]) -> None:

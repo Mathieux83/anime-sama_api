@@ -30,7 +30,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import parse_http_url, remove_some_js_comments
+from .utils import _host_key, parse_http_url, remove_some_js_comments
 
 logger = logging.getLogger(__name__)
 
@@ -86,17 +86,17 @@ def _is_same_host_downgrade(current_url: str, final_url: str) -> bool:
     if current.scheme != "https" or final.scheme != "http":
         return False
 
-    def host_key(hostname: str | None) -> str | None:
-        if hostname is None:
-            return None
-        hostname = hostname.rstrip(".").lower()
-        try:
-            return hostname.encode("idna").decode("ascii")
-        except UnicodeError:
-            return hostname
+    current_host = _host_key(current_url)
+    return current_host is not None and current_host == _host_key(final_url)
 
-    current_host = host_key(current.hostname)
-    return current_host is not None and current_host == host_key(final.hostname)
+
+def _raise_if_downgrade(current_url: str, final_url: str) -> None:
+    if _is_same_host_downgrade(current_url, final_url):
+        raise SiteRequestError(
+            "Refusing https->http downgrade redirect to "
+            f"{_safe_url(final_url)}; the site may have moved, so "
+            "re-resolve its URL with find_site_url."
+        )
 
 
 class EpisodeDataUnavailableError(RuntimeError):
@@ -173,12 +173,7 @@ class Season(OwnedClientMixin):
             final_url = str(response.url)
         except RuntimeError:
             return response
-        if _is_same_host_downgrade(page_url, final_url):
-            raise SiteRequestError(
-                "Refusing https->http downgrade redirect to "
-                f"{_safe_url(final_url)}; the site may have moved, so "
-                "re-resolve its URL with find_site_url."
-            )
+        _raise_if_downgrade(page_url, final_url)
         # Adopt the final URL as the season URL when it is still a
         # valid page URL whose last segment is this language: the
         # season URL is its parent. Anything else (query, fragment,

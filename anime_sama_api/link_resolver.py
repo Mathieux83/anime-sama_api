@@ -358,11 +358,6 @@ def parse_page(html: str) -> PageData:
             raise LinkError("Unsupported episode array syntax (expected JSON)")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             raise LinkError("Invalid episode array")
-        if len(values) > _MAX_REFS_PER_EPISODE:
-            raise LinkError(
-                "Too many player references for episode "
-                f"{episode} (limit {_MAX_REFS_PER_EPISODE})"
-            )
         players[episode] = values
         # Resume after the array so a ", epsN =" inside a quoted URL
         # is not mistaken for a comma declarator.

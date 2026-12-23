@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from dataclasses import dataclass
@@ -24,6 +23,7 @@ from platformdirs import user_cache_dir
 
 from .catalogue import Catalogue, Type
 from .langs import Lang, flagid2lang, flags
+from .season import _is_same_host_downgrade
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
@@ -34,7 +34,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import is_literal, parse_http_url
+from .utils import _atomic_write_bytes, _host_key, is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -281,13 +281,6 @@ class _AnchorParser(HTMLParser):
             self._append(data)
 
 
-def _anchors(text: str) -> list[tuple[str, str]]:
-    parser = _AnchorParser()
-    parser.feed(text)
-    parser.close()
-    return parser.anchors
-
-
 _META_REFRESH_RE = re.compile(
     r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*"
     r"content\s*=\s*[\"'][^\"']*?url\s*=\s*([^\"';\s]+)",
@@ -328,22 +321,6 @@ def _origin(url: str) -> str | None:
         return f"{parsed.scheme}://{_netloc(parsed.hostname, parsed.port)}/"
     except ValueError:
         return None
-
-
-def _host_key(url: str) -> str | None:
-    # Compare hosts as DNS sees them: case, a trailing root dot and
-    # IDNA spelling must not disguise the same host.
-    try:
-        hostname = urlparse(url).hostname
-    except ValueError:
-        return None
-    if hostname is None:
-        return None
-    hostname = hostname.rstrip(".")
-    try:
-        return hostname.encode("idna").decode("ascii")
-    except UnicodeError:
-        return hostname
 
 
 def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
@@ -438,7 +415,10 @@ def _next_url(response) -> str | None:
     current_url = str(response.url)
 
     # 1. Provider page: the "Accéder à Anime-Sama" link.
-    anchors = _anchors(text)
+    parser = _AnchorParser()
+    parser.feed(text)
+    parser.close()
+    anchors = parser.anchors
     for href, inner in anchors:
         cleaned = inner.casefold()
         if "anime-sama" in cleaned and ("accéder" in cleaned or "acceder" in cleaned):
@@ -563,28 +543,7 @@ def _write_site_url_cache(cache_path: Path, origin: str) -> None:
             "resolved_at": datetime.now(UTC).isoformat(),
         }
         data = json.dumps(payload).encode("utf-8")
-        while True:
-            # Unique tmp + exclusive creation, refusing a planted
-            # symlink: writing the cache directly would follow a
-            # symlink planted at last_site_url.json onto its
-            # target, while os.replace replaces the symlink itself.
-            tmp = cache_path.with_name(f"{cache_path.name}.{os.urandom(8).hex()}.tmp")
-            if tmp.is_symlink():
-                continue
-            try:
-                with tmp.open("xb") as handle:
-                    handle.write(data)
-            except FileExistsError:
-                continue
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-            break
-        try:
-            os.replace(tmp, cache_path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        _atomic_write_bytes(cache_path, data)
     except OSError as exc:
         logger.warning("find_site_url: cannot write cache %s (%s)", cache_path, exc)
 
@@ -793,12 +752,7 @@ class AnimeSama(OwnedClientMixin):
         final = parse_http_url(final_url)
         if final is None:
             return self.site_url
-        https_hosts: set[str] = set()
-        if urlparse(self.site_url).scheme == "https":
-            host = _host_key(self.site_url)
-            if host is not None:
-                https_hosts.add(host)
-        if _is_http_downgrade(final_url, https_hosts):
+        if _is_same_host_downgrade(self.site_url, final_url):
             return self.site_url
         if site_root:
             prefix = urlparse(self.site_url).path or "/"
