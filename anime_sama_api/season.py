@@ -21,6 +21,7 @@ from .link_resolver import (
 )
 from .site_http import (
     OwnedClientMixin,
+    _safe_url,
     error_for_response,
     get_with_retries,
     is_redirect_status,
@@ -50,10 +51,10 @@ def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # before any client is created. Returns (url with trailing
     # slash, site_url, segments).
     error = ValueError(
-        f"Invalid {owner} URL {url!r}: expected an absolute http(s) URL "
-        "with a host and a non-empty page path, without userinfo, dot "
-        "segments, query or fragment, e.g. "
-        "'https://example.test/catalogue/<series>/'.",
+        f"Invalid {owner} URL {_safe_url(url)!r}: expected an "
+        "absolute http(s) URL with a host and a non-empty page "
+        "path, without userinfo, dot segments, query or fragment, "
+        "e.g. 'https://example.test/catalogue/<series>/'.",
     )
     parts = parse_http_url(url)
     segments = (

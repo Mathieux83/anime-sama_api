@@ -12,6 +12,7 @@ from .season import Season, _validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
+    _safe_url,
     error_for_response,
     get_with_retries,
     is_definitive_failure,
@@ -129,7 +130,7 @@ class Catalogue(OwnedClientMixin):
                 if any(char in link for char in ":\\?#") or any(
                     segment in ("", ".", "..") for segment in segments
                 ):
-                    raise ValueError(link)
+                    raise ValueError("invalid season link")
                 seasons.append(
                     Season(
                         url=self.url + link,
@@ -141,7 +142,9 @@ class Catalogue(OwnedClientMixin):
                 )
             except ValueError:
                 logger.warning(
-                    "seasons: skipping invalid season link %r on %s", link, self.url
+                    "seasons: skipping invalid season link %r on %s",
+                    _safe_url(link),
+                    _safe_url(self.url),
                 )
         return seasons
 
