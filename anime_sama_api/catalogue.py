@@ -8,6 +8,7 @@ from typing import Literal, get_args
 from httpx import AsyncClient
 
 from .langs import Lang, flags
+from .link_resolver import _page_js_views
 from .season import Season, _validated_page_url
 from .site_http import (
     OwnedClientMixin,
@@ -135,12 +136,21 @@ class Catalogue(OwnedClientMixin):
 
     async def seasons(self) -> list[Season]:
         """Return the seasons linked from the catalogue page."""
-        page_without_comments = remove_some_js_comments(string=await self.page())
+        page = remove_some_js_comments(string=await self.page())
+        # Locate calls on the masked view (a fake panneauAnime in a
+        # // comment or a string is blanked there); read the real
+        # name/link from the comment-free view at the same offset.
+        clean, masked = _page_js_views(page)
 
         seasons: list[Season] = []
-        for name, link in re.findall(
-            r'panneauAnime\("(.+?)", *"(.+?)(?:vostfr|vf)"\);?', page_without_comments
-        ):
+        for located in re.finditer(r"panneauAnime\(", masked):
+            match = re.match(
+                r'panneauAnime\("(.+?)", *"(.+?)(?:vostfr|vf)"\);?',
+                clean[located.start() :],
+            )
+            if match is None:
+                continue
+            name, link = match.group(1), match.group(2)
             segments = link.removesuffix("/").split("/")
             try:
                 if any(char in link for char in ":\\?#") or any(
