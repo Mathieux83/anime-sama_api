@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from platformdirs import user_config_dir, user_downloads_dir
 
 from ..langs import Lang, lang2ids
-from ..utils import _atomic_write_bytes, _decoded_traversal
+from ..utils import atomic_write_bytes, decoded_traversal
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +235,7 @@ def _backup_config_file(path: Path) -> Path:
 def _write_user_config(path: Path, values: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = _render_user_config(values).encode("utf-8")
-    _atomic_write_bytes(path, data)
+    atomic_write_bytes(path, data)
 
 
 def _validate_user_values(values: dict[str, Any]) -> None:
@@ -436,7 +436,7 @@ def _validate_episode_path(episode_path: str) -> None:
     if (
         not any(segment not in ("", ".") for segment in segments)
         or any(
-            segment != "." and _decoded_traversal(segment) is not None
+            segment != "." and decoded_traversal(segment) is not None
             for segment in segments
         )
         or episode_path.startswith(("/", "\\"))

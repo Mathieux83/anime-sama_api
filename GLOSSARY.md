@@ -41,6 +41,23 @@ go through it, so retries (transport errors, 5xx, 408/429 with
 `Retry-After`), timeouts, and error reporting behave identically
 everywhere.
 
+## Package-internal interface
+
+A non-underscore name defined in a sibling module (`site_http`,
+`utils`, `link_resolver`, `season`, ...) is shared inside the
+package: other `anime_sama_api` modules may import it
+(`safe_url`, `page_js_views`, `validated_page_url`, ...). It is
+not public API -- the public surface is only what
+`anime_sama_api/__init__.py` exports in `__all__` -- and it may
+change without notice. An underscore name is private to its own
+module: no sibling module imports it (tests may still reach one
+for white-box checks). The shared helpers stay in the module that
+owns their concept instead of a dedicated `urls`/`page_js` module:
+`page_js_views` depends on the JS scanner `parse_page` also uses
+in `link_resolver`, and `site_http`/`utils` already are the
+shared-helper modules, so moving them would churn hundreds of
+lines for no behaviour change (audit tour 4, point 16).
+
 ## Deferred players
 
 Episode player references that are not direct URLs yet: `lien:`

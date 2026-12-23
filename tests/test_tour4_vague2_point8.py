@@ -1,7 +1,7 @@
 """Tour 4 vague 2 point 8: JS views must not amplify memory ~35x.
 
 ``_js_views`` kept two ``list(source)`` (one 1-char ``str`` slot per
-character per view) and ``_page_js_views`` nested that inside two more
+character per view) and ``page_js_views`` nested that inside two more
 page-sized lists: a 1 MiB page peaked at 34.8 MiB, extrapolating to
 ~335 MiB at the 10 MiB body cap. Blanking is now recorded as merged
 spans in flat ``array('I')`` pairs and each view is rebuilt in bounded
@@ -16,7 +16,7 @@ import pytest
 from anime_sama_api.link_resolver import (
     LinkError,
     _js_views,
-    _page_js_views,
+    page_js_views,
     parse_page,
 )
 
@@ -44,7 +44,7 @@ def test_page_views_peak_is_bounded():
         "<script>var s=`" + "a" * MIB + "`;"
         "panneauAnime('Name','/catalogue/name/');</script>"
     )
-    (clean, masked), peak = _peak(lambda: _page_js_views(page))
+    (clean, masked), peak = _peak(lambda: page_js_views(page))
     assert peak < PEAK_LIMIT
     assert len(clean) == len(masked) == len(page)
     assert "panneauAnime" in masked
@@ -102,7 +102,7 @@ def test_js_views_keep_non_ascii_and_surrogate_offsets():
 def test_unterminated_comment_semantics_preserved():
     with pytest.raises(LinkError):
         _js_views("var a=1; /* open")
-    clean, masked = _page_js_views(
+    clean, masked = page_js_views(
         "<script>var a=1; /* open panneauAnime('F','/f/')</script>"
     )
     assert "panneauAnime" not in clean
@@ -116,7 +116,7 @@ def test_page_fake_panneau_markers_stay_invisible():
         "var s=\"panneauAnime('string','/string/')\";"
         "panneauAnime('Real','/catalogue/real/');</script>"
     )
-    clean, masked = _page_js_views(page)
+    clean, masked = page_js_views(page)
     assert len(clean) == len(masked) == len(page)
     assert masked.count("panneauAnime") == 1
     real = page.rindex("panneauAnime")

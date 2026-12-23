@@ -31,6 +31,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Internal helpers shared between package modules no longer carry
+  a leading underscore (`safe_url`, `redact_urls`, `page_js_views`,
+  `validated_page_url`, `bounded_int`, `decoded_traversal`,
+  `atomic_write_bytes`, `bounded_field`, `host_key`,
+  `is_http_downgrade`, `safe_netloc`, `RedirectRefusedError`): the
+  underscore now means private to its own module, and the
+  package-internal interface is documented in `GLOSSARY.md`.
+  These names were never public API (not exported from the package
+  root); no behaviour changes (audit tour 4, point 16).
 - The user `config.toml` is now minimal (audit point 11): only
   `config_version`, `prefer_languages`, `download_path`,
   `episode_path`, `download`, `show_players` and

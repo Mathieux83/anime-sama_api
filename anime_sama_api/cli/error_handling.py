@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from logging import LogRecord
 from typing import Literal
 
-from ..site_http import _redact_urls
+from ..site_http import redact_urls
 
 Reaction = Literal["continue", "retry", ""]
 
@@ -46,7 +46,7 @@ def reaction_to(msg: str | None) -> Reaction:
 
 def _redact_value(value: object) -> object:
     text = str(value)
-    redacted = _redact_urls(text)
+    redacted = redact_urls(text)
     return redacted if redacted != text else value
 
 
@@ -65,7 +65,7 @@ def _redact_record_urls(record: LogRecord) -> None:
             record.msg = redacted
             record.args = ()
         return
-    record.msg = _redact_urls(record.msg)
+    record.msg = redact_urls(record.msg)
     if isinstance(record.args, dict):
         record.args = {key: _redact_value(value) for key, value in record.args.items()}
     elif record.args:

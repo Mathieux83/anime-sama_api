@@ -44,8 +44,8 @@ from ..episode import (
 )
 from ..langs import Lang
 from ..link_resolver import LinkError, RateLimitedError, validate_url
-from ..site_http import _redact_urls, _safe_url
-from ..utils import _decoded_traversal
+from ..site_http import redact_urls, safe_url
+from ..utils import decoded_traversal
 from .config import PlayersConfig
 from .error_handling import reaction_to, ydl_log_filter
 
@@ -198,7 +198,7 @@ def sanitize_path_segment(segment: str) -> str:
     Windows-reserved device names are neutralized so the produced
     file always stays inside the target directory.
     """
-    traversal = _decoded_traversal(segment)
+    traversal = decoded_traversal(segment)
     if traversal is not None:
         # Clean the decoded form ("../etc" -> "__etc"); dropping any
         # remaining "%" keeps a too-deeply-encoded name inert.
@@ -255,7 +255,7 @@ def _episode_full_path(
         "must be a relative path inside download_path"
     )
     if any(
-        segment != "." and _decoded_traversal(segment) is not None
+        segment != "." and decoded_traversal(segment) is not None
         for segment in episode_path.replace("\\", "/").split("/")
     ):
         raise error
@@ -410,7 +410,7 @@ def download(
             try:
                 validate_url(player)
             except (LinkError, ValueError):
-                logger.warning("Skipping invalid player URL %r", _safe_url(player))
+                logger.warning("Skipping invalid player URL %r", safe_url(player))
                 continue
             session.downloads.reset(
                 me,
@@ -464,7 +464,7 @@ def download(
                             logger.fatal(
                                 "The download encountered an error code %s. Please report this to the developer with URL: %s",
                                 error_code,
-                                _safe_url(player),
+                                safe_url(player),
                             )
                         break
                 except _DownloadStopped:
@@ -482,7 +482,7 @@ def download(
                             logger.warning(
                                 "%s interrupted (%s). Retrying in %ss.",
                                 episode.name,
-                                _redact_urls(exception.msg or ""),
+                                redact_urls(exception.msg or ""),
                                 retry_time,
                             )
                             delay = retry_time * random.uniform(0.8, 1.2)
@@ -497,7 +497,7 @@ def download(
                         case "":
                             logger.fatal(
                                 "The above error wasn't handled. Please report it to the developer with URL: %s",
-                                _safe_url(player),
+                                safe_url(player),
                             )
                             break
             if success:

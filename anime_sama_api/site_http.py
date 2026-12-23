@@ -50,7 +50,7 @@ class SiteRequestError(httpx.HTTPError):
             self.request = request
 
 
-class _RedirectRefusedError(SiteRequestError):
+class RedirectRefusedError(SiteRequestError):
     """A redirect chain refused before issuing the offending request.
 
     Raised by :func:`get_without_downgrade` for an https->http
@@ -73,7 +73,7 @@ def _request_or_none(
 def _closed_client_error(url: str) -> SiteRequestError:
     """The clear error for a fetch on a closed (shared) client."""
     return SiteRequestError(
-        f"Request to {_safe_url(url)} failed: the HTTP client "
+        f"Request to {safe_url(url)} failed: the HTTP client "
         "is closed. Keep the owning AnimeSama/Catalogue open "
         "while using objects that share its client, or create "
         "a new one."
@@ -181,7 +181,7 @@ def is_definitive_failure(status_code: int) -> bool:
     return 400 <= status_code < 500 and status_code not in _RETRYABLE_STATUSES
 
 
-def _netloc(hostname: str | None, port: int | None) -> str:
+def safe_netloc(hostname: str | None, port: int | None) -> str:
     # Hostname/port only: raw netloc userinfo must not reach logs/cache.
     if hostname is None:
         return ""
@@ -189,7 +189,7 @@ def _netloc(hostname: str | None, port: int | None) -> str:
     return host if port is None else f"{host}:{port}"
 
 
-def _safe_url(url: object) -> str:
+def safe_url(url: object) -> str:
     """URL safe for error messages and logs.
 
     Userinfo, query and fragment are stripped: each may carry a
@@ -203,7 +203,7 @@ def _safe_url(url: object) -> str:
     """
     try:
         parts = urlsplit(str(url))
-        netloc = _netloc(parts.hostname, parts.port)
+        netloc = safe_netloc(parts.hostname, parts.port)
     except ValueError:
         return "<invalid URL>"
     return urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
@@ -212,20 +212,20 @@ def _safe_url(url: object) -> str:
 _URL_IN_TEXT_RE = re.compile(r"(?:https?:)?//[^\s'\"<>]+", re.IGNORECASE)
 
 
-def _redact_urls(text: str) -> str:
-    """Return *text* with every embedded URL passed through ``_safe_url``.
+def redact_urls(text: str) -> str:
+    """Return *text* with every embedded URL passed through ``safe_url``.
 
     For free-form messages (yt-dlp ``DownloadError.msg``) that embed a
     player URL anywhere in the sentence: userinfo, query and fragment
     are stripped, the rest of the message is preserved; path
-    segments are kept (see ``_safe_url``). Trailing
+    segments are kept (see ``safe_url``). Trailing
     sentence punctuation is kept outside the redacted URL.
     """
 
     def replace(match: re.Match[str]) -> str:
         url = match.group()
         trimmed = url.rstrip(").,;")
-        return _safe_url(trimmed) + url[len(trimmed) :]
+        return safe_url(trimmed) + url[len(trimmed) :]
 
     return _URL_IN_TEXT_RE.sub(replace, text)
 
@@ -233,15 +233,13 @@ def _redact_urls(text: str) -> str:
 def error_for_response(response: httpx.Response) -> SiteRequestError:
     """Build the clear error for a returned error or redirect status."""
     request = _request_or_none(response)
-    target = (
-        f"Request to {_safe_url(request.url)}" if request is not None else "Request"
-    )
+    target = f"Request to {safe_url(request.url)}" if request is not None else "Request"
     if is_redirect_status(response):
         location = response.headers.get("location")
         if location:
             message = (
                 f"{target} returned status {response.status_code} with a "
-                f"Location header pointing to {_safe_url(location)}, which cannot be "
+                f"Location header pointing to {safe_url(location)}, which cannot be "
                 "used as a page; the site may have moved, so re-resolve "
                 "its URL with find_site_url."
             )
@@ -307,7 +305,7 @@ def _retry_delay(
 
 
 def _error_detail(error: httpx.HTTPError) -> str:
-    detail = _redact_urls(str(error)).strip()
+    detail = redact_urls(str(error)).strip()
     if not detail:
         # Some transport errors stringify to ""; the class name still
         # tells the user what happened (e.g. a ReadTimeout).
@@ -434,7 +432,7 @@ async def _read_capped(response: httpx.Response, url: str) -> httpx.Response:
     async for chunk in _decoded_chunks(response):
         if total + len(chunk) > _MAX_RESPONSE_BODY_BYTES:
             error = SiteRequestError(
-                f"Request to {_safe_url(url)} returned a response body "
+                f"Request to {safe_url(url)} returned a response body "
                 f"larger than {_MAX_RESPONSE_BODY_BYTES} bytes; "
                 "refusing to load it.",
                 request=_request_or_none(response),
@@ -548,10 +546,10 @@ async def get_with_retries(
         except httpx.TooManyRedirects as exc:
             request = _request_or_none(exc)
             last_url = (
-                f" (last at {_safe_url(request.url)})" if request is not None else ""
+                f" (last at {safe_url(request.url)})" if request is not None else ""
             )
             raise SiteRequestError(
-                f"Request to {_safe_url(url)} hit a redirect loop{last_url}; "
+                f"Request to {safe_url(url)} hit a redirect loop{last_url}; "
                 "the site may have moved, so re-resolve its URL with "
                 "find_site_url.",
                 request=request,
@@ -563,7 +561,7 @@ async def get_with_retries(
                 delay = _backoff_delay(attempt)
         except httpx.HTTPError as exc:
             raise SiteRequestError(
-                f"Request to {_safe_url(url)} failed ({_error_detail(exc)}); "
+                f"Request to {safe_url(url)} failed ({_error_detail(exc)}); "
                 "please try again later.",
                 request=_request_or_none(exc),
             ) from exc
@@ -571,19 +569,19 @@ async def get_with_retries(
             await sleep(delay)
     if last_status is not None:
         raise SiteRequestError(
-            f"Request to {_safe_url(url)} failed with status {last_status} "
+            f"Request to {safe_url(url)} failed with status {last_status} "
             f"after {attempts} attempts; please try again later.",
             request=last_request,
         )
     raise SiteRequestError(
-        f"Request to {_safe_url(url)} failed after {attempts} attempts "
+        f"Request to {safe_url(url)} failed after {attempts} attempts "
         f"({_error_detail(last_error) if last_error is not None else 'unknown error'}); "
         "please try again later.",
         request=_request_or_none(last_error) if last_error is not None else None,
     ) from last_error
 
 
-def _host_key(url: str) -> str | None:
+def host_key(url: str) -> str | None:
     # Compare hosts as DNS sees them: case, a trailing root dot and
     # IDNA spelling must not disguise the same host.
     try:
@@ -599,7 +597,7 @@ def _host_key(url: str) -> str | None:
         return hostname
 
 
-def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
+def is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
     # An http target on a host already reached over https would send
     # the next request (cookies/token) in cleartext; a cross-host
     # http target is a new origin, not a downgrade of a known https
@@ -608,21 +606,21 @@ def _is_http_downgrade(url: str, https_hosts: set[str]) -> bool:
         scheme = urlsplit(url).scheme.lower()
     except ValueError:
         return False
-    return scheme == "http" and _host_key(url) in https_hosts
+    return scheme == "http" and host_key(url) in https_hosts
 
 
-def _downgrade_refusal(url: str) -> _RedirectRefusedError:
-    return _RedirectRefusedError(
+def _downgrade_refusal(url: str) -> RedirectRefusedError:
+    return RedirectRefusedError(
         "Refusing https->http downgrade redirect to "
-        f"{_safe_url(url)}; the site may have moved, so "
+        f"{safe_url(url)}; the site may have moved, so "
         "re-resolve its URL with find_site_url."
     )
 
 
-def _redirect_loop_refusal(url: str, last: str) -> _RedirectRefusedError:
-    return _RedirectRefusedError(
-        f"Request to {_safe_url(url)} hit a redirect loop "
-        f"(last at {_safe_url(last)}); the site may have moved, so "
+def _redirect_loop_refusal(url: str, last: str) -> RedirectRefusedError:
+    return RedirectRefusedError(
+        f"Request to {safe_url(url)} hit a redirect loop "
+        f"(last at {safe_url(last)}); the site may have moved, so "
         "re-resolve its URL with find_site_url."
     )
 
@@ -644,7 +642,7 @@ async def get_without_downgrade(
     already reached over https in this chain, including one laundered
     through another host, or the initial URL itself when
     *https_hosts* already knows its host -- raises
-    :class:`_RedirectRefusedError` before any cleartext request is
+    :class:`RedirectRefusedError` before any cleartext request is
     issued. A cross-host http target is a new origin: it is followed
     and its final URL adopted by the caller, like ``find_site_url``.
     Redirect cycles and chains past 20 followed hops (the httpx
@@ -659,14 +657,14 @@ async def get_without_downgrade(
     current = url
     current_params = params
     for _ in range(21):
-        if _is_http_downgrade(current, hosts):
+        if is_http_downgrade(current, hosts):
             raise _downgrade_refusal(current)
         try:
             scheme = urlsplit(current).scheme.lower()
         except ValueError:
             scheme = ""
         if scheme == "https":
-            host = _host_key(current)
+            host = host_key(current)
             if host is not None:
                 hosts.add(host)
         response = await get_with_retries(
@@ -688,7 +686,7 @@ async def get_without_downgrade(
         # Checked here too, not only at the top of the next pass, so
         # a downgrade on the last allowed hop is still reported as a
         # downgrade rather than as an overlong chain.
-        if _is_http_downgrade(target, hosts):
+        if is_http_downgrade(target, hosts):
             raise _downgrade_refusal(target)
         if target in visited:
             raise _redirect_loop_refusal(url, target)

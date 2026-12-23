@@ -12,8 +12,8 @@ from httpx import HTTPError
 
 from .langs import Lang, LangId, flags, id2lang, lang2ids
 from .link_resolver import LinkError, LinkResolver, RateLimitedError, validate_url
-from .site_http import _safe_url
-from .utils import _bounded_int
+from .site_http import safe_url
+from .utils import bounded_int
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def _is_valid_player_url(url: str) -> bool:
     try:
         validate_url(url)
     except (LinkError, ValueError):
-        logger.warning("Dropping invalid player URL %r", _safe_url(url))
+        logger.warning("Dropping invalid player URL %r", safe_url(url))
         return False
     return True
 
@@ -231,7 +231,7 @@ class Episode:
         match_season_number = re.search("\\d+", self.season_name)
         if match_season_number is None:
             return 0
-        return _bounded_int(match_season_number.group(0)) or 0
+        return bounded_int(match_season_number.group(0)) or 0
 
     @property
     def long_name(self) -> str:
@@ -411,7 +411,7 @@ async def _collect_resolved_urls(players: DeferredPlayers) -> list[str]:
             async for url in _iter_resolved_urls(
                 list(players),
                 isolated.resolve,
-                describe=lambda reference: f"{_safe_url(reference)!r}",
+                describe=lambda reference: f"{safe_url(reference)!r}",
             )
         ]
 
@@ -526,7 +526,7 @@ async def iter_resolved_players(
 
     def describe(candidate: tuple[Lang, Players, str]) -> str:
         language, _players, reference = candidate
-        return f"{episode.name} / {language}: {_safe_url(reference)!r}"
+        return f"{episode.name} / {language}: {safe_url(reference)!r}"
 
     if not prefers:
         async for url in _iter_resolved_urls(
