@@ -212,6 +212,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   statement) at 5.0 MiB. Offsets, lengths, newline positions and
   fake-marker masking (`epsN`/`epsJeton`/`panneauAnime` in strings,
   comments, templates or page text) are unchanged.
+- `LinkResolver` no longer stampedes the link API or commits a
+  half-loaded page (tour 4 vague 2 point 12): concurrent resolves
+  of the same lien share one single-flight API call per
+  (token, identifier) -- ten concurrent resolves now make one
+  call, distinct identifiers stay parallel, and cancelling one
+  waiter does not cancel the shared resolution. `load()` parses
+  the page before committing anything, so a failed parse leaves
+  `page_url`, the parsed data and the cache describing the same
+  old page instead of pairing a new URL with the old token/cache.
+  Assumed contract: waiters share the leader's outcome, failure
+  included; a resolve issued after that failure retries normally.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the

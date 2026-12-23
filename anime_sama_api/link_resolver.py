@@ -6,6 +6,7 @@ import re
 from array import array
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
@@ -578,6 +579,7 @@ class LinkResolver:
         self.page_url = page_url
         self.data: PageData | None = None
         self.cache: dict[tuple[str, str], str] = {}
+        self._inflight: dict[tuple[str, str], asyncio.Task[str]] = {}
         self._refresh_lock = asyncio.Lock()
         self._sleep = sleep
         self._client_factory = client_factory
@@ -621,8 +623,12 @@ class LinkResolver:
         )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
+        # Parse before committing anything: a failed parse must
+        # leave page_url, data and cache describing the same old
+        # page, not a new URL paired with the old token/cache.
+        data = parse_page(response.text)
         self.page_url = str(response.url)
-        self.data = parse_page(response.text)
+        self.data = data
         self.cache.clear()
         return response.text
 
@@ -706,6 +712,36 @@ class LinkResolver:
             or not identifier.isdecimal()
         ):
             raise LinkError("Invalid lien ID")
+        data = await self._ensure_data()
+        key = (data.token, identifier)
+        if key in self.cache:
+            return self.cache[key]
+        # Single-flight per (token, identifier): concurrent resolves
+        # of the same lien share one API call (and its outcome,
+        # failure included) instead of stampeding the API; distinct
+        # identifiers still run in parallel. No await between the
+        # cache check and registering the task, so exactly one
+        # leader is created. A done entry (its cleanup callback may
+        # not have run yet) is replaced, never reused.
+        task = self._inflight.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._resolve_uncached(identifier))
+            self._inflight[key] = task
+            task.add_done_callback(partial(self._forget_inflight, key))
+        # Shield: cancelling one waiter must not cancel the shared
+        # resolution for the others.
+        return await asyncio.shield(task)
+
+    def _forget_inflight(self, key: tuple[str, str], task: asyncio.Task[str]) -> None:
+        if self._inflight.get(key) is task:
+            del self._inflight[key]
+        if not task.cancelled():
+            # Mark retrieved: waiters still see the exception via
+            # shield, but if every waiter was cancelled the failure
+            # must not surface as an unretrieved-task warning.
+            task.exception()
+
+    async def _resolve_uncached(self, identifier: str) -> str:
         refreshed = False
         for attempt in range(3):
             data = await self._ensure_data()
