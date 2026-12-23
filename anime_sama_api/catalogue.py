@@ -223,7 +223,13 @@ class Catalogue(OwnedClientMixin):
     through the shared seam and cache it. A definitive failure
     (4xx except 408/429) is remembered and re-raised without a new
     GET; transient failures are retried by the seam and never
-    remembered. Failures raise ``SiteRequestError``. Construction
+    remembered until ``page(refresh=True)`` (or
+    ``seasons(refresh=True)``) explicitly refetches. Failures raise
+    ``SiteRequestError``, including a fetch after the owning parent
+    was closed: a catalogue returned by ``AnimeSama.search()``
+    shares its parent's client, so closing the parent closes that
+    client (an already cached page is still served without a GET).
+    Construction
     raises ``ValueError`` when *url* is not an absolute http(s)
     page URL with a host and a non-empty path, without userinfo,
     whitespace, dot segments, query or fragment, or when
@@ -268,33 +274,50 @@ class Catalogue(OwnedClientMixin):
         self.languages = languages
         self.image_url = image_url
 
-    async def page(self) -> str:
+    async def page(self, *, refresh: bool = False) -> str:
         """Return the catalogue page HTML, fetching and caching it once.
 
-        Raises ``SiteRequestError`` on failure; a definitive failure
-        is remembered and re-raised on later calls.
+        ``refresh=True`` explicitly invalidates the cached page (or
+        the remembered definitive failure) and refetches, at parity
+        with ``Season.episodes(refresh=...)``; a failed refresh drops
+        the stale cache. Without it, a cached page or remembered
+        definitive failure is served without a GET. Raises
+        ``SiteRequestError`` on failure, including when the shared
+        client was closed by its owner.
         """
-        if self._page is not None:
-            return self._page
-        if self._page_error is not None:
-            raise self._page_error
-        async with self._page_lock:
-            # Re-check under the lock: a concurrent caller may have
-            # fetched the page (or definitively failed) while we waited,
-            # so only the first caller issues a GET.
+        if not refresh:
             if self._page is not None:
                 return self._page
             if self._page_error is not None:
                 raise self._page_error
+        async with self._page_lock:
+            if refresh:
+                self._page = None
+                self._page_error = None
+            else:
+                # Re-check under the lock: a concurrent caller may have
+                # fetched the page (or definitively failed) while we
+                # waited, so only the first caller issues a GET.
+                if self._page is not None:
+                    return self._page
+                if self._page_error is not None:
+                    raise self._page_error
             return await self._fetch_page()
 
     async def _fetch_page(self) -> str:
         # Errors raised by get_with_retries are transient (transport
         # failures and 5xx after retries): never remember them, so a
         # later call re-issues a GET and can recover.
-        response = await get_with_retries(
-            self.client, self.url, sleep=self._sleep, follow_redirects=True
-        )
+        self._raise_if_client_closed(self.url)
+        try:
+            response = await get_with_retries(
+                self.client, self.url, sleep=self._sleep, follow_redirects=True
+            )
+        except RuntimeError:
+            # The owner closed the shared client mid-flight: httpx
+            # raises RuntimeError, the contract is SiteRequestError.
+            self._raise_if_client_closed(self.url)
+            raise
 
         if response.is_error or is_redirect_status(response):
             error = error_for_response(response)
@@ -307,9 +330,14 @@ class Catalogue(OwnedClientMixin):
         self._page = response.text
         return self._page
 
-    async def seasons(self) -> list[Season]:
-        """Return the seasons linked from the catalogue page."""
-        page = remove_some_js_comments(string=await self.page())
+    async def seasons(self, *, refresh: bool = False) -> list[Season]:
+        """Return the seasons linked from the catalogue page.
+
+        ``refresh=True`` refetches the catalogue page first (see
+        ``page(refresh=...)``); the returned seasons share this
+        catalogue's client.
+        """
+        page = remove_some_js_comments(string=await self.page(refresh=refresh))
         # The linear scanner locates calls on the masked view (a
         # fake panneauAnime in a // comment or a string is blanked
         # there) and reads name/link from the comment-free view at

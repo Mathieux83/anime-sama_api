@@ -744,6 +744,11 @@ class AnimeSama(OwnedClientMixin):
     Offers catalogue search and listing plus homepage new-episode
     releases. Request failures raise ``SiteRequestError``; search
     pages beyond the first are skipped with a warning instead.
+    Catalogues returned by search share this object's HTTP client:
+    closing this ``AnimeSama`` (``aclose()`` or leaving its async
+    context) closes that client, and a later fetch through such a
+    catalogue raises ``SiteRequestError``. A client injected by the
+    caller is never closed by the library.
     Construction raises ``ValueError`` when *site_url* is not an
     absolute http(s) URL with a host, without userinfo, whitespace,
     dot segments, query or fragment (see ``parse_http_url``); a
