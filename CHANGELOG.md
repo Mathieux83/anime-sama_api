@@ -122,6 +122,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `LinkResolver.load()` no longer follows an https->http downgrade
+  (tour 4 vague 1 point 1): redirects are followed hop by hop
+  through `get_without_downgrade`, so a downgrade to a host already
+  reached over https -- including one laundered through another
+  host -- is refused before any cleartext (http) request is made,
+  instead of being adopted as `page_url` and sending the
+  `lien.php` token over http. A cross-host http target is still
+  allowed and adopted as a new origin.
+- Trapped pages no longer stall catalogue/season/site parsing
+  (tour 4 vague 1 point 2): the meta refresh, news,
+  correspondence, `clean_html` and VOSTFR flag regexes were
+  quadratic to cubic on unclosed/repeated markup (seconds on
+  tens of KiB) and are now bounded linear scanners / the
+  existing `HTMLParser` pass, with the same captures on
+  legitimate markup. One visible correction: a meta refresh
+  URL carrying an entity-encoded `&` is no longer truncated
+  at its semicolon.
+- Deeply nested JSON no longer escapes as `RecursionError`
+  (tour 4 vague 1 point 3): a trapped `epsN` array or link-API
+  payload with tens of thousands of nested brackets now raises
+  `LinkError`, like other malformed JSON, so `Season` isolates
+  the trapped language instead of failing the whole season.
+- The 10 MiB response-body cap now bounds decompression memory
+  (tour 4 vague 1 point 4): gzip/deflate bodies are decoded in
+  64 KiB pieces and the cap is checked before a piece is kept, so
+  a 50 MiB gzip body is refused peaking near the cap (10.3 MiB
+  measured) instead of expanding whole in memory first (116 MiB
+  peak measured before). Normal bodies, including raw deflate and
+  stacked encodings, are unchanged.
+- Season language batch no longer follows a lone redirect into
+  another series (tour 4 vague 1 point 5): every language page is
+  fetched from the season URL frozen at batch start, so one
+  language redirected to another series/season cannot steer the
+  languages still queued behind the concurrency limit, whatever
+  the completion timing. Adoption candidates are collected and
+  decided once, after the batch: a pure origin change (identical
+  parent path) is adopted, a path change only when at least two
+  languages agree on the same candidate, conflicting candidates
+  adopt nothing, and a failed batch adopts nothing. Assumed
+  contract: the redirected language's own page is still used for
+  that language (its players resolve against its final URL); only
+  the season URL adoption is refused.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the

@@ -15,6 +15,7 @@ from .site_http import (
     SiteRequestError,
     error_for_response,
     get_with_retries,
+    get_without_downgrade,
     is_definitive_failure,
     is_redirect_status,
     make_internal_client,
@@ -367,7 +368,7 @@ def parse_page(html: str) -> PageData:
         # follow: ';', ',' (next declarator), a newline (ASI), '}' or EOF.
         try:
             values, end = decoder.raw_decode(source, match.end())
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise LinkError("Unsupported episode array syntax (expected JSON)") from exc
         rest = source[end:].lstrip(" \t\r")
         if rest and not rest.startswith((";", ",", "\n", "}")):
@@ -458,8 +459,13 @@ class LinkResolver:
         return clone
 
     async def load(self) -> str:
-        response = await get_with_retries(
-            self.client, self.page_url, follow_redirects=True, sleep=self._sleep
+        # Hop-by-hop redirects: an https->http downgrade to a host
+        # already reached over https is refused before any cleartext
+        # request (see get_without_downgrade), so the lien.php token
+        # never goes out over http; a cross-host http target is a
+        # new origin, followed and adopted below.
+        response = await get_without_downgrade(
+            self.client, self.page_url, sleep=self._sleep
         )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
@@ -528,7 +534,7 @@ class LinkResolver:
     def _parse_api_payload(response: httpx.Response) -> dict[str, Any]:
         try:
             payload = response.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise LinkError(
                 "API did not return JSON (possibly a verification page)"
             ) from exc
