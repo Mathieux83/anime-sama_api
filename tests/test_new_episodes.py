@@ -10,11 +10,13 @@ capture with ``now`` frozen at the capture time.
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import get_type_hints
 
 import httpx
 import pytest
 
-from anime_sama_api.top_level import AnimeSama, find_site_url
+from anime_sama_api.catalogue import Type
+from anime_sama_api.top_level import AnimeSama, EpisodeRelease, find_site_url
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -193,6 +195,31 @@ def test_yesterday_just_before_midnight():
     )
 
     assert episodes[0].timestamp == datetime(2026, 12, 19, 23, 50)
+
+
+def test_duplicate_language_flag_keeps_card():
+    flag = '<img src="flag.png" alt="VOSTFR" title="VOSTFR">'
+    html = make_card().replace(
+        '</span></div><div class="as-carte-texte">',
+        flag + '</span></div><div class="as-carte-texte">',
+    )
+
+    episodes = parse_cards(html)
+
+    assert [episode.language for episode in episodes] == ["VOSTFR"]
+
+
+def test_today_time_in_future_steps_back_a_day():
+    episodes = parse_cards(
+        make_card(raw_date="Aujourd&#039;hui · 23:50"),
+        now=datetime(2026, 12, 20, 0, 5),
+    )
+
+    assert episodes[0].timestamp == datetime(2026, 12, 19, 23, 50)
+
+
+def test_episode_release_types_annotation_is_variadic():
+    assert get_type_hints(EpisodeRelease)["types"] == tuple[Type, ...]
 
 
 @pytest.mark.parametrize(
