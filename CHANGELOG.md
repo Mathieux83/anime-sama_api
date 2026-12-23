@@ -131,6 +131,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- An HTML-like JS comment in the bdd script no longer lets a fake
+  episode array win (tour 5 vague 2 point 4): `<!--` is a
+  JavaScript single-line comment (it runs to the end of the line,
+  without waiting for a closing `-->`), but the tokenizer only
+  knew `//` and `/* */`, so `<!-- var eps1 = [...]` after the real
+  declaration stayed live code and overwrote it. `<!--` is now
+  blanked to end of line like `//`; a `<!--` inside a string,
+  template literal, regex or episode URL stays data and does not
+  blank the rest of the line.
 - A symlinked download output is no longer followed (tour 5
   vague 1 point 1): a dangling symlink at the exact media,
   `.part`/`.ytdl` or sidecar output name inside `download_path`
