@@ -12,13 +12,17 @@ import inspect
 import subprocess
 import sys
 import threading
+from collections.abc import Generator
 from pathlib import Path
-from types import SimpleNamespace
+
+import httpx
 
 import anime_sama_api.cli as cli_package
 import anime_sama_api.cli.downloader as downloader_module
+from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.cli.downloader import LazyEpisode
 from anime_sama_api.episode import DeferredPlayers, Episode, Languages, Players
+from anime_sama_api.link_resolver import LinkResolver
 from anime_sama_api.top_level import AnimeSama
 
 PACKAGE = Path(downloader_module.__file__).parents[1]
@@ -99,44 +103,66 @@ def test_players_resolver_is_read_only_without_assert():
     for owner in (Players, DeferredPlayers):
         prop = inspect.getattr_static(owner, "resolver")
         assert isinstance(prop, property) and prop.fset is None
-    resolver = SimpleNamespace()
-    deferred = DeferredPlayers(["lien:x"], resolver)  # type: ignore[arg-type]
-    assert deferred.resolver is resolver
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(404))
+    )
+    resolver = LinkResolver(client, "https://example.test/catalogue/x/saison1/vostfr/")
+    try:
+        deferred = DeferredPlayers(["lien:x"], resolver)
+        assert deferred.resolver is resolver
+    finally:
+        asyncio.run(client.aclose())
 
 
-def _fake_anime_sama(pages, fetched):
-    anime = object.__new__(AnimeSama)
+def _fake_anime_sama(pages: int, fetched: list[int]) -> AnimeSama:
+    class FakeAnimeSama(AnimeSama):
+        async def _fetch_search_page(
+            self, query: str, page: int | None = None
+        ) -> httpx.Response:
+            assert page is None
+            fetched.append(1)
+            return httpx.Response(200, text="page-1")
 
-    async def fetch_first(query):
-        fetched.append(1)
-        return SimpleNamespace(text="page-1")
+        async def _fetch_later_search_page(
+            self, query: str, page: int
+        ) -> httpx.Response:
+            fetched.append(page)
+            return httpx.Response(200, text=f"page-{page}")
 
-    async def fetch_later(query, page):
-        fetched.append(page)
-        return SimpleNamespace(text=f"page-{page}")
+        @staticmethod
+        def _last_search_page(html: str) -> int:
+            return pages
 
-    anime._fetch_search_page = fetch_first
-    anime._fetch_later_search_page = fetch_later
-    anime._last_search_page = staticmethod(lambda html: pages)
-    anime._yield_catalogues_from = lambda html: [html]
-    return anime
+        def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
+            yield Catalogue(
+                f"https://example.test/catalogue/{html}/",
+                name=html,
+                client=self.client,
+            )
+
+    return FakeAnimeSama("https://example.test/")
 
 
 def test_search_and_search_iter_share_one_core():
     assert hasattr(AnimeSama, "_search_catalogues")
-    fetched = []
+    fetched: list[int] = []
     anime = _fake_anime_sama(3, fetched)
-    assert asyncio.run(anime.search("q")) == ["page-1", "page-2", "page-3"]
-    assert fetched == [1, 2, 3]
+    try:
+        names = [catalogue.name for catalogue in asyncio.run(anime.search("q"))]
+        assert names == ["page-1", "page-2", "page-3"]
+        assert fetched == [1, 2, 3]
 
-    fetched.clear()
+        fetched.clear()
 
-    async def collect_first_then_rest():
-        stream = anime.search_iter("q")
-        first = await anext(stream)
-        # Streaming: later pages are not fetched before consumption.
-        assert fetched == [1]
-        return [first, *[item async for item in stream]]
+        async def collect_first_then_rest():
+            stream = anime.search_iter("q")
+            first = await anext(stream)
+            # Streaming: later pages are not fetched before consumption.
+            assert fetched == [1]
+            return [first, *[item async for item in stream]]
 
-    assert asyncio.run(collect_first_then_rest()) == ["page-1", "page-2", "page-3"]
-    assert fetched == [1, 2, 3]
+        names = [catalogue.name for catalogue in asyncio.run(collect_first_then_rest())]
+        assert names == ["page-1", "page-2", "page-3"]
+        assert fetched == [1, 2, 3]
+    finally:
+        asyncio.run(anime.aclose())
