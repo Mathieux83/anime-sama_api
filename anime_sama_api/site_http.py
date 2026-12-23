@@ -171,6 +171,14 @@ def is_definitive_failure(status_code: int) -> bool:
     return 400 <= status_code < 500 and status_code not in _RETRYABLE_STATUSES
 
 
+def _netloc(hostname: str | None, port: int | None) -> str:
+    # Hostname/port only: raw netloc userinfo must not reach logs/cache.
+    if hostname is None:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return host if port is None else f"{host}:{port}"
+
+
 def _safe_url(url: object) -> str:
     """URL safe for error messages and logs.
 
@@ -185,15 +193,9 @@ def _safe_url(url: object) -> str:
     """
     try:
         parts = urlsplit(str(url))
-        hostname = parts.hostname
-        port = parts.port
+        netloc = _netloc(parts.hostname, parts.port)
     except ValueError:
         return "<invalid URL>"
-    if hostname is None:
-        netloc = ""
-    else:
-        host = f"[{hostname}]" if ":" in hostname else hostname
-        netloc = host if port is None else f"{host}:{port}"
     return urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
 
 
