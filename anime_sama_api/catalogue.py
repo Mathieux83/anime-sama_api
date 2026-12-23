@@ -10,7 +10,7 @@ from httpx import AsyncClient
 
 from .langs import Lang, flags
 from .link_resolver import page_js_views
-from .season import Season, validated_page_url
+from .season import Season, adopted_page_url, validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
@@ -24,7 +24,6 @@ from .utils import (
     bounded_int,
     clean_html,
     decoded_traversal,
-    parse_http_url,
     remove_some_js_comments,
 )
 
@@ -303,10 +302,13 @@ class Catalogue(OwnedClientMixin):
     *languages* contains a value that is not a ``Lang``. The
     collection arguments are copied, so later mutation of the
     caller's lists/sets does not change the catalogue (and the
-    reverse). Identity (``__eq__``/``__hash__``) is the construction
+    reverse). Equivalent origin spellings (host case, a trailing
+    DNS root dot, an explicit default port) canonicalise to one
+    URL. Identity (``__eq__``/``__hash__``) is the construction
     URL and never moves; a redirect may move ``url`` only for a pure
-    origin change with an identical catalogue path (the legitimate
-    domain migration), never to a different catalogue path.
+    canonical-origin change with an identical catalogue path (the
+    legitimate domain migration), never to a different catalogue
+    path.
     """
 
     def __init__(
@@ -400,35 +402,28 @@ class Catalogue(OwnedClientMixin):
             raise error
 
         # Adopt the final URL after redirects only for a pure
-        # origin change (scheme/host moved, catalogue path
-        # identical): the legitimate domain migration, so season
-        # links resolve against the origin that served the page. A
-        # different catalogue path is another series -- one redirect
-        # is a single vote, unlike Season's concordant languages
-        # (tour 4 vague 1 point 5) -- so it is never adopted; the
-        # page is still used as fetched and seasons resolve under
-        # the requested catalogue. An invalid final URL
-        # (query/fragment) likewise keeps the requested URL.
+        # canonical-origin change (scheme/host/port moved,
+        # catalogue path identical): the legitimate domain
+        # migration, so season links resolve against the origin
+        # that served the page. An equivalent spelling of the same
+        # origin (host case, trailing root dot, explicit default
+        # port) is not a move. A different catalogue path is
+        # another series -- one redirect is a single vote, unlike
+        # Season's concordant languages (tour 4 vague 1 point 5)
+        # -- so it is never adopted; the page is still used as
+        # fetched and seasons resolve under the requested
+        # catalogue. An invalid final URL (query/fragment,
+        # invalid host) likewise keeps the requested URL. See
+        # adopted_page_url for the shared contract.
         try:
             final_url = str(response.url)
         except RuntimeError:
             final_url = self.url
-        try:
-            candidate, site_url, _ = validated_page_url(final_url, "Catalogue")
-        except ValueError:
-            candidate, site_url = self.url, self.site_url
-        base = parse_http_url(self.url)
-        target = parse_http_url(candidate)
-        if base is not None and target is not None:
-            same_path = [s for s in base.path.split("/") if s] == [
-                s for s in target.path.split("/") if s
-            ]
-            origin_changed = (target.scheme, target.netloc) != (
-                base.scheme,
-                base.netloc,
-            )
-            if origin_changed and same_path:
-                self.url, self.site_url = candidate, site_url
+        adopted = adopted_page_url(
+            self.url, [final_url], "Catalogue", path_change_votes=None
+        )
+        if adopted is not None:
+            self.url, self.site_url = adopted
         self._page = response.text
         return self._page
 
