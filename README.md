@@ -92,6 +92,13 @@ already up to date is never rewritten. If the file is corrupted
 (for example, invalid TOML), it is saved as a dated `.bak` backup,
 replaced by a clean minimal default, and a warning is printed.
 
+A configuration that cannot be used (for example, an invalid value
+for one of the settings below) raises `ConfigError`, a `ValueError`
+subclass importable from the package root:
+`from anime_sama_api import ConfigError`. The CLI itself reports it
+and exits with code 1; the root export is for programmatic use, and
+importing it does not require the `[cli]` extra.
+
 Main settings in the file:
 
 - `config_version`: marks the configuration format version; the CLI

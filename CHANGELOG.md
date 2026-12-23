@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `ConfigError` is now exported from the package root
+  (`from anime_sama_api import ConfigError`), like the other public
+  error types, so programmatic users can catch an unusable
+  configuration without importing CLI internals. It is a `ValueError`
+  subclass and importing it does not require the `[cli]` extra
+  (revue 2 point 5).
 - `EpisodeRelease`, `LinkError` and `RateLimitedError` are now
   exported from the package root (`from anime_sama_api import ...`),
   like the other public names: `new_episodes()` returns the first
@@ -98,6 +104,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The RSS example only emits an `<enclosure>` when the release image
+  is a non-empty absolute http(s) URL; empty, relative or
+  other-scheme image URLs are omitted instead of producing an
+  unusable enclosure. The downloader's fatal message now reads
+  "wasn't handled" (revue 2 point 5).
 - Response bodies fetched through the HTTP seam are streamed and
   capped at 10 MiB decoded: a larger body raises a clear
   `SiteRequestError` instead of being loaded whole into memory,
