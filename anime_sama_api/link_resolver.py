@@ -38,7 +38,7 @@ _MAX_EPISODES = 10_000
 _MAX_REFS_PER_EPISODE = 64
 
 
-def _bounded_field(value: object) -> str:
+def bounded_field(value: object) -> str:
     """Return *value* as text, truncated to the copied-field cap."""
     text = str(value)
     if len(text) <= _MAX_COPIED_FIELD_CHARS:
@@ -113,7 +113,7 @@ _REGEX_KEYWORDS = {
 # Blanking is recorded as merged (start, end) spans in flat
 # array("I") pairs (8 bytes per span), never as two list(source)
 # copies: those held one 1-char str slot per character per view, and
-# _page_js_views nested them inside two more page-sized lists -- a
+# page_js_views nested them inside two more page-sized lists -- a
 # 1 MiB page peaked near 35 MiB, extrapolating to ~335 MiB at the
 # 10 MiB body cap. Spans arrive in increasing offset order (the
 # tokenizer and the page scanner both move forward), so merging with
@@ -351,7 +351,7 @@ def _js_views(
 # Linear script extraction: one regex
 # ``<script\b[^>]*>(.*?)(?:</script\s*>|\Z)`` rescans ``[^>]*`` to
 # end of file for every unterminated ``<script `` opening -- O(n^2)
-# on a trapped page. The scanner in ``_page_js_views`` finds the
+# on a trapped page. The scanner in ``page_js_views`` finds the
 # same spans with disjoint searches: opening candidate, quote-aware
 # opening-tag end (a ``>`` inside a quoted attribute value is
 # attribute text, not the tag end -- tour 4 vague 2 point 10; no
@@ -415,7 +415,7 @@ def _script_tag_end(html: str, pos: int) -> int:
     return -1
 
 
-def _page_js_views(html: str) -> tuple[str, str]:
+def page_js_views(html: str) -> tuple[str, str]:
     """(comment-free, masked) JS views of a whole page, same length.
 
     Only ``<script>`` contents are JavaScript: they go through
@@ -675,7 +675,7 @@ class LinkResolver:
             retry_after = response.headers.get("Retry-After")
 
             detail = (
-                f"Retry-After received: {_bounded_field(retry_after)}."
+                f"Retry-After received: {bounded_field(retry_after)}."
                 if retry_after
                 else "No Retry-After delay was provided by the server."
             )
@@ -765,7 +765,7 @@ class LinkResolver:
                 if error in ("absent", "expire"):
                     raise LinkError("Terminal API error: " + str(error))
                 if attempt == 2:
-                    raise LinkError("API error: " + _bounded_field(error))
+                    raise LinkError("API error: " + bounded_field(error))
             except LinkError:
                 raise
             except SiteRequestError as exc:

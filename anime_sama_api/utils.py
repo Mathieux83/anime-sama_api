@@ -1,3 +1,13 @@
+"""Shared helpers used across the package (not public API).
+
+Non-underscore names here -- and in sibling modules such as
+``site_http`` -- are the package-internal interface: other modules
+of ``anime_sama_api`` may import them, but they are not exported
+from the package root and carry no stability promise. Underscore
+names are private to their own module and must not be imported by
+a sibling (see "Package-internal interface" in GLOSSARY.md).
+"""
+
 import os
 from collections.abc import Callable
 from html import unescape
@@ -91,7 +101,7 @@ def remove_some_js_comments(string: str) -> str:
     return "".join(parts)
 
 
-def _bounded_int(digits: str) -> int | None:
+def bounded_int(digits: str) -> int | None:
     """Parse a site counter of at most 9 digits, or None when longer.
 
     An unbounded ``[0-9]+`` match fed to ``int()`` raises ``ValueError``
@@ -118,7 +128,7 @@ is_Literal = is_literal
 _MAX_PERCENT_DECODE_ROUNDS = 5
 
 
-def _decoded_traversal(segment: str) -> str | None:
+def decoded_traversal(segment: str) -> str | None:
     """Return the decoded form of *segment* when it is or hides a traversal.
 
     Percent-escapes are decoded repeatedly, at most
@@ -181,14 +191,14 @@ def parse_http_url(url: object) -> SplitResult | None:
         or "@" in parts.netloc
         or (not hostport.startswith("[") and hostport.count(":") > 1)
         or any(
-            _decoded_traversal(segment) is not None for segment in parts.path.split("/")
+            decoded_traversal(segment) is not None for segment in parts.path.split("/")
         )
     ):
         return None
     return parts
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def atomic_write_bytes(path: Path, data: bytes) -> None:
     # Unique tmp sibling + exclusive creation, refusing a planted
     # symlink: writing *path* directly would follow a symlink
     # planted there onto its target, while os.replace replaces

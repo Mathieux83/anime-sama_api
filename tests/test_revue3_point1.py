@@ -13,7 +13,7 @@ with no ``>`` yields no content.
 
 import time
 
-from anime_sama_api.link_resolver import _page_js_views
+from anime_sama_api.link_resolver import page_js_views
 
 LIMIT_S = 1.0
 
@@ -24,7 +24,7 @@ def test_only_script_contents_are_js_and_fakes_stay_masked():
         "<script>var a = 'x'; // comment fake\nvar b = `tpl fake`;</script>"
         "tail"
     )
-    clean, masked = _page_js_views(page)
+    clean, masked = page_js_views(page)
     assert len(clean) == len(masked) == len(page)
     assert "panneauAnime" not in clean
     assert "comment fake" not in clean
@@ -37,26 +37,26 @@ def test_only_script_contents_are_js_and_fakes_stay_masked():
 
 def test_script_span_semantics_preserved():
     # Unterminated script: content reads to end of file.
-    clean, _ = _page_js_views("<script>var a = 1;")
+    clean, _ = page_js_views("<script>var a = 1;")
     assert clean.strip() == "var a = 1;"
     # Opening tag with no ">": no content at all.
-    clean, _ = _page_js_views("<script var a = 1;")
+    clean, _ = page_js_views("<script var a = 1;")
     assert clean.strip() == ""
     # <scriptx> is not a script opening.
-    clean, _ = _page_js_views("<scriptx>var a = 1;</scriptx>")
+    clean, _ = page_js_views("<scriptx>var a = 1;</scriptx>")
     assert clean.strip() == ""
     # Case-insensitive tags, attributes, space before closing ">".
-    clean, _ = _page_js_views("<SCRIPT type='x'>var a = 1;</SCRIPT >")
+    clean, _ = page_js_views("<SCRIPT type='x'>var a = 1;</SCRIPT >")
     assert clean.strip() == "var a = 1;"
     # First closing tag wins; text between scripts is not JS.
-    clean, _ = _page_js_views(
+    clean, _ = page_js_views(
         "<script>var a = 1;</script>var b = 2;<script>var c = 3;</script>"
     )
     assert "var a" in clean
     assert "var b" not in clean
     assert "var c" in clean
     # "</script foo>" does not close the script.
-    clean, _ = _page_js_views("<script>var a = 1;</script foo>var b = 2;</script>")
+    clean, _ = page_js_views("<script>var a = 1;</script foo>var b = 2;</script>")
     assert "var b" in clean
 
 
@@ -65,7 +65,7 @@ def test_unterminated_script_openings_are_linear():
     # rescanned to EOF per occurrence (~2.5 s here, O(n^2)).
     page = "<script " * 20_480
     start = time.perf_counter()
-    clean, masked = _page_js_views(page)
+    clean, masked = page_js_views(page)
     elapsed = time.perf_counter() - start
     assert clean.strip() == ""
     assert masked.strip() == ""

@@ -9,21 +9,21 @@ from typing import Literal, get_args
 from httpx import AsyncClient
 
 from .langs import Lang, flags
-from .link_resolver import _page_js_views
-from .season import Season, _validated_page_url
+from .link_resolver import page_js_views
+from .season import Season, validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
-    _safe_url,
     error_for_response,
     get_without_downgrade,
     is_definitive_failure,
     is_redirect_status,
+    safe_url,
 )
 from .utils import (
-    _bounded_int,
-    _decoded_traversal,
+    bounded_int,
     clean_html,
+    decoded_traversal,
     remove_some_js_comments,
 )
 
@@ -325,7 +325,7 @@ class Catalogue(OwnedClientMixin):
         languages = set(languages or ())
         _raise_for_unknown_languages(languages)
 
-        self.url, self.site_url, segments = _validated_page_url(url, "Catalogue")
+        self.url, self.site_url, segments = validated_page_url(url, "Catalogue")
         self._init_client(client)
 
         self.name = name or segments[-1]
@@ -400,7 +400,7 @@ class Catalogue(OwnedClientMixin):
         except RuntimeError:
             final_url = self.url
         try:
-            self.url, self.site_url, _ = _validated_page_url(final_url, "Catalogue")
+            self.url, self.site_url, _ = validated_page_url(final_url, "Catalogue")
         except ValueError:
             pass
         self._page = response.text
@@ -420,14 +420,14 @@ class Catalogue(OwnedClientMixin):
         # fake panneauAnime in a // comment or a string is blanked
         # there) and reads name/link from the comment-free view at
         # the same offsets, with bounded arguments.
-        clean, masked = _page_js_views(page)
+        clean, masked = page_js_views(page)
 
         seasons: list[Season] = []
         for name, link in _panneau_anime_calls(clean, masked):
             segments = link.removesuffix("/").split("/")
             try:
                 if any(char in link for char in ":\\?#") or any(
-                    segment == "" or _decoded_traversal(segment) is not None
+                    segment == "" or decoded_traversal(segment) is not None
                     for segment in segments
                 ):
                     raise ValueError("invalid season link")
@@ -443,8 +443,8 @@ class Catalogue(OwnedClientMixin):
             except ValueError:
                 logger.warning(
                     "seasons: skipping invalid season link %r on %s",
-                    _safe_url(link),
-                    _safe_url(self.url),
+                    safe_url(link),
+                    safe_url(self.url),
                 )
         return seasons
 
@@ -461,7 +461,7 @@ class Catalogue(OwnedClientMixin):
             for value in info.get(label, []):
                 match = re.search(pattern, value)
                 if match:
-                    parsed = _bounded_int(match.group(0))
+                    parsed = bounded_int(match.group(0))
                     if parsed is not None:
                         return parsed
         return None

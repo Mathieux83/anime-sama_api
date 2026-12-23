@@ -6,7 +6,7 @@ import subprocess
 from typing import Protocol
 
 from ..link_resolver import LinkError, validate_url
-from ..site_http import _safe_url
+from ..site_http import safe_url
 from . import config as config_module
 
 # Players known to accept "--" as end-of-options before the URL.
@@ -58,7 +58,7 @@ def _player_command(target: str, args: list[str] | None) -> list[str]:
         # Refuses file:/javascript: and any option-like "-..." target,
         # whatever the configured player supports.
         raise PlayerLaunchError(
-            f"Refusing to play invalid player URL: {_safe_url(target)!r}"
+            f"Refusing to play invalid player URL: {safe_url(target)!r}"
         ) from exc
     player_command = base_command + (args or [])
     program = ntpath.splitext(ntpath.basename(base_command[0]))[0].lower()
