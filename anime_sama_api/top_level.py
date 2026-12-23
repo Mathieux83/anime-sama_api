@@ -50,7 +50,8 @@ _SEARCH_PAGE_CONCURRENCY = 5
 # card carries a handful of type badges, so both bounds sit far
 # above the real markup. Contract, like the 500-page pagination
 # cap below: truncation with one warning, never silent -- the
-# first entries are kept and the excess is not constructed.
+# first entries seen are parsed (invalid cards count toward
+# the cap and warn once) and the excess is not constructed.
 _MAX_CARDS_PER_PAGE = 500
 _MAX_CARD_TYPES = 16
 
@@ -71,7 +72,9 @@ class _CatalogueCardParser(HTMLParser):
         self._episode_text = ""
         self._time_active = False
         self._time_text = ""
+        self._cards_seen = 0
         self._cards_truncated = False
+        self._invalid_card_warned = False
         self._types_truncated = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -79,7 +82,7 @@ class _CatalogueCardParser(HTMLParser):
         classes = (attributes.get("class") or "").split()
 
         if tag == "div" and self._card is None and "as-carte" in classes:
-            if len(self.cards) >= _MAX_CARDS_PER_PAGE:
+            if self._cards_seen >= _MAX_CARDS_PER_PAGE:
                 if not self._cards_truncated:
                     self._cards_truncated = True
                     logger.warning(
@@ -88,6 +91,7 @@ class _CatalogueCardParser(HTMLParser):
                         _MAX_CARDS_PER_PAGE,
                     )
                 return
+            self._cards_seen += 1
             self._card = {
                 "url": attributes.get("data-url") or "",
                 "name": attributes.get("data-nom") or "",
@@ -193,7 +197,8 @@ class _CatalogueCardParser(HTMLParser):
             if self._div_depth == 0:
                 if self._card["name"] and self._card["url"]:
                     self.cards.append(self._card)
-                else:
+                elif not self._invalid_card_warned:
+                    self._invalid_card_warned = True
                     logger.warning(
                         "Skipping catalogue card without a usable name or "
                         "link (name=%r, data-url=%r)",
@@ -549,7 +554,7 @@ def _read_cached_site_url(cache_path: Path) -> str | None:
         if len(raw) > _MAX_CACHE_BYTES:
             return None
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
