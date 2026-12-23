@@ -21,7 +21,7 @@ from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.season import Season
 from anime_sama_api.site_http import SiteRequestError
 from anime_sama_api.top_level import AnimeSama, find_site_url
-from tests.helpers import make_sleep_recorder
+from tests.helpers import make_sleep_recorder, recording_client
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -47,18 +47,6 @@ HOMEPAGE = (
     '<span class="as-carte-temps">Aujourd&#039;hui \u00b7 17:20</span></div>'
     "</a></div></body></html>"
 )
-
-
-def recording_client(handler):
-    """MockTransport client recording every requested URL, in order."""
-    requested: list[str] = []
-
-    def recording(request):
-        requested.append(str(request.url))
-        return handler(request)
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
-    return client, requested
 
 
 def assert_no_cleartext(requested):

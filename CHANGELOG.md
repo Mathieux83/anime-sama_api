@@ -131,6 +131,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A deeply nested site-URL cache is now ignored instead of
+  crashing (revue 4 point 1): `json.loads` raised
+  `RecursionError` on a ~800 KiB nested array, which escaped
+  the cache reader. The catalogue card cap now counts seen
+  cards, not only kept ones, so 600 invalid cards no longer
+  each log a warning: invalid cards warn once per page and
+  the excess past 500 seen cards is truncated with the
+  existing single warning.
+- Season URL adoption no longer commits before parsing (revue 4
+  point 2): two languages redirected to another series whose pages
+  had no usable bdd data raised `EpisodeDataUnavailableError` yet
+  the other series URL was already adopted, breaking the "a failed
+  batch adopts nothing" contract. Adoption now runs only after
+  parsing and only usable (successfully parsed) pages vote, so an
+  unusable redirected page cannot move the season or complete
+  another language's concordance; legitimate adoption from usable
+  pages (pure origin change, concordant path change) is unchanged.
+- A `ban_players` entry written with a trailing DNS root dot
+  (`b.test.`) is now honored on every path (revue 4 point 5):
+  entries and URL hostnames were compared raw (lowercased only),
+  so `b.test.` never matched `https://b.test/...` -- sync, async
+  streaming and async with `prefer_players` alike, and a trailing
+  dot on the URL host bypassed a plain ban. Configured hosts and
+  URL hosts are now both normalized through `host_key` (case,
+  trailing root dot, IDNA); `prefer_players` entries get the same
+  normalization.
+- A download writing only an audio container yt-dlp plausibly
+  produces no longer reports failure (revue 4 point 5): `.m4b`,
+  `.oga`, `.ac3`, `.eac3`, `.dts`, `.aiff` and `.mp2` were missing
+  from the media allowlist, so a non-empty output with one of
+  those extensions counted as no output. Sidecars stay excluded.
+- README caching corrected (tour 4 vague 3 point 15):
+  `Catalogue.seasons()` does not cache its result: it reparses the
+  cached catalogue page on every call and returns new `Season`
+  objects, so a season's episode cache does not carry over between
+  `seasons()` calls. Only the page HTML is cached, and
+  `refresh=True` drops and refetches it.
 - Local config/cache reads are now bounded (tour 4 vague 3
   point 14): a 20 MiB `config.toml` or `last_site_url.json`
   used to be read whole (38-57 MiB peak). Both reads stop at
@@ -138,43 +175,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   contract (full streamed `.bak` backup, clean default,
   warning) and the site-URL cache is ignored. Normal files
   are unchanged.
-- `ban_players` entries are now normalized (stripped and
-  lowercased) on the async streaming path too (tour 4 vague 2
-  point 6): `aconsume_player()` without `prefer_players`
-  compared the raw entries against the lowercased URL hostname,
-  so a ban like ` B.TEST ` was silently ignored there while
-  the sync path and the async path with `prefer_players`
-  honored it. Bans are normalized once in
-  `iter_resolved_players`, matching `_sort_and_filter`.
-- A download no longer reports success when yt-dlp writes only a
-  non-media file (tour 4 vague 2 point 7): an `.html` error page,
-  a `.bin`/`.exe` blob or a `.txt` sidecar at the output name used
-  to count, because success only excluded known sidecars. Success
-  now requires a non-empty new/changed file whose extension is in
-  the media allowlist (extended with `.f4v` and other known
-  containers: `.3g2`, `.asf`, `.m2v`, `.mka`, `.mts`, `.rm`,
-  `.rmvb`, `.vob`, `.wma`), and sidecars stay excluded.
-- Merging episode names across languages is now linear (tour 4
-  vague 2 point 9): `Season._extend_episodes` rescanned and
-  re-sliced the remaining episodes for every new name, so 8 000
-  unmatched names took ~2.25 s despite the 10 000-name cap. It now
-  indexes the remaining positions per name, preserving order and
-  duplicate consumption exactly.
-- Fake markers in quoted `<script>` attributes no longer create
-  phantom seasons or episode names (tour 4 vague 2 point 10): the
-  whole-page script scanner ended the opening tag at the first
-  `>`, even inside a quoted attribute value, so
-  `data-x='>panneauAnime("Fake", ...)'` was read as JavaScript and
-  the real markers after the tag were swallowed by the dangling
-  quote. The opening-tag scan is now quote-aware for single- and
-  double-quoted attribute values (an apostrophe in an unquoted
-  value opens nothing), preserving real `panneauAnime` /
-  `resetListe` markers.
-- Cancelling playback (Ctrl+C) no longer orphans the external
-  player (tour 4 vague 2 point 11): the player is terminated,
-  killed after a 5 s grace delay if it ignores termination, and
-  waited for before the cancellation propagates; a second Ctrl+C
-  during cleanup does not abandon it.
 - Parsing collections are now capped (tour 4 vague 2 point 13): a
   trapped page inside the 10 MiB body cap could build 40 000
   catalogue cards, 40 000 `panneauAnime` season calls or 80 000
@@ -185,59 +185,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so the name/player mismatch stays detectable; excess
   `newSP`/`newSPF` calls are counted and warned with the counted
   total instead of being constructed or validated.
-- `LinkResolver.load()` no longer follows an https->http downgrade
-  (tour 4 vague 1 point 1): redirects are followed hop by hop
-  through `get_without_downgrade`, so a downgrade to a host already
-  reached over https -- including one laundered through another
-  host -- is refused before any cleartext (http) request is made,
-  instead of being adopted as `page_url` and sending the
-  `lien.php` token over http. A cross-host http target is still
-  allowed and adopted as a new origin.
-- Trapped pages no longer stall catalogue/season/site parsing
-  (tour 4 vague 1 point 2): the meta refresh, news,
-  correspondence, `clean_html` and VOSTFR flag regexes were
-  quadratic to cubic on unclosed/repeated markup (seconds on
-  tens of KiB) and are now bounded linear scanners / the
-  existing `HTMLParser` pass, with the same captures on
-  legitimate markup. One visible correction: a meta refresh
-  URL carrying an entity-encoded `&` is no longer truncated
-  at its semicolon.
-- Deeply nested JSON no longer escapes as `RecursionError`
-  (tour 4 vague 1 point 3): a trapped `epsN` array or link-API
-  payload with tens of thousands of nested brackets now raises
-  `LinkError`, like other malformed JSON, so `Season` isolates
-  the trapped language instead of failing the whole season.
-- The 10 MiB response-body cap now bounds decompression memory
-  (tour 4 vague 1 point 4): gzip/deflate bodies are decoded in
-  64 KiB pieces and the cap is checked before a piece is kept, so
-  a 50 MiB gzip body is refused peaking near the cap (10.3 MiB
-  measured) instead of expanding whole in memory first (116 MiB
-  peak measured before). Normal bodies, including raw deflate and
-  stacked encodings, are unchanged.
-- Season language batch no longer follows a lone redirect into
-  another series (tour 4 vague 1 point 5): every language page is
-  fetched from the season URL frozen at batch start, so one
-  language redirected to another series/season cannot steer the
-  languages still queued behind the concurrency limit, whatever
-  the completion timing. Adoption candidates are collected and
-  decided once, after the batch: a pure origin change (identical
-  parent path) is adopted, a path change only when at least two
-  languages agree on the same candidate, conflicting candidates
-  adopt nothing, and a failed batch adopts nothing. Assumed
-  contract: the redirected language's own page is still used for
-  that language (its players resolve against its final URL); only
-  the season URL adoption is refused.
-- JS page views no longer amplify memory ~35x (tour 4 vague 2
-  point 8): the comment-free/masked views were built from two
-  `list(source)` copies of 1-char strings, nested inside two more
-  page-sized lists for whole pages -- a 1 MiB page peaked at
-  35.1 MiB, extrapolating to ~335 MiB at the 10 MiB body cap.
-  Blanking is now recorded as merged spans in flat `array("I")`
-  pairs and each view rebuilt in 64 KiB chunks: the same page
-  peaks at 3.0 MiB, and 1 MiB of tiny strings (one span per
-  statement) at 5.0 MiB. Offsets, lengths, newline positions and
-  fake-marker masking (`epsN`/`epsJeton`/`panneauAnime` in strings,
-  comments, templates or page text) are unchanged.
 - `LinkResolver` no longer stampedes the link API or commits a
   half-loaded page (tour 4 vague 2 point 12): concurrent resolves
   of the same lien share one single-flight API call per
@@ -249,6 +196,97 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   old page instead of pairing a new URL with the old token/cache.
   Assumed contract: waiters share the leader's outcome, failure
   included; a resolve issued after that failure retries normally.
+- Cancelling playback (Ctrl+C) no longer orphans the external
+  player (tour 4 vague 2 point 11): the player is terminated,
+  killed after a 5 s grace delay if it ignores termination, and
+  waited for before the cancellation propagates; a second Ctrl+C
+  during cleanup does not abandon it.
+- Fake markers in quoted `<script>` attributes no longer create
+  phantom seasons or episode names (tour 4 vague 2 point 10): the
+  whole-page script scanner ended the opening tag at the first
+  `>`, even inside a quoted attribute value, so
+  `data-x='>panneauAnime("Fake", ...)'` was read as JavaScript and
+  the real markers after the tag were swallowed by the dangling
+  quote. The opening-tag scan is now quote-aware for single- and
+  double-quoted attribute values (an apostrophe in an unquoted
+  value opens nothing), preserving real `panneauAnime` /
+  `resetListe` markers.
+- Merging episode names across languages is now linear (tour 4
+  vague 2 point 9): `Season._extend_episodes` rescanned and
+  re-sliced the remaining episodes for every new name, so 8 000
+  unmatched names took ~2.25 s despite the 10 000-name cap. It now
+  indexes the remaining positions per name, preserving order and
+  duplicate consumption exactly.
+- JS page views no longer amplify memory ~35x (tour 4 vague 2
+  point 8): the comment-free/masked views were built from two
+  `list(source)` copies of 1-char strings, nested inside two more
+  page-sized lists for whole pages -- a 1 MiB page peaked at
+  35.1 MiB, extrapolating to ~335 MiB at the 10 MiB body cap.
+  Blanking is now recorded as merged spans in flat `array("I")`
+  pairs and each view rebuilt in 64 KiB chunks: the same page
+  peaks at 3.0 MiB, and 1 MiB of tiny strings (one span per
+  statement) at 5.0 MiB. Offsets, lengths, newline positions and
+  fake-marker masking (`epsN`/`epsJeton`/`panneauAnime` in strings,
+  comments, templates or page text) are unchanged.
+- A download no longer reports success when yt-dlp writes only a
+  non-media file (tour 4 vague 2 point 7): an `.html` error page,
+  a `.bin`/`.exe` blob or a `.txt` sidecar at the output name used
+  to count, because success only excluded known sidecars. Success
+  now requires a non-empty new/changed file whose extension is in
+  the media allowlist (extended with `.f4v` and other known
+  containers: `.3g2`, `.asf`, `.m2v`, `.mka`, `.mts`, `.rm`,
+  `.rmvb`, `.vob`, `.wma`), and sidecars stay excluded.
+- `ban_players` entries are now normalized (stripped and
+  lowercased) on the async streaming path too (tour 4 vague 2
+  point 6): `aconsume_player()` without `prefer_players`
+  compared the raw entries against the lowercased URL hostname,
+  so a ban like ` B.TEST ` was silently ignored there while
+  the sync path and the async path with `prefer_players`
+  honored it. Bans are normalized once in
+  `iter_resolved_players`, matching `_sort_and_filter`.
+- Season language batch no longer follows a lone redirect into
+  another series (tour 4 vague 1 point 5): every language page is
+  fetched from the season URL frozen at batch start, so one
+  language redirected to another series/season cannot steer the
+  languages still queued behind the concurrency limit, whatever
+  the completion timing. Adoption candidates are collected and
+  decided once, after the batch: a pure origin change (identical
+  parent path) is adopted, a path change only when at least two
+  usable languages agree on the same candidate, conflicting
+  candidates adopt nothing, and a failed batch adopts nothing
+  (only usable pages vote; see revue 4 point 2 above). Assumed
+  contract: the redirected language's own page is still used for
+  that language (its players resolve against its final URL); only
+  the season URL adoption is refused.
+- The 10 MiB response-body cap now bounds decompression memory
+  (tour 4 vague 1 point 4): gzip/deflate bodies are decoded in
+  64 KiB pieces and the cap is checked before a piece is kept, so
+  a 50 MiB gzip body is refused peaking near the cap (10.3 MiB
+  measured) instead of expanding whole in memory first (116 MiB
+  peak measured before). Normal bodies, including raw deflate and
+  stacked encodings, are unchanged.
+- Deeply nested JSON no longer escapes as `RecursionError`
+  (tour 4 vague 1 point 3): a trapped `epsN` array or link-API
+  payload with tens of thousands of nested brackets now raises
+  `LinkError`, like other malformed JSON, so `Season` isolates
+  the trapped language instead of failing the whole season.
+- Trapped pages no longer stall catalogue/season/site parsing
+  (tour 4 vague 1 point 2): the meta refresh, news,
+  correspondence, `clean_html` and VOSTFR flag regexes were
+  quadratic to cubic on unclosed/repeated markup (seconds on
+  tens of KiB) and are now bounded linear scanners / the
+  existing `HTMLParser` pass, with the same captures on
+  legitimate markup. One visible correction: a meta refresh
+  URL carrying an entity-encoded `&` is no longer truncated
+  at its semicolon.
+- `LinkResolver.load()` no longer follows an https->http downgrade
+  (tour 4 vague 1 point 1): redirects are followed hop by hop
+  through `get_without_downgrade`, so a downgrade to a host already
+  reached over https -- including one laundered through another
+  host -- is refused before any cleartext (http) request is made,
+  instead of being adopted as `page_url` and sending the
+  `lien.php` token over http. A cross-host http target is still
+  allowed and adopted as a new origin.
 - Display/example polish (tour 3 vague 3 point 14): `fancy_name`
   no longer ends with a space when only VOSTFR is present
   (episode and new-episode release), catalogue flags follow the

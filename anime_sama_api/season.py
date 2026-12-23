@@ -242,9 +242,10 @@ class Season(OwnedClientMixin):
         legitimate domain-migration case; a path change (another
         series/season) is adopted only when at least two languages
         independently agree on the same candidate. Adoption runs
-        once, after the whole batch, so completion timing can never
-        change which URLs the batch itself requests, and a failed
-        batch adopts nothing.
+        once, after the whole batch has been parsed, so completion
+        timing can never change which URLs the batch itself
+        requests. Only usable (successfully parsed) pages vote, and
+        a failed batch adopts nothing.
         """
         moved = [candidate for candidate in candidates if candidate != base_url]
         if not moved or len(set(moved)) != 1:
@@ -314,9 +315,11 @@ class Season(OwnedClientMixin):
         pages are copies: mutating them does not corrupt the cache.
         Redirects never steer the batch: every language is fetched
         from the season URL as it stood when the batch started, and
-        the season URL moves afterwards only for a pure origin
-        change, or a path change at least two languages agree on
-        (see ``_adopt_batch_url``).
+        the season URL moves afterwards -- once usable pages have
+        parsed -- only for a pure origin change, or a path change
+        at least two usable languages agree on (see
+        ``_adopt_batch_url``). A batch with no usable page adopts
+        nothing.
         """
         pages, _rows = await self._load_pages(refresh=refresh)
         return [replace(page) for page in pages]
@@ -377,19 +380,15 @@ class Season(OwnedClientMixin):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        # The batch is complete: collect each language's adoption
-        # candidate in LangId order and decide once, deterministically.
-        candidates = [
-            candidate
-            for lang_id, response in zip(lang_ids, responses)
-            if response is not None
-            and (candidate := self._adoption_candidate(response, lang_id)) is not None
-        ]
-        self._adopt_batch_url(base_url, candidates)
+        # Parse first, adopt afterwards: only a usable page votes
+        # for moving the season URL, in LangId order, so a batch
+        # whose pages are all unusable (or whose redirected pages
+        # are) can never commit the adoption before failing.
+        candidates: list[str] = []
         for lang_id, response in zip(lang_ids, responses):
             if response is None:
                 continue
-            page_url = self._page_url(lang_id)
+            page_url = self._page_url(lang_id, base_url)
             try:
                 data = parse_page(response.text)
             except LinkError as exc:
@@ -410,11 +409,14 @@ class Season(OwnedClientMixin):
             resolver.data = data
             rows[lang_id] = self._build_deferred_rows(data, resolver)
             pages.append(SeasonLangPage(lang_id=lang_id, html=response.text))
+            if (candidate := self._adoption_candidate(response, lang_id)) is not None:
+                candidates.append(candidate)
         self._map_vostfr_flag_to_missing_language(pages, rows)
         if not pages:
             raise EpisodeDataUnavailableError(
                 "No page with usable bdd data: " + self.url
             )
+        self._adopt_batch_url(base_url, candidates)
         return pages, rows
 
     def _unsupported_episode_format(
