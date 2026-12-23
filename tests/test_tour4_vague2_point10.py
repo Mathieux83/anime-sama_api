@@ -1,6 +1,6 @@
 """Tour 4 vague 2 point 10: fake markers in quoted script attributes.
 
-``_page_js_views`` ended the opening ``<script ...>`` tag at the first
+``page_js_views`` ended the opening ``<script ...>`` tag at the first
 ``>``, even inside a quoted attribute value, so the rest of the
 attribute was read as JavaScript: ``<script data-x='>panneauAnime
 ("Fake", "saison9/vostfr");'>`` created a phantom season and a
@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from anime_sama_api.catalogue import Catalogue
-from anime_sama_api.link_resolver import _page_js_views
+from anime_sama_api.link_resolver import page_js_views
 from anime_sama_api.season import Season, SeasonLangPage
 
 
@@ -82,7 +82,7 @@ async def test_reset_liste_in_double_quoted_attribute_ignored():
     ],
 )
 def test_quoted_attribute_gt_does_not_start_script_content(page):
-    clean, masked = _page_js_views(page)
+    clean, masked = page_js_views(page)
     assert len(clean) == len(masked) == len(page)
     assert "fake" not in clean
     assert "var real = 2;" in clean
@@ -100,7 +100,7 @@ def test_quoted_attribute_gt_does_not_start_script_content(page):
     ],
 )
 def test_unquoted_attribute_quotes_stay_inert(page):
-    clean, _ = _page_js_views(page)
+    clean, _ = page_js_views(page)
     assert "var real = 2;" in clean
 
 
@@ -112,6 +112,6 @@ def test_unquoted_attribute_quotes_stay_inert(page):
     ],
 )
 def test_unterminated_quoted_attribute_yields_no_content(page):
-    clean, masked = _page_js_views(page)
+    clean, masked = page_js_views(page)
     assert clean.strip() == ""
     assert masked.strip() == ""

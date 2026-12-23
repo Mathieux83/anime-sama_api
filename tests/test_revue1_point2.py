@@ -1,6 +1,6 @@
 """Revue 1 point 2: URLs in errors/logs must never leak secrets.
 
-``_safe_url`` stripped the query/fragment but kept userinfo, and a
+``safe_url`` stripped the query/fragment but kept userinfo, and a
 malformed IPv6 ``Location`` made it raise ``ValueError`` while building
 the error. The episode/downloader/internal-player logs printed whole
 player URLs (query token included).
@@ -27,17 +27,17 @@ SAFE_URL = "https://player.example:8443/video"
 
 
 def test_safe_url_strips_userinfo_query_and_fragment():
-    assert site_http._safe_url(SECRET_URL) == SAFE_URL
+    assert site_http.safe_url(SECRET_URL) == SAFE_URL
 
 
 def test_safe_url_keeps_valid_ipv6_host_and_port():
     url = "https://user:s3cret@[2001:db8::1]:8443/video?token=abc123#frag"
-    assert site_http._safe_url(url) == "https://[2001:db8::1]:8443/video"
+    assert site_http.safe_url(url) == "https://[2001:db8::1]:8443/video"
 
 
 def test_safe_url_tolerates_malformed_ipv6_and_bad_port():
-    assert site_http._safe_url("https://[::1/video?token=abc123") == "<invalid URL>"
-    assert site_http._safe_url("https://player.example:99999/video") == "<invalid URL>"
+    assert site_http.safe_url("https://[::1/video?token=abc123") == "<invalid URL>"
+    assert site_http.safe_url("https://player.example:99999/video") == "<invalid URL>"
 
 
 def test_error_for_response_redacts_userinfo_and_survives_bad_ipv6_location():

@@ -18,17 +18,17 @@ from .link_resolver import (
     LinkResolver,
     PageData,
     RateLimitedError,
-    _bounded_field,
-    _page_js_views,
+    bounded_field,
+    page_js_views,
     parse_page,
 )
 from .site_http import (
     OwnedClientMixin,
-    _safe_url,
     error_for_response,
     get_without_downgrade,
     is_redirect_status,
     make_internal_client,
+    safe_url,
 )
 from .utils import parse_http_url, remove_some_js_comments
 
@@ -90,7 +90,7 @@ def _vostfr_flag(page: str) -> str:
     return ""
 
 
-def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
+def validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # Validate a catalogue/season page URL on top of the shared
     # parse_http_url rules (absolute http(s), host, no userinfo, no
     # whitespace/control/backslash, no dot segments, bracketed IPv6
@@ -103,7 +103,7 @@ def _validated_page_url(url: str, owner: str) -> tuple[str, str, list[str]]:
     # before any client is created. Returns (url with trailing
     # slash, site_url, segments).
     error = ValueError(
-        f"Invalid {owner} URL {_safe_url(url)!r}: expected an "
+        f"Invalid {owner} URL {safe_url(url)!r}: expected an "
         "absolute http(s) URL with a host and a non-empty page "
         "path, without userinfo, dot segments, query or fragment, "
         "e.g. 'https://example.test/catalogue/<series>/'.",
@@ -152,7 +152,7 @@ class Season(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.url, self.site_url, segments = _validated_page_url(url, "Season")
+        self.url, self.site_url, segments = validated_page_url(url, "Season")
         self.name = name or segments[-1]
         self.series_name = series_name or (segments[-2] if len(segments) > 1 else "")
         self._init_client(client)
@@ -190,7 +190,7 @@ class Season(OwnedClientMixin):
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "not provided")
             raise RateLimitedError(
-                "Rate limited while loading HTML. Retry-After: " + _bounded_field(delay)
+                "Rate limited while loading HTML. Retry-After: " + bounded_field(delay)
             )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
@@ -226,7 +226,7 @@ class Season(OwnedClientMixin):
             return None
         candidate = f"{final.scheme}://{final.netloc}/{'/'.join(segments[:-1])}/"
         try:
-            normalized, _site_url, _segments = _validated_page_url(candidate, "Season")
+            normalized, _site_url, _segments = validated_page_url(candidate, "Season")
         except ValueError:
             return None
         return normalized
@@ -262,7 +262,7 @@ class Season(OwnedClientMixin):
             base.netloc,
         )
         if len(moved) >= 2 or (origin_changed and same_path):
-            self.url, self.site_url, _ = _validated_page_url(candidate, "Season")
+            self.url, self.site_url, _ = validated_page_url(candidate, "Season")
 
     @staticmethod
     def _build_deferred_rows(
@@ -649,7 +649,7 @@ class Season(OwnedClientMixin):
         # comment or a string is blanked there, so it cannot win
         # as the last match); split the calls from the
         # comment-free view at the same offset.
-        clean, masked = _page_js_views(html)
+        clean, masked = page_js_views(html)
         starts = [
             match.end() for match in re.finditer(r"resetListe\(\); *[\n\r]+\t*", masked)
         ]

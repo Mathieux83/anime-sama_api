@@ -25,18 +25,18 @@ from .catalogue import Catalogue, Type
 from .langs import Lang, flagid2lang, flags
 from .site_http import (
     OwnedClientMixin,
+    RedirectRefusedError,
     SiteRequestError,
-    _host_key,
-    _is_http_downgrade,
-    _netloc,
-    _RedirectRefusedError,
-    _safe_url,
     error_for_response,
     get_without_downgrade,
+    host_key,
+    is_http_downgrade,
     is_redirect_status,
     make_internal_client,
+    safe_netloc,
+    safe_url,
 )
-from .utils import _atomic_write_bytes, is_literal, parse_http_url
+from .utils import atomic_write_bytes, is_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +198,7 @@ class _CatalogueCardParser(HTMLParser):
                         "Skipping catalogue card without a usable name or "
                         "link (name=%r, data-url=%r)",
                         self._card["name"] or None,
-                        _safe_url(self._card["url"]) if self._card["url"] else None,
+                        safe_url(self._card["url"]) if self._card["url"] else None,
                     )
                 self._card = None
 
@@ -358,7 +358,7 @@ def _checked_types(values: Iterable[Any], url: str) -> list[Type]:
         logger.warning(
             "Error while parsing '%s'. Please report this with URL: %s",
             value,
-            _safe_url(url),
+            safe_url(url),
         )
 
     return [t for t in values if is_literal(t, Type, warn)]
@@ -370,7 +370,7 @@ def _origin(url: str) -> str | None:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or parsed.hostname is None:
             return None
-        return f"{parsed.scheme}://{_netloc(parsed.hostname, parsed.port)}/"
+        return f"{parsed.scheme}://{safe_netloc(parsed.hostname, parsed.port)}/"
     except ValueError:
         return None
 
@@ -393,7 +393,7 @@ async def _get_without_downgrade(
         return await get_without_downgrade(
             client, url, sleep=sleep, https_hosts=https_hosts
         )
-    except _RedirectRefusedError as exc:
+    except RedirectRefusedError as exc:
         logger.warning("find_site_url: %s", exc)
         return None
 
@@ -485,13 +485,13 @@ async def _resolve_site_url_via_provider(
     url = provider_url
     for _ in range(6):
         if url in visited:
-            logger.warning("find_site_url: redirect cycle at %s", _safe_url(url))
+            logger.warning("find_site_url: redirect cycle at %s", safe_url(url))
             return None, False
         visited.add(url)
         try:
             response = await _get_without_downgrade(client, url, sleep, https_hosts)
         except SiteRequestError as exc:
-            logger.warning("find_site_url: cannot reach %s (%s)", _safe_url(url), exc)
+            logger.warning("find_site_url: cannot reach %s (%s)", safe_url(url), exc)
             return None, False
         if response is None:
             return None, False
@@ -502,7 +502,7 @@ async def _resolve_site_url_via_provider(
         if final_url != url:
             if final_url in visited:
                 logger.warning(
-                    "find_site_url: redirect cycle at %s", _safe_url(final_url)
+                    "find_site_url: redirect cycle at %s", safe_url(final_url)
                 )
                 return None, False
             visited.add(final_url)
@@ -518,16 +518,16 @@ async def _resolve_site_url_via_provider(
         # The fragment only carries browser localStorage data on the
         # transfer page; the API never needs it.
         next_url = next_url.split("#", 1)[0]
-        if _is_http_downgrade(next_url, https_hosts):
+        if is_http_downgrade(next_url, https_hosts):
             logger.warning(
                 "find_site_url: refusing https->http downgrade to %s",
-                _safe_url(next_url),
+                safe_url(next_url),
             )
             return None, False
         if next_url == final_url:
             return None, False
         url = next_url
-    logger.warning("find_site_url: too many hops from %s", _safe_url(provider_url))
+    logger.warning("find_site_url: too many hops from %s", safe_url(provider_url))
     return None, False
 
 
@@ -537,9 +537,18 @@ def _site_url_cache_path(cache_path: str | Path | None) -> Path:
     return Path(user_cache_dir("anime-sama_api")) / "last_site_url.json"
 
 
+# Read cap (audit tour 4 point 14): the cache holds one URL;
+# past 1 MiB it is ignored instead of being read whole.
+_MAX_CACHE_BYTES = 1024 * 1024
+
+
 def _read_cached_site_url(cache_path: Path) -> str | None:
     try:
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        with cache_path.open("rb") as handle:
+            raw = handle.read(_MAX_CACHE_BYTES + 1)
+        if len(raw) > _MAX_CACHE_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -558,7 +567,7 @@ def _write_site_url_cache(cache_path: Path, origin: str) -> None:
             "resolved_at": datetime.now(UTC).isoformat(),
         }
         data = json.dumps(payload).encode("utf-8")
-        _atomic_write_bytes(cache_path, data)
+        atomic_write_bytes(cache_path, data)
     except OSError as exc:
         logger.warning("find_site_url: cannot write cache %s (%s)", cache_path, exc)
 
@@ -577,7 +586,7 @@ async def _validated_cached_site_url(
     except SiteRequestError as exc:
         logger.warning(
             "find_site_url: cached URL %s unreachable (%s)",
-            _safe_url(cached),
+            safe_url(cached),
             exc,
         )
         return None
@@ -597,7 +606,7 @@ async def _validated_cached_site_url(
         return origin
     logger.warning(
         "find_site_url: cached URL %s is no longer the homepage",
-        _safe_url(cached),
+        safe_url(cached),
     )
     return None
 
@@ -735,7 +744,7 @@ class AnimeSama(OwnedClientMixin):
         parts = parse_http_url(site_url)
         if parts is None or parts.query or parts.fragment:
             raise ValueError(
-                f"Invalid AnimeSama site URL {_safe_url(site_url)!r}: "
+                f"Invalid AnimeSama site URL {safe_url(site_url)!r}: "
                 "expected an absolute http(s) URL with a host, without "
                 "userinfo, dot segments, query or fragment, e.g. "
                 "'https://example.test/'."
@@ -772,10 +781,10 @@ class AnimeSama(OwnedClientMixin):
             return self.site_url
         https_hosts: set[str] = set()
         if urlparse(self.site_url).scheme == "https":
-            host = _host_key(self.site_url)
+            host = host_key(self.site_url)
             if host is not None:
                 https_hosts.add(host)
-        if _is_http_downgrade(final_url, https_hosts):
+        if is_http_downgrade(final_url, https_hosts):
             return self.site_url
         if site_root:
             prefix = urlparse(self.site_url).path or "/"
@@ -828,18 +837,18 @@ class AnimeSama(OwnedClientMixin):
                 parsed = urlparse(url)
             except ValueError:
                 logger.warning(
-                    "search: skipping invalid card %r", _safe_url(card["url"])
+                    "search: skipping invalid card %r", safe_url(card["url"])
                 )
                 continue
             if _origin_key(parsed) not in allowed_origins:
-                logger.warning("search: skipping cross-origin card %r", _safe_url(url))
+                logger.warning("search: skipping cross-origin card %r", safe_url(url))
                 continue
 
             image_url = _resolved_image_url(base, card["image_url"])
             if image_url is None:
                 logger.warning(
                     "search: skipping card with invalid image URL %r",
-                    _safe_url(card["image_url"]),
+                    safe_url(card["image_url"]),
                 )
                 continue
 
@@ -856,7 +865,7 @@ class AnimeSama(OwnedClientMixin):
                 )
             except ValueError:
                 logger.warning(
-                    "search: skipping invalid card %r", _safe_url(card["url"])
+                    "search: skipping invalid card %r", safe_url(card["url"])
                 )
                 continue
             yield catalogue
@@ -890,7 +899,7 @@ class AnimeSama(OwnedClientMixin):
             ):
                 logger.warning(
                     "new_episodes: skipping unreadable homepage card '%s'",
-                    card["name"] or _safe_url(page_href) or "?",
+                    card["name"] or safe_url(page_href) or "?",
                 )
                 continue
 
@@ -899,14 +908,14 @@ class AnimeSama(OwnedClientMixin):
             except ValueError:
                 logger.warning(
                     "new_episodes: skipping invalid homepage card %r",
-                    _safe_url(page_href),
+                    safe_url(page_href),
                 )
                 continue
             page_parts = parse_http_url(page_url)
             if page_parts is None or _origin_key(page_parts) not in allowed_origins:
                 logger.warning(
                     "new_episodes: skipping invalid or cross-origin page URL %r",
-                    _safe_url(page_url),
+                    safe_url(page_url),
                 )
                 continue
             # Strip query and fragment: tracking parameters would
@@ -918,7 +927,7 @@ class AnimeSama(OwnedClientMixin):
             if image_url is None:
                 logger.warning(
                     "new_episodes: skipping card with invalid image URL %r",
-                    _safe_url(card["image_url"]),
+                    safe_url(card["image_url"]),
                 )
                 continue
 

@@ -3,7 +3,7 @@
 ``_error_detail`` only stripped the query with a regex, so a transport
 error embedding ``https://user:pass@host/...`` leaked the password.
 It must go through the full URL redaction (userinfo, query and
-fragment stripped), like ``_redact_urls``.
+fragment stripped), like ``redact_urls``.
 
 Assumed contract (documented, not over-promised): path segments are
 kept as-is. A signed URL carrying its token in a path segment stays
@@ -51,7 +51,7 @@ def test_path_segments_are_kept_documented_contract():
     # Signed-URL token in a path segment: kept by design (see module
     # docstring and CHANGELOG), only userinfo/query/fragment go.
     url = "https://player.example/fake-path-token-9/video.mp4?j=fake-query-9"
-    assert site_http._safe_url(url) == (
+    assert site_http.safe_url(url) == (
         "https://player.example/fake-path-token-9/video.mp4"
     )
     detail = site_http._error_detail(httpx.ConnectError(f"failed {url}"))
