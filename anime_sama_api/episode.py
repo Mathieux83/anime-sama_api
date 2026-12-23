@@ -218,9 +218,12 @@ class Episode:
     @property
     def fancy_name(self) -> str:
         """The name followed by flag emoji for non-VOSTFR languages."""
-        return f"{self._name.lstrip()} " + " ".join(
-            flags[lang] for lang in self.languages.availables if lang != "VOSTFR"
-        )
+        return (
+            f"{self._name.lstrip()} "
+            + " ".join(
+                flags[lang] for lang in self.languages.availables if lang != "VOSTFR"
+            )
+        ).rstrip()
 
     @property
     def season_number(self) -> int:

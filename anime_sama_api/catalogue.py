@@ -504,7 +504,7 @@ class Catalogue(OwnedClientMixin):
         # added after construction is a clear error, not a KeyError.
         _raise_for_unknown_languages(self.languages)
         names = [""] + list(self.alternative_names) if self.alternative_names else []
-        return f"{self.name}{' - '.join(names)} {' '.join(flags[lang] for lang in self.languages if lang != 'VOSTFR')}".rstrip()
+        return f"{self.name}{' - '.join(names)} {' '.join(flags[lang] for lang in sorted(self.languages, key=get_args(Lang).index) if lang != 'VOSTFR')}".rstrip()
 
     def __repr__(self) -> str:
         return f"Catalogue({self.url!r}, {self.name!r})"

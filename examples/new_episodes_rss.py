@@ -31,7 +31,17 @@ def enclosure(image_url: str) -> str:
         return ""
     if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
         return ""
-    return f'<enclosure url="{xml_text(url)}" length="0" type="image/jpeg"/>\n'
+    # The byte length is unknown here: omit it rather than fabricate
+    # length="0"; the type comes from the extension, or is omitted.
+    suffix = parts.path.rsplit("/", 1)[-1].rpartition(".")[2].lower()
+    mime = {
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "png": "image/png",
+        "webp": "image/webp",
+    }.get(suffix)
+    type_attr = f' type="{mime}"' if mime else ""
+    return f'<enclosure url="{xml_text(url)}"{type_attr}/>\n'
 
 
 async def main() -> None:
@@ -46,7 +56,8 @@ async def main() -> None:
     print(
         f'<rss version="2.0">\n<channel>\n'
         f"<title>{xml_text(url)} new episodes</title>\n"
-        f"<link>{xml_text(url)}/</link>\n"
+        # find_site_url() already ends with "/": keep exactly one.
+        f"<link>{xml_text(url.rstrip('/'))}/</link>\n"
         f"<lastBuildDate>{format_datetime(datetime.now(UTC))}</lastBuildDate>\n"
     )
 

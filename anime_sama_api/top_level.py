@@ -27,6 +27,7 @@ from .langs import Lang, flagid2lang, flags
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
+    _netloc,
     _safe_url,
     error_for_response,
     get_with_retries,
@@ -319,20 +320,14 @@ def _checked_types(values: Iterable[Any], url: str) -> list[Type]:
 
 
 def _origin(url: str) -> str | None:
-    # Rebuild from hostname/port only: the netloc may carry userinfo,
-    # which must never reach the returned origin or the on-disk cache.
     # A malformed IPv6 host or bad port yields None, not a raise.
     try:
         parsed = urlparse(url)
-        hostname = parsed.hostname
-        port = parsed.port
+        if parsed.scheme not in ("http", "https") or parsed.hostname is None:
+            return None
+        return f"{parsed.scheme}://{_netloc(parsed.hostname, parsed.port)}/"
     except ValueError:
         return None
-    if parsed.scheme not in ("http", "https") or hostname is None:
-        return None
-    host = f"[{hostname}]" if ":" in hostname else hostname
-    netloc = host if port is None else f"{host}:{port}"
-    return f"{parsed.scheme}://{netloc}/"
 
 
 def _host_key(url: str) -> str | None:
@@ -685,12 +680,13 @@ class EpisodeRelease:
     def fancy_name(self) -> str:
         return (
             f"{self.series_name} - {self.episode_name} {flags.get(self.language, '')}"
-        )
+        ).rstrip()
 
 
-def _origin_key(
-    parts: ParseResult | SplitResult,
-) -> tuple[str, str | None, int | None] | None:
+_OriginKey = tuple[str, str | None, int | None] | None
+
+
+def _origin_key(parts: ParseResult | SplitResult) -> _OriginKey:
     """Origin identity: scheme, hostname and effective port.
 
     An explicit default port (``:443``/``:80``) is the same origin
@@ -837,20 +833,18 @@ class AnimeSama(OwnedClientMixin):
 
         return "", base_url
 
+    def _allowed_origins(self, base: str) -> set[_OriginKey]:
+        # Relative cards resolve against the base (final response
+        # URL); absolute cards on the site or base origin are same-site.
+        return {_origin_key(urlparse(self.site_url)), _origin_key(urlparse(base))}
+
     def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
         yield from self._yield_catalogues_from_base(html, self.site_url)
 
     def _yield_catalogues_from_base(self, html: str, base: str) -> Generator[Catalogue]:
         parser = _CatalogueCardParser()
         parser.feed(html)
-        site = urlparse(self.site_url)
-        # Relative cards resolve against the base (the final
-        # response URL, site-root form for search); an absolute
-        # card on either the site origin or the base origin is
-        # same-site, anything else is not. Origin identity keeps
-        # the effective port, and root-relative cards keep the
-        # base path prefix.
-        allowed_origins = {_origin_key(site), _origin_key(urlparse(base))}
+        allowed_origins = self._allowed_origins(base)
         for card in parser.cards:
             try:
                 url = _resolve_card_url(base, card["url"])
@@ -900,8 +894,7 @@ class AnimeSama(OwnedClientMixin):
         parser = _CatalogueCardParser()
         parser.feed(html)
         base = base_url or self.site_url
-        site = urlparse(self.site_url)
-        allowed_origins = {_origin_key(site), _origin_key(urlparse(base))}
+        allowed_origins = self._allowed_origins(base)
 
         for card in parser.cards:
             page_href = card["page_url"]
