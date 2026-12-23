@@ -45,6 +45,7 @@ from ..episode import (
 from ..langs import Lang
 from ..link_resolver import LinkError, RateLimitedError, validate_url
 from ..site_http import _safe_url
+from ..utils import _decoded_traversal
 from .config import PlayersConfig
 from .error_handling import reaction_to, ydl_log_filter
 
@@ -180,9 +181,15 @@ def sanitize_path_segment(segment: str) -> str:
     as a file or directory name.
 
     Site-provided names are untrusted: separators, ``..`` traversals,
-    control characters and Windows-reserved device names are neutralized
-    so the produced file always stays inside the target directory.
+    control characters, percent-encoded traversals/separators and
+    Windows-reserved device names are neutralized so the produced
+    file always stays inside the target directory.
     """
+    traversal = _decoded_traversal(segment)
+    if traversal is not None:
+        # Clean the decoded form ("../etc" -> "__etc"); dropping any
+        # remaining "%" keeps a too-deeply-encoded name inert.
+        segment = traversal.replace("%", "_")
     # Unicode category Cc covers the C0 controls, DEL and the C1
     # controls (U+0080-U+009F).
     cleaned = "".join(
@@ -224,9 +231,21 @@ def _episode_full_path(
     Defence in depth behind the config validation: whatever template
     a caller passes, the resolved final path must stay strictly
     inside ``path`` (the download_path), symlinks included, or
-    ValueError is raised before yt-dlp sees it. A normal template
-    returns exactly the joined path it returned before, unresolved.
+    Percent-encoded traversal/separator template segments are
+    refused too. ValueError is raised before yt-dlp sees it. A normal
+    template returns exactly the joined path it returned before,
+    unresolved.
     """
+    error = ValueError(
+        f"Invalid episode_path {episode_path!r}: the episode would be "
+        f"written outside download_path {str(path)!r}; episode_path "
+        "must be a relative path inside download_path"
+    )
+    if any(
+        segment != "." and _decoded_traversal(segment) is not None
+        for segment in episode_path.replace("\\", "/").split("/")
+    ):
+        raise error
     full_path = (
         path
         / episode_path.format(
@@ -239,11 +258,7 @@ def _episode_full_path(
     download_path = path.expanduser().resolve()
     resolved = full_path.resolve()
     if resolved == download_path or not resolved.is_relative_to(download_path):
-        raise ValueError(
-            f"Invalid episode_path {episode_path!r}: the episode would be "
-            f"written outside download_path {str(path)!r}; episode_path "
-            "must be a relative path inside download_path"
-        )
+        raise error
     return full_path
 
 
