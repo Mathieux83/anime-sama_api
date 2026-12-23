@@ -13,6 +13,7 @@ from httpx import HTTPError
 from .langs import Lang, LangId, flags, id2lang, lang2ids
 from .link_resolver import LinkError, LinkResolver, RateLimitedError, validate_url
 from .site_http import _safe_url
+from .utils import _bounded_int
 
 logger = logging.getLogger(__name__)
 
@@ -190,9 +191,11 @@ class Episode:
 
     @property
     def season_number(self) -> int:
-        """The first number in the season name, or 0 when there is none."""
+        """The first number in the season name, or 0 when absent/absurd."""
         match_season_number = re.search("\\d+", self.season_name)
-        return int(match_season_number.group(0)) if match_season_number else 0
+        if match_season_number is None:
+            return 0
+        return _bounded_int(match_season_number.group(0)) or 0
 
     @property
     def long_name(self) -> str:
