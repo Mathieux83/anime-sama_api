@@ -14,7 +14,7 @@ import pytest
 
 from anime_sama_api.link_resolver import LinkResolver
 from anime_sama_api.site_http import SiteRequestError
-from tests.helpers import make_sleep_recorder
+from tests.helpers import make_sleep_recorder, recording_client
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -23,18 +23,6 @@ PAGE_HTML = (
     '<script data-source="bdd">var eps1 = ["lien:101"];'
     'var epsJeton = "fixture-token"; var epsOrdreFinal = true;</script>'
 )
-
-
-def recording_client(handler):
-    """MockTransport client recording every requested URL, in order."""
-    requested: list[str] = []
-
-    def recording(request):
-        requested.append(str(request.url))
-        return handler(request)
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(recording))
-    return client, requested
 
 
 def assert_no_cleartext(requested):
