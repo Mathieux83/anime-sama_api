@@ -15,19 +15,12 @@ import time
 import httpx
 import pytest
 
-from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.season import Season
 from anime_sama_api.top_level import _next_url
 from anime_sama_api.utils import clean_html
+from tests.helpers import _catalogue
 
 LIMIT_S = 1.0
-
-
-def _catalogue(page: str) -> tuple[Catalogue, httpx.AsyncClient]:
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=page))
-    client = httpx.AsyncClient(transport=transport)
-    catalogue = Catalogue("https://example.test/catalogue/one/", client=client)
-    return catalogue, client
 
 
 def _response(text: str) -> httpx.Response:

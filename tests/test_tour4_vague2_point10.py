@@ -11,37 +11,10 @@ quote-aware (single and double quotes, only as attribute values);
 real markers after the tag are preserved.
 """
 
-import httpx
 import pytest
 
-from anime_sama_api.catalogue import Catalogue
 from anime_sama_api.link_resolver import page_js_views
-from anime_sama_api.season import Season, SeasonLangPage
-
-
-async def _seasons(page: str):
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, text=page))
-    async with httpx.AsyncClient(transport=transport) as client:
-        catalogue = Catalogue(
-            "https://example.test/catalogue/alpha/", name="Alpha", client=client
-        )
-        return await catalogue.seasons()
-
-
-async def _names(html: str):
-    transport = httpx.MockTransport(lambda r: httpx.Response(404))
-    async with httpx.AsyncClient(transport=transport) as client:
-        season = Season(
-            "https://example.test/catalogue/alpha/saison1/",
-            name="saison1",
-            series_name="Alpha",
-            client=client,
-        )
-        return season._get_episodes_names(
-            SeasonLangPage(lang_id="vostfr", html=html),
-            number_of_episodes=2,
-            number_of_episodes_max=2,
-        )
+from tests.helpers import _names, _seasons
 
 
 async def test_panneau_anime_in_single_quoted_attribute_ignored():
