@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
@@ -15,19 +16,41 @@ from .link_resolver import LinkError, LinkResolver, RateLimitedError, validate_u
 logger = logging.getLogger(__name__)
 
 
+def _rewrite_vidmoly_host(url: str) -> str:
+    """Rewrite an exact ``vidmoly.to`` hostname to ``vidmoly.net`` only."""
+    # Replace only the hostname slice of the authority: userinfo, port,
+    # path, query and fragment stay byte for byte, and a vidmoly.to
+    # anywhere else (or inside a longer hostname) is left untouched.
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if parts.hostname != "vidmoly.to":
+        return url
+    authority_start = url.index("//") + 2
+    authority_end = authority_start + len(parts.netloc)
+    host_start = authority_start
+    if "@" in parts.netloc:
+        host_start = url.rindex("@", authority_start, authority_end) + 1
+    host_end = host_start + len("vidmoly.to")
+    if url[host_start:host_end].lower() != "vidmoly.to":
+        return url
+    return url[:host_start] + "vidmoly.net" + url[host_end:]
+
+
 class Players(list[str]):
     """A list of direct player URLs for one language.
 
-    The first two URLs are swapped on construction and
-    ``vidmoly.to`` hosts are rewritten to ``vidmoly.net``.
+    The first two URLs are swapped on construction and an exact
+    ``vidmoly.to`` hostname is rewritten to ``vidmoly.net``.
     """
 
     def __init__(self, players: Iterable[str] = ()) -> None:
         super().__init__(players)
         self._resolver: LinkResolver | None = None
         self.swap_players()
-        for index, _ in enumerate(self):
-            self[index] = self[index].replace("vidmoly.to", "vidmoly.net")
+        for index, url in enumerate(self):
+            self[index] = _rewrite_vidmoly_host(url)
 
     @property
     def resolver(self) -> LinkResolver | None:
@@ -89,11 +112,16 @@ def _sort_and_filter(
 class Languages(dict[LangId, Players]):
     """Player lists keyed by site language ID (``LangId``).
 
-    An empty mapping logs a "No player available" warning.
+    Unknown language IDs are dropped at construction, with a warning
+    naming the ID. An empty mapping logs a "No player available" warning.
     """
 
     def __init__(self, *args: dict[LangId, Players], **kargs: Players) -> None:
         super().__init__(*args, **kargs)
+        for lang_id in list(self):
+            if lang_id not in id2lang:
+                logger.warning("Unknown lang_id %r, dropping players", lang_id)
+                del self[lang_id]
         if not self:
             logger.warning("No player available for %s", self)
 
@@ -399,6 +427,8 @@ async def iter_resolved_players(
     prefer_languages: list[Lang],
     ban_players: Iterable[str] = (),
     resolve: Callable[[Players, str], Awaitable[str]] | None = None,
+    *,
+    prefer_players: Iterable[str] = (),
 ) -> AsyncGenerator[str]:
     """Yield *episode*'s resolved player URLs in preference order.
 
@@ -406,9 +436,18 @@ async def iter_resolved_players(
     *resolve* (``resolve_reference`` by default). Failed resolutions
     are skipped with a warning, ``RateLimitedError`` propagates,
     and URLs whose hostname is in ``ban_players`` are dropped.
+
+    Without ``prefer_players`` URLs stream lazily, one resolution at
+    a time. With it, every candidate of a language is resolved
+    before any of its URLs is yielded, so the resolved URLs can be
+    ranked by preferred hostname (``_sort_and_filter``) within that
+    language: language order still wins over hostname preference,
+    non-preferred hosts keep their resolution order, and the next
+    language is only resolved once the previous one is exhausted.
     """
     resolver = resolve or resolve_reference
     bans = set(ban_players)
+    prefers = list(prefer_players)
     candidates = list(candidates_for(episode, prefer_languages))
 
     async def resolve_candidate(
@@ -421,12 +460,33 @@ async def iter_resolved_players(
         language, _players, reference = candidate
         return f"{episode.name} / {language}: {reference!r}"
 
-    async for url in _iter_resolved_urls(
-        candidates, resolve_candidate, describe=describe
+    if not prefers:
+        async for url in _iter_resolved_urls(
+            candidates, resolve_candidate, describe=describe
+        ):
+            if urlsplit(url).hostname in bans:
+                continue
+            yield url
+        return
+
+    seen: set[str] = set()
+    # groupby only merges *consecutive* equal keys: this relies on
+    # candidates_for yielding every candidate of one language
+    # contiguously (its outer loop is over languages), so each
+    # language forms exactly one group, in preference order.
+    for _language, group in itertools.groupby(
+        candidates, key=lambda candidate: candidate[0]
     ):
-        if urlsplit(url).hostname in bans:
-            continue
-        yield url
+        resolved = [
+            url
+            async for url in _iter_resolved_urls(
+                list(group), resolve_candidate, describe=describe
+            )
+        ]
+        for url in _sort_and_filter(resolved, prefers, list(bans)):
+            if url not in seen:
+                seen.add(url)
+                yield url
 
 
 def ordered_languages(

@@ -300,6 +300,28 @@ async def test_find_site_url_maintenance_skips_cache_fallback(tmp_path):
     assert not any(request.url.host == "anime-sama.tv" for request in requests)
 
 
+@pytest.mark.asyncio
+async def test_find_site_url_accepts_homepage_mentioning_maintenance(tmp_path):
+    # A valid homepage may mention maintenance (banner/news) while still
+    # serving catalogue links: the catalogue links win.
+    _delays, fake_sleep = make_sleep_recorder()
+    homepage = (
+        "<html><head><title>Anime-Sama</title></head><body>"
+        "<p>Maintenance programmée dimanche</p>"
+        '<a href="/catalogue/">Catalogue</a>'
+        '<a href="/catalogue/one-piece/">One Piece</a>'
+        "</body></html>"
+    )
+    handler, _requests, _state = make_chain_handler(site_page=homepage)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        url = await find_site_url(
+            client, cache_path=tmp_path / "last_site_url.json", sleep=fake_sleep
+        )
+
+    assert url == "https://anime-sama.tv/"
+
+
 def test_find_site_url_defaults_to_pw_provider_without_hardcoded_tv():
     parameters = inspect.signature(find_site_url).parameters
     assert parameters["provider_url"].default == "https://anime-sama.pw/"
@@ -483,10 +505,8 @@ def search_card_html(slug, name):
 
 
 SEARCH_PAGE_1 = (
-    "<html><body>"
-    + search_card_html("alpha", "Alpha")
-    + '<a href="/catalogue/?search=test&page=2">2</a>'
-    + "</body></html>"
+    "<html><body>" + search_card_html("alpha", "Alpha") + '<div id="list_pagination">'
+    '<a href="/catalogue/?search=test&page=2">2</a></div>' + "</body></html>"
 )
 SEARCH_PAGE_2 = "<html><body>" + search_card_html("beta", "Beta") + "</body></html>"
 
@@ -579,6 +599,36 @@ async def test_search_iter_skips_page_2_on_404():
 
     assert [catalogue.name for catalogue in results] == ["Alpha"]
     assert state["page2_hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_search_returns_empty_when_page_has_no_catalogue_card():
+    _delays, fake_sleep = make_sleep_recorder()
+    # Legacy-shaped markup without any as-carte card: the removed regex
+    # fallback would have matched this, card parsing must yield nothing.
+    legacy_page = (
+        "<html><body>\n"
+        '<a href="https://example.test/catalogue/legacy/">\n'
+        '<img src="https://example.test/legacy.jpg">\n'
+        '<h2 class="title">Legacy\n</h2>\n'
+        '<p class="alt">Legacy Alt\n</p>\n'
+        '<div class="genre-tags"><span>Action</span></div>\n'
+        '<p class="types">Anime\n</p>\n'
+        '<div class="lang-flags"><span title="vf"></span></div>\n'
+        "</a></body></html>"
+    )
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, text=legacy_page)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anime_sama = AnimeSama(SITE_URL, client=client, sleep=fake_sleep)
+        results = await anime_sama.search("legacy")
+
+    assert results == []
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio

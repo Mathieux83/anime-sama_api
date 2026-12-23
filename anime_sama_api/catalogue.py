@@ -8,7 +8,7 @@ from typing import Literal, get_args
 from httpx import AsyncClient
 
 from .langs import Lang, flags
-from .season import Season
+from .season import Season, _validated_page_url
 from .site_http import (
     OwnedClientMixin,
     SiteRequestError,
@@ -34,7 +34,9 @@ class Catalogue(OwnedClientMixin):
     through the shared seam and cache it. A definitive failure
     (4xx except 408/429) is remembered and re-raised without a new
     GET; transient failures are retried by the seam and never
-    remembered. Failures raise ``SiteRequestError``.
+    remembered. Failures raise ``SiteRequestError``. Construction
+    raises ``ValueError`` when *url* is not an absolute http(s)
+    page URL.
     """
 
     def __init__(
@@ -59,11 +61,10 @@ class Catalogue(OwnedClientMixin):
         if languages is None:
             languages = set()
 
-        self.url = url + "/" if url[-1] != "/" else url
-        self.site_url = "/".join(url.split("/")[:3]) + "/"
+        self.url, self.site_url, segments = _validated_page_url(url, "Catalogue")
         self._init_client(client)
 
-        self.name = name or url.split("/")[-2]
+        self.name = name or segments[-1]
 
         self._page: str | None = None
         self._page_error: SiteRequestError | None = None

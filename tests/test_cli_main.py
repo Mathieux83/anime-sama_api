@@ -216,9 +216,11 @@ async def test_async_main_with_no_episodes_raises_empty_selection(
 def test_cli_entry_points_without_cli_extra_raise_instead_of_exiting(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    # Blocking the downloader import simulates an install without the
-    # [cli] extra; reloading the package re-runs its fallback branch.
-    monkeypatch.setitem(sys.modules, "anime_sama_api.cli.downloader", None)
+    # Blocking rich (a [cli] extra dependency) and dropping the cached
+    # downloader simulates an install without the [cli] extra; reloading
+    # the package re-runs its fallback branch.
+    monkeypatch.delitem(sys.modules, "anime_sama_api.cli.downloader", raising=False)
+    monkeypatch.setitem(sys.modules, "rich", None)
     importlib.reload(anime_sama_api)
     # The fallback raises before touching its arguments, so stand-ins
     # cast to the real types keep the call sites type-correct.
@@ -243,20 +245,20 @@ def test_cli_entry_points_without_cli_extra_raise_instead_of_exiting(
     [
         # Unbalanced quote in internal_player_command (ConfigError).
         "internal_player_command = '\"mpv'\n",
-        # Malformed TOML syntax (ConfigError).
-        "internal_player_command = \n",
-        # Unknown key rejected by Config construction (TypeError).
-        "bogus_key = 1\n",
+        # Kept key with a wrong type (ConfigError, file left intact).
+        'download = "false"\n',
     ],
 )
 def test_main_returns_1_without_traceback_on_bad_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml_text: str
 ):
-    (tmp_path / "config.toml").write_text(toml_text, encoding="utf-8")
+    system_dir = tmp_path / "system-config"
+    system_dir.mkdir()
+    (system_dir / "config.toml").write_text(toml_text, encoding="utf-8")
     monkeypatch.setattr(
         config_module,
         "user_config_dir",
-        lambda *args, **kwargs: str(tmp_path / "system-config"),
+        lambda *args, **kwargs: str(system_dir),
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config_module, "_config", None)

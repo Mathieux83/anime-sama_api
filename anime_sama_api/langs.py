@@ -45,37 +45,3 @@ flagid2lang: dict[FlagId, Lang] = {
 for language, language_ids in lang2ids.items():
     for lang_id in language_ids:
         flags[lang_id] = flags[language]
-
-
-if __name__ == "__main__":
-    import asyncio
-    import re
-    from pprint import pprint
-
-    import httpx
-
-    from anime_sama_api.top_level import AnimeSama
-
-    SCRIPT_VIDEO_URL = "https://anime-sama.si/js/contenu/script_videos.js"
-    page = httpx.get(SCRIPT_VIDEO_URL).text
-    langs = {}
-
-    matches = re.findall(r"if\((.+)\){langue = \"(.+)\";}", page)
-    for match in matches:
-        langs[match[1]] = match[0].split('"')[1::2]
-
-    pprint(langs)
-
-    async def main() -> None:
-        async for catalogue in AnimeSama("https://anime-sama.to/").catalogues_iter():
-            if await catalogue.seasons():
-                break
-        else:
-            raise RuntimeError
-
-        vostfr_url = (await catalogue.seasons())[0].url + "vostfr/"
-        response = await catalogue.client.get(vostfr_url)
-        response.raise_for_status()
-        print(set(re.findall(r"src=\".+flag_(.+?)\.png\"", response.text)))
-
-    asyncio.run(main())

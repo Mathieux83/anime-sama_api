@@ -29,6 +29,7 @@ async def play_episode(episode: Episode) -> bool:
         episode,
         config_module.config.prefer_languages,
         config_module.config.players_config.bans,
+        prefer_players=config_module.config.players_config.prefers,
     ):
         resolved_any = True
         command = internal_player.play_url(url)

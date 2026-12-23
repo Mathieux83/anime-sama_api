@@ -181,13 +181,16 @@ def test_importing_package_with_malformed_config_does_not_raise(tmp_path):
     assert "import-ok" in result.stdout
 
 
-def test_accessing_malformed_config_raises_clear_error_naming_file(tmp_path):
+def test_accessing_malformed_config_recovers_with_backup_and_defaults(tmp_path):
+    # Point 11 v2: unreadable config backed up (.bak), clean default
+    # file written, warning naming it; defaults then load.
     result = run_python(
         tmp_path,
         "from anime_sama_api.cli.config import config; print(config.episode_path)",
         config_text="this is [not valid toml",
     )
-    assert result.returncode != 0
+    assert result.returncode == 0, result.stderr
+    assert "{episode}" in result.stdout
     assert "config.toml" in result.stderr
 
 

@@ -29,6 +29,10 @@ from .utils import filter_literal
 
 logger = logging.getLogger(__name__)
 
+# Later search pages are fetched with bounded concurrency:
+# firing every page at once invites HTTP 429s.
+_SEARCH_PAGE_CONCURRENCY = 5
+
 
 class _CatalogueCardParser(HTMLParser):
     def __init__(self) -> None:
@@ -266,11 +270,13 @@ def _is_maintenance_page(text: str) -> bool:
 
 def _is_homepage(text: str, url: str) -> bool:
     low = text.casefold()
+    # Catalogue links mean the homepage is serving, even if it mentions
+    # maintenance (banner/news); maintenance is only checked by callers
+    # when this is not the homepage.
     return (
         "anime-sama" in low
         and "/catalogue/" in low
         and not _is_transfer_page(text, url)
-        and not _is_maintenance_page(text)
     )
 
 
@@ -490,7 +496,7 @@ class AnimeSama(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.site_url = site_url
+        self.site_url = site_url if site_url.endswith("/") else site_url + "/"
         self._init_client(client)
         self._sleep = sleep
 
@@ -513,77 +519,26 @@ class AnimeSama(OwnedClientMixin):
     def _yield_catalogues_from(self, html: str) -> Generator[Catalogue]:
         parser = _CatalogueCardParser()
         parser.feed(html)
-        if parser.cards:
-            for card in parser.cards:
-                url = urljoin(self.site_url, card["url"])
-
-                def not_in_literal(value: Any, url=url) -> None:
-                    logger.warning(
-                        "Error while parsing '%s'. Please report this with URL: %s",
-                        value,
-                        url,
-                    )
-
-                card_types = cast(
-                    set[Type],
-                    set(filter_literal(card["types"], Type, not_in_literal)),
-                )
-                yield Catalogue(
-                    url=url,
-                    name=card["name"],
-                    types=card_types,
-                    languages=set(card["languages"]),
-                    image_url=card["image_url"],
-                    client=self.client,
-                    sleep=self._sleep,
-                )
-            return
-
-        text_without_script = re.sub(r"<script[\W\w]+?</script>", "", html)
-        for match in re.finditer(
-            rf"href=\"({self.site_url}catalogue/.+)\"[\W\w]+?src=\"(.+?)\"[\W\w]+?<h2.+?>(.*)\n?<[\W\w]+?<p.+?>(.*)\n?<[\W\w]+?<div class=\"genre-tags\">([\W\w]*?)</div[\W\w]+?<p.+?>(.*)\n?<[\W\w]+?<div class=\"lang-flags\">([\W\w]*?)</div",
-            text_without_script,
-        ):
-            (
-                url,
-                image_url,
-                name,
-                alternative_names_str,
-                genres_str,
-                types_str,
-                flags_str,
-            ) = (unescape(item) for item in match.groups())
-
-            alternative_names = (
-                alternative_names_str.split(", ") if alternative_names_str else []
-            )
-
-            genres = re.findall(r">(.+?)<", genres_str)
-            types = types_str.split(", ") if types_str else []
-            flags = re.findall(r"title=\"(.+?)\"", flags_str)
+        for card in parser.cards:
+            url = urljoin(self.site_url, card["url"])
 
             def not_in_literal(value: Any, url=url) -> None:
                 logger.warning(
-                    f"Error while parsing '{value}'. \nPlease report this to the developer with URL: {url}"
+                    "Error while parsing '%s'. Please report this with URL: %s",
+                    value,
+                    url,
                 )
 
-            types_checked = cast(
-                set[Type], set(filter_literal(types, Type, not_in_literal))
+            card_types = cast(
+                set[Type],
+                set(filter_literal(card["types"], Type, not_in_literal)),
             )
-            languages = {
-                flagid2lang[flag.lower()]
-                for flag in flags
-                if flag.lower() in flagid2lang
-            }
-
             yield Catalogue(
                 url=url,
-                name=name,
-                alternative_names=alternative_names,
-                genres=genres,
-                types=types_checked,
-                languages=languages,
-                image_url=image_url,
+                name=card["name"],
+                types=card_types,
+                languages=set(card["languages"]),
+                image_url=card["image_url"],
                 client=self.client,
                 sleep=self._sleep,
             )
@@ -662,21 +617,99 @@ class AnimeSama(OwnedClientMixin):
             logger.warning("search: skipping page %s (%s)", page, exc)
             return None
 
+    class _PaginationLinkParser(HTMLParser):
+        """Collect page numbers from links inside the pagination block only.
+
+        The site wraps pagination links in ``#list_pagination``; a
+        ``page=`` anywhere else (script, card, footer link) is not
+        pagination and must never size the fetch fan-out.
+        """
+
+        _VOID_TAGS = frozenset(
+            {
+                "area",
+                "base",
+                "br",
+                "col",
+                "embed",
+                "hr",
+                "img",
+                "input",
+                "link",
+                "meta",
+                "source",
+                "track",
+                "wbr",
+            }
+        )
+
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.pages: list[int] = []
+            # (tag, opens the pagination block) for each open element.
+            self._stack: list[tuple[str, bool]] = []
+
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            attributes = dict(attrs)
+            marker = " ".join(
+                attributes.get(name) or "" for name in ("id", "class", "aria-label")
+            ).lower()
+            opens_block = "pagination" in marker
+            if tag == "a" and (opens_block or any(flag for _, flag in self._stack)):
+                match = re.search(r"(?:^|[?&])page=(\d+)", attributes.get("href") or "")
+                if match:
+                    self.pages.append(int(match.group(1)))
+            if tag not in self._VOID_TAGS:
+                self._stack.append((tag, opens_block))
+
+        def handle_endtag(self, tag: str) -> None:
+            for index in range(len(self._stack) - 1, -1, -1):
+                if self._stack[index][0] == tag:
+                    del self._stack[index:]
+                    break
+
+    @staticmethod
+    def _last_search_page(html: str) -> int:
+        """Last result page, from pagination-block links only, capped.
+
+        The real catalogue spans well under a hundred pages; the cap
+        keeps a hostile or broken pagination block from turning into
+        an unbounded number of fetch tasks.
+        """
+        max_pages = 500
+        parser = AnimeSama._PaginationLinkParser()
+        parser.feed(html)
+        parser.close()
+        last_page = max(parser.pages, default=1)
+        if last_page > max_pages:
+            logger.warning(
+                "search: pagination claims %s pages, capping at %s",
+                last_page,
+                max_pages,
+            )
+            return max_pages
+        return last_page
+
     async def search(self, query: str) -> list[Catalogue]:
         """Search catalogues matching *query* across every result page."""
         response = await self._fetch_search_page(query)
 
-        pages_regex = re.findall(r"page=(\d+)", response.text)
+        last_page = self._last_search_page(response.text)
 
-        last_page = max((int(page) for page in pages_regex), default=1)
+        # A page that stays rate-limited is skipped (see
+        # _fetch_later_search_page).
+        semaphore = asyncio.Semaphore(_SEARCH_PAGE_CONCURRENCY)
+
+        async def fetch_bounded(page: int) -> Response | None:
+            async with semaphore:
+                return await self._fetch_later_search_page(query, page)
 
         responses: list[Response | None] = [response]
         responses.extend(
             await asyncio.gather(
-                *(
-                    self._fetch_later_search_page(query, num)
-                    for num in range(2, last_page + 1)
-                )
+                *(fetch_bounded(num) for num in range(2, last_page + 1))
             )
         )
 
@@ -693,9 +726,7 @@ class AnimeSama(OwnedClientMixin):
         """Yield catalogues matching *query*, streaming page by page."""
         response = await self._fetch_search_page(query)
 
-        pages_regex = re.findall(r"page=(\d+)", response.text)
-
-        last_page = max((int(page) for page in pages_regex), default=1)
+        last_page = self._last_search_page(response.text)
 
         for catalogue in self._yield_catalogues_from(response.text):
             yield catalogue

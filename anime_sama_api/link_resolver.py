@@ -123,8 +123,6 @@ class LinkResolver:
         self.page_url = page_url
         self._data: PageData | None = None
         self.cache: dict[tuple[str, str], str] = {}
-        self.min_interval = 0.0
-        self._last_request = 0.0
         self._refresh_lock = asyncio.Lock()
         self._sleep = sleep
         self._client_factory = client_factory
@@ -136,10 +134,10 @@ class LinkResolver:
         resolution cache (plain objects: ``load()`` replaces the page
         data rather than mutating it), but a fresh client built by
         ``client_factory`` — or by :func:`make_internal_client` when
-        no factory was given — plus a fresh refresh lock and
-        rate-limit clock. Nothing bound to the caller's event loop
-        (connection pool, lock) is shared, so the clone can run in a
-        worker loop without poisoning the original client.
+        no factory was given — plus a fresh refresh lock. Nothing
+        bound to the caller's event loop (connection pool, lock) is
+        shared, so the clone can run in a worker loop without
+        poisoning the original client.
 
         The caller owns the fresh client and must close it in the
         loop that used it, e.g. ``async with clone.client:``. A
@@ -155,7 +153,6 @@ class LinkResolver:
         )
         clone._data = self._data
         clone.cache = dict(self.cache)
-        clone.min_interval = self.min_interval
         return clone
 
     async def load(self) -> str:
@@ -185,7 +182,16 @@ class LinkResolver:
 
     async def _ensure_data(self) -> PageData:
         if self._data is None:
-            await self.load()
+            # Same lock as the token refresh in resolve(): concurrent
+            # first uses share one load() instead of racing duplicate
+            # page requests whose cache.clear() could wipe a cache
+            # the first resolution just filled. The re-check inside
+            # the lock lets waiters reuse the loaded data. Refresh
+            # holds the lock while calling load() directly, never
+            # _ensure_data, so sharing it cannot deadlock.
+            async with self._refresh_lock:
+                if self._data is None:
+                    await self.load()
         if self._data is None:
             # load() either sets data or raises; this guard only
             # satisfies the type checker.
@@ -199,11 +205,6 @@ class LinkResolver:
         the seam runs with attempts=1: it only unifies the timeout and
         the error type. A 429 raises RateLimitedError immediately.
         """
-        loop = asyncio.get_running_loop()
-        wait = self.min_interval - (loop.time() - self._last_request)
-        if wait > 0:
-            await self._sleep(wait)
-        self._last_request = loop.time()
         response = await get_with_retries(
             self.client,
             urljoin(self.page_url, "/api/lien.php"),

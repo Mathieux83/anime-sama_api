@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import unittest
 from pathlib import Path
 from typing import cast
@@ -64,7 +65,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         resolver = LinkResolver(
             cast(httpx.AsyncClient, client), "https://example.test/saison1/vostfr/"
         )
-        resolver.data, resolver.min_interval = parse_page(HTML), 0
+        resolver.data = parse_page(HTML)
         return resolver, client
 
     def test_parse(self):
@@ -372,3 +373,41 @@ async def test_data_is_none_before_load_and_set_after():
         assert data.token == "fresh-token"
         resolver.data = None
         assert resolver.data is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_resolve_loads_page_once():
+    _delays, fake_sleep = make_sleep_recorder()
+    page_requests = []
+    api_requests = []
+
+    class SlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            if request.url.path == "/api/lien.php":
+                api_requests.append(request)
+                return httpx.Response(
+                    200, json={"u": "https://video.test/2"}, request=request
+                )
+            page_requests.append(request)
+            # Real suspension point: both resolutions are in flight
+            # before the page lands, so an unlocked _ensure_data
+            # would issue a second page request, and that second
+            # load() would clear the cache the first one filled.
+            await asyncio.sleep(0.05)
+            return httpx.Response(200, text=HTML, request=request)
+
+    async with httpx.AsyncClient(transport=SlowTransport()) as client:
+        resolver = LinkResolver(client, PAGE_URL, sleep=fake_sleep)
+        # wait_for doubles as the deadlock guard: sharing the
+        # refresh lock must never wedge concurrent first uses.
+        results = await asyncio.wait_for(
+            asyncio.gather(resolver.resolve("lien:12"), resolver.resolve("lien:12")),
+            timeout=5,
+        )
+        assert results == ["https://video.test/2"] * 2
+        assert len(page_requests) == 1
+        assert resolver.cache == {("fresh-token", "12"): "https://video.test/2"}
+        # Cache intact and usable: a third resolution hits no network.
+        before = (len(page_requests), len(api_requests))
+        assert await resolver.resolve("lien:12") == "https://video.test/2"
+        assert (len(page_requests), len(api_requests)) == before

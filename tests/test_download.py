@@ -1,23 +1,40 @@
 import asyncio
 import threading
+import time
+from types import SimpleNamespace
+from typing import Any, ClassVar, cast
 
 import pytest
 
 import anime_sama_api.cli.downloader as downloader_module
-from anime_sama_api.cli.downloader import LazyEpisode, download, multi_download
-from anime_sama_api.episode import Episode, Languages, Players, resolve_reference
+from anime_sama_api.cli.downloader import (
+    LazyEpisode,
+    download,
+    download_episodes,
+    multi_download,
+)
+from anime_sama_api.episode import (
+    DeferredPlayers,
+    Episode,
+    Languages,
+    Players,
+    iter_resolved_players,
+    resolve_reference,
+)
+from anime_sama_api.link_resolver import LinkError, LinkResolver
 from anime_sama_api.top_level import AnimeSama
-from tests.helpers import FAKE_PAYLOAD, make_fake_youtube_dl, run_sync
+from tests.helpers import FAKE_PAYLOAD, FakeResolver, make_fake_youtube_dl, run_sync
 
 PLAYER_URL = "https://player.example/video-1"
 
 
-def make_episode(name="Episode 1", url=PLAYER_URL):
+def make_episode(name="Episode 1", url=PLAYER_URL, index=1):
     return Episode(
         Languages(vostfr=Players([url])),
         series_name="Fake Series",
         season_name="Saison 1",
         _name=name,
+        index=index,
     )
 
 
@@ -35,6 +52,21 @@ def test_download_writes_expected_file_and_returns_true(monkeypatch, tmp_path):
     assert str(tmp_path) in outtmpl
     assert "Episode 1" in outtmpl
     assert fake.instances[0].urls == [PLAYER_URL]
+
+
+def test_download_escapes_percent_signs_in_outtmpl(monkeypatch, tmp_path):
+    # yt-dlp expands %(field)s in outtmpl: a literal % in the target
+    # path or episode name (e.g. "50%(id)s") must be doubled to %% so
+    # it is not replaced by the video id; only the trailing %(ext)s
+    # stays a template.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+
+    result = download(make_episode("50%(id)s"), tmp_path / "100%")
+
+    assert result is True
+    outtmpl = fake.instances[0].params["outtmpl"]
+    assert outtmpl == str(tmp_path / "100%%" / "50%%(id)s") + ".%(ext)s"
 
 
 def test_download_returns_false_and_writes_nothing_on_download_error(
@@ -71,17 +103,130 @@ def test_multi_download_reports_result_per_episode(monkeypatch, tmp_path):
     assert attempted_urls == [PLAYER_URL, failing_url]
 
 
-def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
-    # LazyEpisode must stay signature-compatible with
-    # Episode.consume_player, keyword argument included.
+def test_multi_download_disambiguates_episodes_with_same_name(monkeypatch, tmp_path):
+    # Two episodes sharing a name must not share one output file:
+    # with overwrites disabled, the second would be skipped yet
+    # counted as a success. Duplicates get their position in the
+    # batch appended; non-duplicate names stay unchanged (covered by
+    # test_multi_download_reports_result_per_episode above).
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1", "https://player.example/video-2", index=2),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 2})
+
+    assert results == [True, True]
+    assert (tmp_path / "Episode 1 (1).mp4").read_bytes() == FAKE_PAYLOAD
+    assert (tmp_path / "Episode 1 (2).mp4").read_bytes() == FAKE_PAYLOAD
+    assert not (tmp_path / "Episode 1.mp4").exists()
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 2
+
+
+def test_multi_download_disambiguates_same_name_and_same_index(monkeypatch, tmp_path):
+    # S1E1 and S2E1 can share the name AND the episode index (the
+    # index restarts every season): suffixing the index would still
+    # collide, so the suffix is the position in the batch.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1", "https://player.example/video-2", index=1),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 2})
+
+    assert results == [True, True]
+    assert (tmp_path / "Episode 1 (1).mp4").read_bytes() == FAKE_PAYLOAD
+    assert (tmp_path / "Episode 1 (2).mp4").read_bytes() == FAKE_PAYLOAD
+    assert not (tmp_path / "Episode 1.mp4").exists()
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 2
+
+
+def test_multi_download_reserves_final_paths_against_suffixed_singleton(
+    monkeypatch, tmp_path
+):
+    # Audit batch A, A, "A (1)": suffixing the duplicates by position
+    # used to give the first duplicate "A (1)", the very path of the
+    # third episode, so two downloads shared one file. Final paths
+    # are reserved in a set: the singleton keeps its name and the
+    # duplicates take the first suffixes still free.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1", "https://player.example/video-2", index=2),
+        make_episode("Episode 1 (1)", "https://player.example/video-3", index=3),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 3})
+
+    assert results == [True, True, True]
+    produced = {path.name for path in tmp_path.iterdir()}
+    assert produced == {
+        "Episode 1 (1).mp4",
+        "Episode 1 (2).mp4",
+        "Episode 1 (3).mp4",
+    }
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 3
+
+
+def test_multi_download_without_duplicates_keeps_names_unchanged(monkeypatch, tmp_path):
+    # No duplicate base path: nothing is suffixed, not even a name
+    # that already looks suffixed.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", PLAYER_URL, index=1),
+        make_episode("Episode 1 (1)", "https://player.example/video-2", index=2),
+        make_episode("Episode 2", "https://player.example/video-3", index=3),
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 3})
+
+    assert results == [True, True, True]
+    produced = {path.name for path in tmp_path.iterdir()}
+    assert produced == {"Episode 1.mp4", "Episode 1 (1).mp4", "Episode 2.mp4"}
+
+
+def test_multi_download_large_batch_final_paths_are_unique(monkeypatch, tmp_path):
+    # 50 duplicates of "Episode 1" plus the 50 singletons
+    # "Episode 1 (1)" .. "Episode 1 (50)" whose names occupy every
+    # suffix the duplicates would naturally take: all 100 final
+    # paths must still be distinct.
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    episodes = [
+        make_episode("Episode 1", f"https://player.example/dup-{i}", index=i)
+        for i in range(1, 51)
+    ] + [
+        make_episode(f"Episode 1 ({i})", f"https://player.example/single-{i}", index=i)
+        for i in range(1, 51)
+    ]
+
+    results = multi_download(episodes, tmp_path, concurrent_downloads={"video": 8})
+
+    assert results == [True] * 100
+    produced = {path.name for path in tmp_path.iterdir()}
+    assert len(produced) == 100
+    outtmpls = {instance.params["outtmpl"] for instance in fake.instances}
+    assert len(outtmpls) == 100
+
+
+def consume_lazy(episode, prefer_players, ban_players):
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     try:
-        lazy = LazyEpisode(make_episode(), loop, resolve_reference, threading.Event())
-        urls = list(
+        lazy = LazyEpisode(episode, loop, resolve_reference, threading.Event())
+        return list(
             lazy.consume_player(
-                ["VOSTFR"], prefer_players=["player.example"], ban_players=[]
+                ["VOSTFR"], prefer_players=prefer_players, ban_players=ban_players
             )
         )
     finally:
@@ -89,7 +234,223 @@ def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
         thread.join(timeout=5)
         loop.close()
 
+
+def test_lazy_episode_consume_player_accepts_prefer_players_keyword():
+    # LazyEpisode must stay signature-compatible with
+    # Episode.consume_player, keyword argument included.
+    urls = consume_lazy(make_episode(), ["player.example"], [])
+
     assert urls == [PLAYER_URL]
+
+
+def test_lazy_episode_prefers_host_first_and_keeps_bans_and_stable_order():
+    # Players swaps its first two URLs, so candidates arrive a, b, c, d.
+    episode = Episode(
+        Languages(
+            vostfr=Players(
+                [
+                    "https://b.com/2",
+                    "https://a.com/1",
+                    "https://c.com/3",
+                    "https://d.com/4",
+                ]
+            )
+        ),
+        _name="Episode 1",
+    )
+
+    urls = consume_lazy(episode, ["b.com"], ["c.com"])
+
+    assert urls == ["https://b.com/2", "https://a.com/1", "https://d.com/4"]
+
+
+def test_lazy_episode_language_beats_preferred_host_and_failure_falls_back():
+    resolver = cast(
+        LinkResolver,
+        FakeResolver(
+            {
+                "lien:1": "https://a.com/1",
+                "lien:2": LinkError("absent"),
+                "lien:3": "https://b.com/3",
+            }
+        ),
+    )
+    episode = Episode(
+        Languages(
+            {
+                "vostfr": DeferredPlayers(["lien:1", "lien:2"], resolver),
+                "vf": DeferredPlayers(["lien:3"], resolver),
+            }
+        ),
+        _name="Episode 1",
+    )
+
+    # The preferred b.com only exists in VF (or fails in VOSTFR):
+    # VOSTFR still wins, then VF follows as fallback.
+    assert consume_lazy(episode, ["b.com"], []) == [
+        "https://a.com/1",
+        "https://b.com/3",
+    ]
+
+
+async def test_preferred_host_resolves_whole_language_before_first_url():
+    fake = FakeResolver(
+        {
+            "lien:1": "https://a.com/1",
+            "lien:2": "https://b.com/2",
+            "lien:3": "https://b.com/3",
+        }
+    )
+    resolver = cast(LinkResolver, fake)
+    episode = Episode(
+        Languages(
+            {
+                "vostfr": DeferredPlayers(["lien:1", "lien:2"], resolver),
+                "vf": DeferredPlayers(["lien:3"], resolver),
+            }
+        ),
+        _name="Episode 1",
+    )
+
+    stream = iter_resolved_players(episode, ["VOSTFR"], prefer_players=["b.com"])
+    assert await anext(stream) == "https://b.com/2"
+    # Both VOSTFR references resolved before choosing; VF untouched.
+    assert fake.calls == ["lien:1", "lien:2"]
+    await stream.aclose()
+
+
+def make_retryable_youtube_dl():
+    """Fake YoutubeDL whose every attempt fails with a retryable error."""
+
+    class RetryableYoutubeDL:
+        instances: ClassVar[list[Any]] = []
+
+        def __init__(self, params):
+            self.params = params
+            self.urls = []
+            RetryableYoutubeDL.instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            self.urls = list(urls)
+            raise downloader_module.DownloadError(
+                "HTTPError 503: Service Temporarily Unavailable"
+            )
+
+    return RetryableYoutubeDL
+
+
+def test_download_retry_wait_stops_promptly_when_stopped_set(monkeypatch, tmp_path):
+    # Ctrl+C path: the backoff between retries can reach ~512 s, so the
+    # wait must wake up as soon as the stop event is set instead of
+    # sleeping through it. The jitter is pinned to a 60 s delay; without
+    # an interruptible wait this test would take a minute.
+    fake = make_retryable_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    monkeypatch.setattr(downloader_module.random, "uniform", lambda a, b: 60.0)
+    stopped = threading.Event()
+    timer = threading.Timer(0.2, stopped.set)
+    timer.start()
+    try:
+        started = time.monotonic()
+        result = download(make_episode(), tmp_path, stopped=stopped)
+        elapsed = time.monotonic() - started
+    finally:
+        timer.cancel()
+
+    assert result is False
+    assert elapsed < 5
+    assert len(fake.instances) == 1
+
+
+def test_download_hook_aborts_when_stopped_set_during_download(monkeypatch, tmp_path):
+    # A stop requested mid-download must abort through the progress
+    # hook instead of letting yt-dlp run to completion.
+    stopped = threading.Event()
+
+    class StoppingYoutubeDL:
+        instances: ClassVar[list[Any]] = []
+
+        def __init__(self, params):
+            self.params = params
+            StoppingYoutubeDL.instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            stopped.set()
+            for hook in self.params.get("progress_hooks", []):
+                hook(
+                    {
+                        "status": "downloading",
+                        "downloaded_bytes": 1,
+                        "total_bytes": 10,
+                    }
+                )
+            return 0
+
+    monkeypatch.setattr(downloader_module, "YoutubeDL", StoppingYoutubeDL)
+
+    result = download(make_episode(), tmp_path, stopped=stopped)
+
+    assert result is False
+    assert len(StoppingYoutubeDL.instances) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_multi_download_with_stopped_set_attempts_nothing(monkeypatch, tmp_path):
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    stopped = threading.Event()
+    stopped.set()
+    episodes = [make_episode("Episode 1"), make_episode("Episode 2")]
+
+    results = multi_download(episodes, tmp_path, stopped=stopped)
+
+    assert results == [False, False]
+    assert fake.instances == []
+
+
+def test_download_episodes_cancellation_interrupts_retry_wait(monkeypatch, tmp_path):
+    # End to end Ctrl+C: cancelling download_episodes while a worker is
+    # parked in the retry backoff must return promptly, not after the
+    # (here pinned to 60 s) sleep.
+    fake = make_retryable_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    monkeypatch.setattr(downloader_module.random, "uniform", lambda a, b: 60.0)
+    config = SimpleNamespace(
+        download_path=tmp_path,
+        episode_path="{episode}",
+        concurrent_downloads={"video": 1, "fragment": 1},
+        prefer_languages=["VOSTFR"],
+        players_config=SimpleNamespace(prefers=[], bans=[]),
+        max_retry_time=1024,
+        format="",
+        format_sort="",
+    )
+
+    async def cancel_during_backoff():
+        task = asyncio.create_task(download_episodes([make_episode()], config))
+        await asyncio.sleep(0.5)
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return time.monotonic() - started
+
+    elapsed = run_sync(cancel_during_backoff())
+
+    assert elapsed < 5
+    assert len(fake.instances) == 1
 
 
 @pytest.mark.live

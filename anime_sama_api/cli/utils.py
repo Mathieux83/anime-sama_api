@@ -6,6 +6,7 @@ from ctypes import wintypes
 from typing import Any, Protocol, TypeVar
 
 from rich import print as print_func
+from rich.markup import escape
 
 input_func: Callable[..., str] = input
 T = TypeVar("T")
@@ -47,14 +48,15 @@ def print_selection(choices: list[Any], print_choices: bool = True) -> None:
     if len(choices) == 0:
         raise EmptySelectionError("No result.")
     if len(choices) == 1:
-        print_func(f"-> [blue]{choices[0]}")
+        print_func(f"-> [blue]{escape(str(choices[0]))}")
         return
     if not print_choices:
         return
     for index, choice in enumerate(choices, start=1):
         line_colors = "yellow" if index % 2 == 0 else "white"
         print_func(
-            f"[green][{index:{len(str(len(choices)))}}]", f"[{line_colors}]{choice}"
+            f"[green][{index:{len(str(len(choices)))}}]",
+            f"[{line_colors}]{escape(str(choice))}",
         )
 
 
@@ -64,9 +66,14 @@ def select_one(
     print_selection(choices)
     if len(choices) == 1:
         return choices[0]
-    return safe_input(
-        f"[white]{msg}[/white]: \x1b[0;34m", lambda string: choices[int(string) - 1]
-    )
+
+    def transform(string: str) -> T:
+        index = int(string)
+        if not 1 <= index <= len(choices):
+            raise ValueError
+        return choices[index - 1]
+
+    return safe_input(f"[white]{msg}[/white]: \x1b[0;34m", transform)
 
 
 def select_range(
@@ -86,22 +93,25 @@ def select_range(
                 single = parts[0].strip()
                 if not single:
                     raise ValueError
-                ints_set.add(int(single))
+                index = int(single)
+                if not 1 <= index <= len(choices):
+                    raise ValueError
+                ints_set.add(index)
             elif len(parts) == 2:
                 start = int(parts[0]) if parts[0].strip() else 1
                 end = int(parts[1]) if parts[1].strip() else len(choices)
+                if not 1 <= start <= end <= len(choices):
+                    raise ValueError
                 ints_set.update(range(start, end + 1))
             else:
                 raise ValueError
-        return [choices[i - 1] for i in ints_set]
+        if not ints_set:
+            raise ValueError
+        return [choices[i - 1] for i in sorted(ints_set)]
 
     return safe_input(
         f"[white]{msg}[/white] [green][1-{len(choices)}][/]: \x1b[0;34m", transform
     )
-
-
-def normalize(title: str) -> str:
-    return re.sub("[^\\w\\s]", "", title.lower().strip())
 
 
 ANSI_ESCAPE = re.compile("\\x1b\\[[0-?]*[ -/]*[@-~]")
