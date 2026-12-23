@@ -159,10 +159,12 @@ class Season(OwnedClientMixin):
         self._load_lock = asyncio.Lock()
         self._pages_cache: _LoadedPages | None = None
 
-    def _page_url(self, lang_id: LangId) -> str:
-        return f"{self.url.rstrip('/')}/{lang_id}/"
+    def _page_url(self, lang_id: LangId, base_url: str | None = None) -> str:
+        return f"{(base_url or self.url).rstrip('/')}/{lang_id}/"
 
-    async def _fetch_language_page(self, lang_id: LangId) -> Response | None:
+    async def _fetch_language_page(
+        self, lang_id: LangId, base_url: str
+    ) -> Response | None:
         """Fetch one language page through the seam; None means absent.
 
         A 404 marks the language as absent (skipped by the caller). A
@@ -170,14 +172,17 @@ class Season(OwnedClientMixin):
         naming the Retry-After header; any other error status or a
         residual 3xx raises the seam's SiteRequestError. Exhausted
         5xx/transport failures raise SiteRequestError from the seam.
-        A 410 (Gone) is absent like a 404; a 403 stays fatal. A
-        followed redirect adopts its final URL as the season URL
-        (when the language segment is preserved), so later relative
-        resolution uses the new origin; an https->http downgrade to
-        a host already reached over https in the chain is refused
-        before any cleartext request (see get_without_downgrade).
+        A 410 (Gone) is absent like a 404; a 403 stays fatal. The
+        page is fetched from *base_url*, frozen for the whole batch,
+        and this method never mutates the season URL: a followed
+        redirect only yields an adoption candidate, decided after
+        the batch (see ``_adopt_batch_url``), so one redirected
+        language cannot steer the languages still queued behind the
+        concurrency semaphore. An https->http downgrade to a host
+        already reached over https in the chain is refused before
+        any cleartext request (see get_without_downgrade).
         """
-        page_url = self._page_url(lang_id)
+        page_url = self._page_url(lang_id, base_url)
         response = await get_without_downgrade(self.client, page_url, sleep=self._sleep)
         if response.status_code in (404, 410):
             return None
@@ -188,15 +193,22 @@ class Season(OwnedClientMixin):
             )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
+        return response
+
+    @staticmethod
+    def _adoption_candidate(response: Response, lang_id: LangId) -> str | None:
+        """Season URL a fetched language page votes for, or None.
+
+        The candidate is the parent of the final URL when it is
+        still a valid page URL whose last segment is this language.
+        Anything else (query, fragment, a reshaped path) votes for
+        nothing; the resolver still resolves that page's players
+        against its final language-page URL.
+        """
         try:
             final_url = str(response.url)
         except RuntimeError:
-            return response
-        # Adopt the final URL as the season URL when it is still a
-        # valid page URL whose last segment is this language: the
-        # season URL is its parent. Anything else (query, fragment,
-        # a reshaped path) keeps the requested URL; the resolver
-        # still resolves against the final language-page URL.
+            return None
         final = parse_http_url(final_url)
         segments = (
             [segment for segment in final.path.split("/") if segment]
@@ -204,18 +216,52 @@ class Season(OwnedClientMixin):
             else []
         )
         if (
-            final is not None
-            and not final.query
-            and not final.fragment
-            and len(segments) > 1
-            and segments[-1] == lang_id
+            final is None
+            or final.query
+            or final.fragment
+            or len(segments) <= 1
+            or segments[-1] != lang_id
         ):
-            candidate = f"{final.scheme}://{final.netloc}/{'/'.join(segments[:-1])}/"
-            try:
-                self.url, self.site_url, _ = _validated_page_url(candidate, "Season")
-            except ValueError:
-                pass
-        return response
+            return None
+        candidate = f"{final.scheme}://{final.netloc}/{'/'.join(segments[:-1])}/"
+        try:
+            normalized, _site_url, _segments = _validated_page_url(candidate, "Season")
+        except ValueError:
+            return None
+        return normalized
+
+    def _adopt_batch_url(self, base_url: str, candidates: list[str]) -> None:
+        """Adopt a moved season URL after a batch, deterministically.
+
+        Adoption contract: candidates equal to *base_url* (no
+        redirect) are not moves. Nothing is adopted when the moved
+        candidates disagree with each other. A single moved
+        candidate is adopted only for a pure origin change (scheme
+        or host moved, parent path identical to the base), the
+        legitimate domain-migration case; a path change (another
+        series/season) is adopted only when at least two languages
+        independently agree on the same candidate. Adoption runs
+        once, after the whole batch, so completion timing can never
+        change which URLs the batch itself requests, and a failed
+        batch adopts nothing.
+        """
+        moved = [candidate for candidate in candidates if candidate != base_url]
+        if not moved or len(set(moved)) != 1:
+            return
+        candidate = moved[0]
+        base = parse_http_url(base_url)
+        target = parse_http_url(candidate)
+        if base is None or target is None:  # both validated already
+            return
+        same_path = [s for s in base.path.split("/") if s] == [
+            s for s in target.path.split("/") if s
+        ]
+        origin_changed = (target.scheme, target.netloc) != (
+            base.scheme,
+            base.netloc,
+        )
+        if len(moved) >= 2 or (origin_changed and same_path):
+            self.url, self.site_url, _ = _validated_page_url(candidate, "Season")
 
     @staticmethod
     def _build_deferred_rows(
@@ -265,6 +311,11 @@ class Season(OwnedClientMixin):
         ``SiteRequestError`` on other request failures.
         Languages answering 410 are skipped like 404s. The returned
         pages are copies: mutating them does not corrupt the cache.
+        Redirects never steer the batch: every language is fetched
+        from the season URL as it stood when the batch started, and
+        the season URL moves afterwards only for a pure origin
+        change, or a path change at least two languages agree on
+        (see ``_adopt_batch_url``).
         """
         pages, _rows = await self._load_pages(refresh=refresh)
         return [replace(page) for page in pages]
@@ -290,6 +341,10 @@ class Season(OwnedClientMixin):
         # persistent 429 (or any other fetch failure) is fatal:
         # sibling fetches are cancelled and drained instead of running
         # detached, then the failure propagates.
+        # Frozen batch base: every language URL is built from the
+        # season URL as it stands now, whatever redirects the batch
+        # itself follows. Adoption is decided after the batch.
+        base_url = self.url
         semaphore = asyncio.Semaphore(_LANGUAGE_PAGE_CONCURRENCY)
         failed = False
 
@@ -301,7 +356,7 @@ class Season(OwnedClientMixin):
                 if failed:
                     return None
                 try:
-                    return await self._fetch_language_page(lang_id)
+                    return await self._fetch_language_page(lang_id, base_url)
                 except BaseException:
                     failed = True
                     raise
@@ -321,6 +376,15 @@ class Season(OwnedClientMixin):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
+        # The batch is complete: collect each language's adoption
+        # candidate in LangId order and decide once, deterministically.
+        candidates = [
+            candidate
+            for lang_id, response in zip(lang_ids, responses)
+            if response is not None
+            and (candidate := self._adoption_candidate(response, lang_id)) is not None
+        ]
+        self._adopt_batch_url(base_url, candidates)
         for lang_id, response in zip(lang_ids, responses):
             if response is None:
                 continue
