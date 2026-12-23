@@ -17,7 +17,12 @@ from .site_http import (
     is_definitive_failure,
     is_redirect_status,
 )
-from .utils import _bounded_int, clean_html, remove_some_js_comments
+from .utils import (
+    _bounded_int,
+    _decoded_traversal,
+    clean_html,
+    remove_some_js_comments,
+)
 
 Type = Literal["Anime", "Film", "Scans", "Webtoon", "Autres"]
 State = Literal["À venir", "En cours", "Terminé", "Annulé", "En pause"]
@@ -127,7 +132,8 @@ class Catalogue(OwnedClientMixin):
             segments = link.removesuffix("/").split("/")
             try:
                 if any(char in link for char in ":\\?#") or any(
-                    segment in ("", ".", "..") for segment in segments
+                    segment == "" or _decoded_traversal(segment) is not None
+                    for segment in segments
                 ):
                     raise ValueError(link)
                 seasons.append(
