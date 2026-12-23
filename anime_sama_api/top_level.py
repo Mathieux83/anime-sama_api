@@ -675,7 +675,11 @@ class AnimeSama(OwnedClientMixin):
             if tag == "a" and (opens_block or any(flag for _, flag in self._stack)):
                 match = re.search(r"(?:^|[?&])page=(\d+)", attributes.get("href") or "")
                 if match:
-                    self.pages.append(int(match.group(1)))
+                    digits = match.group(1).lstrip("0")
+                    if len(digits) > 9:
+                        logger.warning("search: ignoring oversized pagination page")
+                    else:
+                        self.pages.append(int(digits or "0"))
             if tag not in self._VOID_TAGS:
                 self._stack.append((tag, opens_block))
 
