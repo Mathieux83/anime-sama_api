@@ -36,7 +36,8 @@ class Catalogue(OwnedClientMixin):
     GET; transient failures are retried by the seam and never
     remembered. Failures raise ``SiteRequestError``. Construction
     raises ``ValueError`` when *url* is not an absolute http(s)
-    page URL.
+    page URL with a host and a non-empty path, without userinfo,
+    whitespace, dot segments, query or fragment.
     """
 
     def __init__(

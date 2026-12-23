@@ -25,7 +25,7 @@ from .site_http import (
     is_redirect_status,
     make_internal_client,
 )
-from .utils import filter_literal
+from .utils import filter_literal, parse_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -487,6 +487,10 @@ class AnimeSama(OwnedClientMixin):
     Offers catalogue search and listing plus homepage new-episode
     releases. Request failures raise ``SiteRequestError``; search
     pages beyond the first are skipped with a warning instead.
+    Construction raises ``ValueError`` when *site_url* is not an
+    absolute http(s) URL with a host, without userinfo, whitespace,
+    dot segments, query or fragment (see ``parse_http_url``); a
+    path prefix is kept and a trailing slash ensured.
     """
 
     def __init__(
@@ -496,6 +500,14 @@ class AnimeSama(OwnedClientMixin):
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
+        parts = parse_http_url(site_url)
+        if parts is None or parts.query or parts.fragment:
+            raise ValueError(
+                f"Invalid AnimeSama site URL {site_url!r}: expected an "
+                "absolute http(s) URL with a host, without userinfo, "
+                "dot segments, query or fragment, e.g. "
+                "'https://example.test/'."
+            )
         self.site_url = site_url if site_url.endswith("/") else site_url + "/"
         self._init_client(client)
         self._sleep = sleep

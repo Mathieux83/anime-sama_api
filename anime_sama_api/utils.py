@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Generator, Iterable
 from html import unescape
 from typing import Any, TypeVar, get_args
+from urllib.parse import SplitResult, unquote, urlsplit
 
 T = TypeVar("T")
 
@@ -50,3 +51,42 @@ def filter_literal(
 
 # Compatibility alias: the pre-rename name keeps working.
 is_Literal = is_literal
+
+
+def parse_http_url(url: object) -> SplitResult | None:
+    """Parse *url* as a public absolute http(s) URL, or return None.
+
+    Shared by every public URL entry point (``AnimeSama`` site URL,
+    ``Catalogue``/``Season`` page URLs, player URLs): the URL must be
+    a non-empty ``str`` without whitespace, control characters or
+    backslashes, with an http(s) scheme and a host, without userinfo
+    (``user@host``, even empty), without a bare (unbracketed) IPv6
+    host, with a valid port when present, and without ``.``/``..``
+    path segments (percent-encoded forms included). Callers turn
+    ``None`` into their documented error (``ValueError`` for
+    construction, ``LinkError`` for player URLs) and add their own
+    constraints (page path, query/fragment).
+    """
+    if (
+        not isinstance(url, str)
+        or not url
+        or "\\" in url
+        or any(char.isspace() or not char.isprintable() for char in url)
+    ):
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        _port = parts.port
+    except ValueError:
+        return None
+    hostport = parts.netloc.rpartition("@")[2]
+    if (
+        parts.scheme not in ("http", "https")
+        or not host
+        or "@" in parts.netloc
+        or (not hostport.startswith("[") and hostport.count(":") > 1)
+        or any(unquote(segment) in (".", "..") for segment in parts.path.split("/"))
+    ):
+        return None
+    return parts
