@@ -175,6 +175,104 @@ def test_download_empty_output_is_not_success(monkeypatch, tmp_path):
     assert result is False
 
 
+def make_writing_youtube_dl(filename=None, payload=FAKE_PAYLOAD):
+    """Fake yt-dlp writing one named file (or nothing), exit code 0."""
+
+    class WritingYoutubeDL:
+        instances: ClassVar[list[Any]] = []
+
+        def __init__(self, params):
+            self.params = params
+            self.urls = []
+            WritingYoutubeDL.instances.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            self.urls = list(urls)
+            if filename is not None:
+                target = Path(self.params["outtmpl"]).parent / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+            return 0
+
+    return WritingYoutubeDL
+
+
+@pytest.mark.parametrize("sidecar", ["Episode 1.srt", "Episode 1.txt"])
+def test_download_sidecar_does_not_mask_empty_output(monkeypatch, tmp_path, sidecar):
+    # A non-empty subtitle/note next to an empty video is not a
+    # successful download.
+    (tmp_path / sidecar).write_bytes(b"sidecar")
+    fake = make_fake_youtube_dl(payload=b"")
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is False
+    assert (tmp_path / sidecar).read_bytes() == b"sidecar"
+    assert (tmp_path / "Episode 1.mp4").read_bytes() == b""
+
+
+def test_download_no_output_is_not_success(monkeypatch, tmp_path):
+    # Exit code 0 with no file at all is a failure, not a success.
+    fake = make_writing_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is False
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("sidecar", ["Episode 1.srt", "Episode 1.txt"])
+def test_download_existing_sidecar_alone_is_not_success(monkeypatch, tmp_path, sidecar):
+    (tmp_path / sidecar).write_bytes(b"sidecar")
+    fake = make_writing_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is False
+    assert (tmp_path / sidecar).read_bytes() == b"sidecar"
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    ["Episode 1.srt", "Episode 1.txt", "Episode 1.info.json", "Episode 1.jpg"],
+)
+def test_download_new_sidecar_alone_is_not_success(monkeypatch, tmp_path, sidecar):
+    # Writing only a subtitle/description/thumbnail sidecar during
+    # the attempt does not make the download a success.
+    fake = make_writing_youtube_dl(sidecar)
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is False
+
+
+def test_download_keeps_empty_neighbour_files(monkeypatch, tmp_path):
+    # Only a known empty video output may be dropped before a try:
+    # empty notes, subtitles and unknown neighbours are user files.
+    neighbours = ["Episode 1.txt", "Episode 1.srt", "Episode 1.xyz"]
+    for name in neighbours:
+        (tmp_path / name).write_bytes(b"")
+    fake = make_fake_youtube_dl()
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is True
+    for name in neighbours:
+        assert (tmp_path / name).read_bytes() == b""
+    assert (tmp_path / "Episode 1.mp4").read_bytes() == FAKE_PAYLOAD
+
+
+def test_download_new_unknown_extension_output_is_success(monkeypatch, tmp_path):
+    # A new non-empty, non-sidecar file written by the attempt is
+    # the output even when its extension is not a known container.
+    fake = make_writing_youtube_dl("Episode 1.xyz")
+    monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
+    result = download(make_episode(), tmp_path)
+    assert result is True
+    assert (tmp_path / "Episode 1.xyz").read_bytes() == FAKE_PAYLOAD
+
+
 def test_multi_download_reports_result_per_episode(monkeypatch, tmp_path):
     failing_url = "https://player.example/video-2"
     fake = make_fake_youtube_dl(failing_urls={failing_url})
@@ -528,6 +626,7 @@ def test_download_episodes_cancellation_interrupts_retry_wait(monkeypatch, tmp_p
         max_retry_time=1024,
         format="",
         format_sort="",
+        show_players=False,
     )
 
     async def cancel_during_backoff():

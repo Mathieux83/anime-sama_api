@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from hashlib import sha1
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlparse
@@ -43,6 +44,7 @@ from ..episode import (
 )
 from ..langs import Lang
 from ..link_resolver import LinkError, RateLimitedError, validate_url
+from ..site_http import _safe_url
 from .config import PlayersConfig
 from .error_handling import reaction_to, ydl_log_filter
 
@@ -122,6 +124,56 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{index}" for index in range(1, 10)),
 }
 
+# Known containers yt-dlp can write as the download itself. Only
+# these may be dropped when empty before a try, and a non-empty
+# one already on disk counts as the (skipped) output.
+_MEDIA_EXTENSIONS = frozenset(
+    {
+        ".3gp",
+        ".aac",
+        ".avi",
+        ".flac",
+        ".flv",
+        ".m2ts",
+        ".m4a",
+        ".m4v",
+        ".mkv",
+        ".mov",
+        ".mp3",
+        ".mp4",
+        ".mpeg",
+        ".mpg",
+        ".ogg",
+        ".ogv",
+        ".opus",
+        ".ts",
+        ".wav",
+        ".webm",
+        ".wmv",
+    }
+)
+
+# Files kept next to the video (subtitles, description, metadata,
+# thumbnail, notes): they never prove a download succeeded and
+# are never deleted.
+_SIDECAR_EXTENSIONS = frozenset(
+    {
+        ".ass",
+        ".description",
+        ".jpeg",
+        ".jpg",
+        ".json",
+        ".nfo",
+        ".png",
+        ".srt",
+        ".ssa",
+        ".ttml",
+        ".txt",
+        ".vtt",
+        ".webp",
+    }
+)
+
 
 def sanitize_path_segment(segment: str) -> str:
     """Make one path segment (series, season or episode name) safe to use
@@ -146,8 +198,6 @@ def sanitize_path_segment(segment: str) -> str:
         cleaned = "_" + cleaned
     if len(cleaned.encode()) > 200:
         # Cap at 200 UTF-8 bytes, stable hash suffix (255 limit).
-        from hashlib import sha1
-
         stem, dot, ext = cleaned.rpartition(".")
         keep = dot and stem and len(ext.encode()) <= 10 and " " not in ext
         base, extension = (stem, f".{ext}") if keep else (cleaned, "")
@@ -256,17 +306,23 @@ def download(
             # skipped (overwrites are off).
             full_path = Path(f"{full_path} ({_suffix})")
 
-        def existing_files() -> dict[Path, int]:
+        def prefixed_files() -> dict[Path, tuple[int, int]]:
+            # Every file sharing the output prefix (video, sidecars
+            # and neighbours alike), mapped to (size, mtime_ns) so
+            # an attempt can tell what it actually wrote. Partial
+            # yt-dlp files never count.
             prefix = f"{full_path.name}.".casefold()
             parent = full_path.parent
             candidates = parent.iterdir() if parent.is_dir() else []
-            return {
-                c: c.stat().st_size
-                for c in candidates
-                if c.is_file()
-                and c.name.casefold().startswith(prefix)
-                and not c.name.casefold().endswith((".part", ".ytdl"))
-            }
+            files: dict[Path, tuple[int, int]] = {}
+            for candidate in candidates:
+                name = candidate.name.casefold()
+                if not name.startswith(prefix) or name.endswith((".part", ".ytdl")):
+                    continue
+                if candidate.is_file():
+                    stat = candidate.stat()
+                    files[candidate] = (stat.st_size, stat.st_mtime_ns)
+            return files
 
         def hook(data: object) -> None:
             if stopped is not None and stopped.is_set():
@@ -298,7 +354,7 @@ def download(
             try:
                 validate_url(player)
             except (LinkError, ValueError):
-                logger.warning("Skipping invalid player URL %r", player)
+                logger.warning("Skipping invalid player URL %r", _safe_url(player))
                 continue
             session.downloads.reset(
                 me,
@@ -310,28 +366,48 @@ def download(
             task.total = None
             retry_time = 1
             success = False
-            session.downloads.update(me, site=urlparse(player).hostname)
             # Overwrites off: yt-dlp skips existing files yet
-            # succeeds, so drop empty leftovers before each try.
-            for candidate, size in existing_files().items():
-                if size == 0:
+            # succeeds, so drop empty known-media leftovers before
+            # each try. Empty sidecars/neighbours are user files:
+            # never deleted.
+            for candidate, (size, _mtime) in prefixed_files().items():
+                if size == 0 and candidate.suffix.casefold() in _MEDIA_EXTENSIONS:
                     logger.warning("Removing empty file %s", candidate)
                     candidate.unlink(missing_ok=True)
             while True:
+                before = prefixed_files()
                 try:
                     with YoutubeDL(option) as ydl:
                         error_code = cast(int, ydl.download([player]))
                         if not error_code:
-                            sizes = existing_files().values()
-                            if sizes and not any(sizes):
-                                logger.error("Empty result for %s", full_path)
-                            else:
-                                success = True
+                            # Success needs a real output: a
+                            # non-empty known-media file (already
+                            # there and skipped, or just written),
+                            # or a new/modified non-empty file
+                            # that is not a sidecar. Zero output,
+                            # an empty video and sidecars alone
+                            # are failures.
+                            success = any(
+                                size > 0
+                                and (
+                                    candidate.suffix.casefold() in _MEDIA_EXTENSIONS
+                                    or (
+                                        candidate.suffix.casefold()
+                                        not in _SIDECAR_EXTENSIONS
+                                        and before.get(candidate) != (size, mtime)
+                                    )
+                                )
+                                for candidate, (size, mtime) in (
+                                    prefixed_files().items()
+                                )
+                            )
+                            if not success:
+                                logger.error("No non-empty output for %s", full_path)
                         else:
                             logger.fatal(
                                 "The download encountered an error code %s. Please report this to the developer with URL: %s",
                                 error_code,
-                                player,
+                                _safe_url(player),
                             )
                         break
                 except _DownloadStopped:
@@ -364,7 +440,7 @@ def download(
                         case "":
                             logger.fatal(
                                 "The above error wasn't handle. Please report it to the developer with URL: %s",
-                                player,
+                                _safe_url(player),
                             )
                             break
             if success:
@@ -620,8 +696,7 @@ async def download_episodes(
             config.format_sort,
             [year] * len(proxies),
             stopped=stopped,
-            # Duck-typed configs predating show_players default off.
-            _session=_DownloadSession(getattr(config, "show_players", False)),
+            _session=_DownloadSession(config.show_players),
         )
 
     worker = asyncio.create_task(asyncio.to_thread(run))

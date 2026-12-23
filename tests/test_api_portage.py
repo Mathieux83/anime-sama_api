@@ -97,6 +97,11 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
                             "total_bytes": 20,
                         }
                     )
+                # Like real yt-dlp, a successful download writes
+                # the output file named by outtmpl.
+                target = Path(self.options["outtmpl"].replace("%(ext)s", "mp4"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"fake-video")
                 return 0
 
         with TemporaryDirectory() as folder:
@@ -109,6 +114,7 @@ class PortTests(unittest.IsolatedAsyncioTestCase):
                 max_retry_time=1,
                 format="",
                 format_sort="",
+                show_players=False,
             )
             original = downloader.download
             with (
