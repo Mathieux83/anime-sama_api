@@ -306,13 +306,14 @@ def test_download_keeps_empty_neighbour_files(monkeypatch, tmp_path):
     assert (tmp_path / "Episode 1.mp4").read_bytes() == FAKE_PAYLOAD
 
 
-def test_download_new_unknown_extension_output_is_success(monkeypatch, tmp_path):
-    # A new non-empty, non-sidecar file written by the attempt is
-    # the output even when its extension is not a known container.
+def test_download_new_unknown_extension_output_is_not_success(monkeypatch, tmp_path):
+    # Success requires a media allowlist extension (tour 4 vague 2
+    # point 7): a new non-empty file with an unknown extension is
+    # not a download output, even though the attempt wrote it.
     fake = make_writing_youtube_dl("Episode 1.xyz")
     monkeypatch.setattr(downloader_module, "YoutubeDL", fake)
     result = download(make_episode(), tmp_path)
-    assert result is True
+    assert result is False
     assert (tmp_path / "Episode 1.xyz").read_bytes() == FAKE_PAYLOAD
 
 
