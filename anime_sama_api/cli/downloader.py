@@ -515,7 +515,11 @@ def multi_download(
     isolates that episode as ``False``: the other episodes still
     run and the partial bilan keeps the input order. A template
     escaping ``path`` (ValueError) still refuses the whole batch
-    before anything downloads, as it is a config error.
+    before anything downloads, as it is a config error. If
+    resolving an episode hits ``RateLimitedError``, every
+    in-flight download still settles, a partial summary names
+    what downloaded and what did not, then the error re-raises
+    so the CLI keeps its rate-limit exit code.
     """
     if not episodes:
         return []
@@ -590,18 +594,49 @@ def multi_download(
                 episodes, years, suffixes, base_paths
             )
         ]
+        # Collect every outcome before raising: a rate limit (or any
+        # other failure) must not lose the other episodes' results.
+        # An OSError (preflight ``None`` future or raised by the
+        # download) only isolates its episode as ``False``.
         results: list[bool] = []
+        errors: list[Exception | None] = []
         for episode, future in zip(episodes, futures):
             if future is None:
                 session.total.update(batch, advance=1)
                 results.append(False)
+                errors.append(None)
                 continue
             try:
                 results.append(future.result())
+                errors.append(None)
             except OSError as exception:
                 logger.error("Could not download %s: %s", episode.name, exception)
                 results.append(False)
-        return results
+                errors.append(None)
+            except Exception as exc:  # noqa: BLE001 -- re-raised below
+                results.append(False)
+                errors.append(exc)
+    rate_limited = next(
+        (error for error in errors if isinstance(error, RateLimitedError)), None
+    )
+    if rate_limited is not None:
+        downloaded = [episode.name for episode, ok in zip(episodes, results) if ok]
+        not_downloaded = [
+            episode.name for episode, ok in zip(episodes, results) if not ok
+        ]
+        console.print(
+            f"Rate limit reached: downloads stopped ({rate_limited}). "
+            f"Partial summary: {len(downloaded)} of {len(episodes)} "
+            f"episode(s) downloaded ({', '.join(downloaded) or 'none'}); "
+            f"not downloaded: {', '.join(not_downloaded) or 'none'}.",
+            style="red",
+            markup=False,
+        )
+        raise rate_limited
+    for error in errors:
+        if error is not None:
+            raise error
+    return results
 
 
 class LazyEpisode:
