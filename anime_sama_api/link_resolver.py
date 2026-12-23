@@ -21,6 +21,7 @@ from .site_http import (
     is_definitive_failure,
     is_redirect_status,
     make_internal_client,
+    safe_url,
 )
 from .utils import parse_http_url
 
@@ -676,6 +677,25 @@ def validate_url(value: object) -> str:
     return value
 
 
+def _clean_page_url(url: object) -> str:
+    """Return *url* as a page URL safe to adopt and to send as Referer.
+
+    Userinfo, query and fragment are stripped (``safe_url``): a
+    redirect target may carry a password or token there, and the
+    adopted URL later builds the lien.php API URL and its Referer
+    header, where neither may leak. Origin and path stay -- the API
+    is resolved against the origin and the site checks the Referer
+    page path. The stripped URL must still pass the shared
+    ``parse_http_url`` rules (absolute http(s), host, valid port, no
+    dot segments); anything else raises ``LinkError`` without echoing
+    the raw URL, so callers commit nothing.
+    """
+    cleaned = safe_url(url)
+    if parse_http_url(cleaned) is None:
+        raise LinkError("Invalid page URL")
+    return cleaned
+
+
 class LinkResolver:
     def __init__(
         self,
@@ -733,11 +753,13 @@ class LinkResolver:
         )
         if response.status_code >= 400 or is_redirect_status(response):
             raise error_for_response(response)
-        # Parse before committing anything: a failed parse must
-        # leave page_url, data and cache describing the same old
-        # page, not a new URL paired with the old token/cache.
+        # Parse and validate before committing anything: a failed
+        # parse or an unusable final URL must leave page_url, data
+        # and cache describing the same old page, not a new URL
+        # paired with the old token/cache. The adopted URL is
+        # stripped of userinfo/query/fragment (see _clean_page_url).
         data = parse_page(response.text)
-        self.page_url = str(response.url)
+        self.page_url = _clean_page_url(response.url)
         self.data = data
         self.cache.clear()
         return response.text
@@ -772,11 +794,15 @@ class LinkResolver:
         the JSON parser; the resolver loop retries it, a 3xx not
         being a definitive failure.
         """
+        # Base and Referer are the cleaned page URL even when the
+        # resolver was built (or mutated) with a dirty one: no
+        # userinfo/query/fragment reaches the API request.
+        page_url = _clean_page_url(self.page_url)
         response = await get_with_retries(
             self.client,
-            urljoin(self.page_url, "/api/lien.php"),
+            urljoin(page_url, "/api/lien.php"),
             params={"j": token, "l": identifier},
-            headers={"Referer": self.page_url},
+            headers={"Referer": page_url},
             attempts=1,
             follow_redirects=False,
             sleep=self._sleep,
