@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from dataclasses import dataclass
@@ -560,7 +561,29 @@ def _write_site_url_cache(cache_path: Path, origin: str) -> None:
             "url": origin,
             "resolved_at": datetime.now(UTC).isoformat(),
         }
-        cache_path.write_text(json.dumps(payload), encoding="utf-8")
+        data = json.dumps(payload).encode("utf-8")
+        while True:
+            # Unique tmp + exclusive creation, refusing a planted
+            # symlink: writing the cache directly would follow a
+            # symlink planted at last_site_url.json onto its
+            # target, while os.replace replaces the symlink itself.
+            tmp = cache_path.with_name(f"{cache_path.name}.{os.urandom(8).hex()}.tmp")
+            if tmp.is_symlink():
+                continue
+            try:
+                with tmp.open("xb") as handle:
+                    handle.write(data)
+            except FileExistsError:
+                continue
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            break
+        try:
+            os.replace(tmp, cache_path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     except OSError as exc:
         logger.warning("find_site_url: cannot write cache %s (%s)", cache_path, exc)
 

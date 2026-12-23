@@ -108,6 +108,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Local writes no longer follow planted symlinks (tour 3 vague 2
+  point 10): the user config and the `last_site_url.json` cache
+  are written through a uniquely named temporary file created
+  exclusively (`xb`, refusing a planted symlink like the config
+  backup) and moved into place with `os.replace`, instead of a
+  fixed `config.toml.tmp` name / a direct cache write that a
+  symlink could redirect onto another file. A config nested
+  thousands of levels deep (`prefer_languages = [[[...]]]`) now
+  follows the unreadable-file contract -- backup, clean default,
+  warning -- instead of raising `RecursionError` through the CLI.
 - Catalogue/provider parsing is linear on trapped pages (tour 3
   vague 1 point 1): `panneauAnime` season calls are scanned with
   bounded arguments instead of a regex that took 34 s on 20 KiB of
